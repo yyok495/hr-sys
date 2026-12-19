@@ -1,0 +1,97 @@
+# HR_SYS — 小企业单机版 HR 系统（Rust + GPUI）— Cargo workspace 根
+#
+# 架构、编码约定与安全规则见 AGENTS.md。
+# 第三方依赖版本以 crates.io 稀疏索引为准；本机直连 crates.io 时通时不通，镜像配置见 .cargo/config.toml。
+
+[package]
+name = "HR_SYS"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# 根包继承 workspace 的 lint 设置
+[lints]
+workspace = true
+
+# 根包是程序入口（src/main.rs），只负责启动；代码按 AGENTS.md 第 2 节分层放在 crates/ 下。
+# 依赖方向只能自上而下：hr-ui → hr-app（→ hr-domain），hr-app → hr-storage。
+[workspace]
+resolver = "3"
+members = [
+    "crates/hr-domain",
+    "crates/hr-storage",
+    "crates/hr-app",
+    "crates/hr-ui",
+    "spikes/p0-validation",
+]
+
+# 程序入口依赖的内部 crate
+[dependencies]
+gpui-kit = { workspace = true }
+hr-app = { path = "crates/hr-app" }
+hr-ui = { path = "crates/hr-ui" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# ---------------------------------------------------------------------------
+# 共享依赖：成员 crate 通过 `xxx = { workspace = true }` 引用，保证全 workspace 版本唯一。
+# 版本于 2026-12-18 经 crates.io 稀疏索引（阿里云镜像）核实。
+# ---------------------------------------------------------------------------
+[workspace.dependencies]
+# --- GUI：GPUI Kit 精确锁定 ---
+# 2026-12-18 按使用者指令从 0.13.0 直接换成最新的 1.0.0（2026-12-14 发布），没有先做变更评估。
+# 1.0.0 起引擎是 gpui 0.3.0（0.13.0 用的是另一个包 gpui-pre 0.3.16），gpui-base / gpui-component 是 1.0.0。
+# 升级版本须重跑第 0 期验证；中文输入法在 1.0.0 上的结果以 docs/p0-validation.md 为准。
+gpui-kit = "=1.0.0"
+raw-window-handle = "0.6.2"
+
+# --- 本地存储：SQLite（bundled = 内置编译 SQLite 源码，单机免安装；backup = 自带的在线备份接口，不引入别的 crate）---
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+
+# --- 金额：十进制小数（工资计算禁止用 f32/f64）---
+rust_decimal = "1.43.0"
+
+# --- Excel：导出 / 读取 ---
+rust_xlsxwriter = "0.106.0"
+calamine = "0.40.0"
+
+# --- 日期：年龄、工龄、到期天数、各种日期写法的解析 ---
+# 使用者 2026-12-19 同意引入。1.1.0 是界面库（gpui-base / gpui-component 1.0.0）已经在用的版本，不新增大版本。
+jiff = "=1.1.0"
+
+# --- 错误类型：库 crate 统一用它定义错误（规范第 3 节）---
+thiserror = "2.0.21"
+
+# --- 结构化的附加信息以 JSON 文本存库（导入的原始行、设置、字典取值的属性）---
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+
+# --- 工具 ---
+anyhow = "1.0.105"
+
+# --- 技术验证专用（已在 gpui-pre 依赖树内，不额外增加版本）---
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# ---------------------------------------------------------------------------
+# Lint：`cargo clippy --workspace --all-targets -- -D warnings` 下 warn 级别均为错误。
+# ---------------------------------------------------------------------------
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3

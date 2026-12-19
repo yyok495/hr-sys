@@ -1,0 +1,797 @@
+//! 页面共用的支撑件：数据变更登记、调服务层的统一出口、二次确认、带就地提示的表单项。
+//!
+//! 界面在这里只做"把结果摆好、把错误说清"，不含任何业务规则。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::form::{Field, field};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::{ActiveTheme, IndexPath, StyledExt, WindowExt};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Render, SharedString, Styled, TestSupportExt, Window, div, px,
+};
+
+use crate::metrics::{CONTROL_HEIGHT, standard_button};
+use crate::nav::Page;
+use crate::pages::DetailTab;
+use hr_app::{AppError, EmployeeId, HrService};
+use hr_domain::roster::RosterColumn;
+
+mod date_field;
+pub use date_field::{
+    DateFieldState, MonthFieldState, date_control, date_field, month_control, month_field,
+};
+
+/// 数据有没有变过的登记处。
+///
+/// 任何页面改了数据都碰它一下（[`DataHub::touch`]），各页面订阅它、收到后重新取数。
+/// 这样在员工档案里补了一份合同，劳动合同页和到期提醒页不用互相知道，切过去时已经是新的。
+#[derive(Debug, Default)]
+pub struct DataHub {
+    /// 改过的次数。
+    pub version: u64,
+}
+
+impl DataHub {
+    /// 有页面改了数据：计数加一，并通知所有订阅的页面。
+    pub fn touch(&mut self, cx: &mut Context<Self>) {
+        self.version += 1;
+        cx.notify();
+    }
+}
+
+/// 调服务层并把结果告诉使用者：失败时弹出红色通知（内容是服务层给的中文说明），
+/// 成功时按需弹一条绿色通知。返回成功时的值。
+pub fn attempt<T>(
+    result: Result<T, AppError>,
+    on_ok: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<T> {
+    match result {
+        Ok(value) => {
+            if let Some(text) = on_ok {
+                window.push_notification(Notification::success(text), cx);
+            }
+            Some(value)
+        }
+        Err(error) => {
+            window.push_notification(Notification::error(error.to_string()), cx);
+            None
+        }
+    }
+}
+
+/// 弹一条成功通知。
+pub fn success(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    window.push_notification(Notification::success(text), cx);
+}
+
+/// 弹一条提醒通知（不算出错，但要让人留意）。
+pub fn warn(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    window.push_notification(Notification::warning(text), cx);
+}
+
+/// 弹一条出错通知。
+pub fn failure(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    window.push_notification(Notification::error(text), cx);
+}
+
+/// 不可逆的操作之前的二次确认。
+///
+/// `impact` 逐条列出影响范围（改哪些人、改多少条、之前会自动备份到哪里），一条一行；
+/// `danger` 为真时确认按钮是红色的（作废、恢复、合并这类撤不回来的操作）。
+pub fn confirm(
+    title: impl Into<SharedString> + 'static,
+    impact: Vec<String>,
+    ok_text: &'static str,
+    danger: bool,
+    on_confirm: impl FnOnce(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title: SharedString = title.into();
+    // 对话框内容可能被重建多次，确认动作只能做一次
+    let pending = Rc::new(RefCell::new(Some(on_confirm)));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let pending = Rc::clone(&pending);
+        let body = div()
+            .v_flex()
+            .gap_1()
+            .children(impact.iter().cloned().map(|line| div().child(line)));
+        alert
+            .confirm()
+            .title(title.clone())
+            .description(body)
+            .ok_text(ok_text)
+            .ok_variant(if danger {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Primary
+            })
+            .cancel_text("取消")
+            .width(px(520.))
+            .on_ok(move |_, window, cx| {
+                if let Some(on_confirm) = pending.borrow_mut().take() {
+                    on_confirm(window, cx);
+                }
+                true
+            })
+    });
+}
+
+/// 一项文本输入：说明在左上角，控件在下面；有错误时输入框描红，原因写在下面。
+///
+/// `id` 是输入框的元素编号，同一个表单里不能重复。
+pub fn text_field(
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+    required: bool,
+    error: Option<&str>,
+    cx: &App,
+) -> Field {
+    let input = Input::new(state)
+        .id(id)
+        .h(CONTROL_HEIGHT)
+        .when(error.is_some(), |input| {
+            input.border_color(cx.theme().danger)
+        });
+    field()
+        .label(label)
+        .required(required)
+        .child(input)
+        .when_some(error, |this, error| this.error(error.to_string()))
+}
+
+/// 对话框的标题、底部按钮和上下边距合起来大约占这么多；表单内容区的最大高度按它从窗口高度里扣。
+const DIALOG_CHROME_HEIGHT: f32 = 180.;
+
+/// 带表单的对话框：标题、内容（一个视图实体）、右下角"取消"和一个确认按钮。
+///
+/// 点确认不会自动关对话框：保存成不成功由调用方决定，有问题时留在对话框里就地提示，
+/// 成功后由调用方关掉它。`confirm` 是确认按钮的编号、文字和是否红色（合并、作废这类撤不回来的操作用红色）。
+/// `form` 是对话框内容的视图，它自己变化时对话框跟着重画。
+///
+/// 表单比窗口高的时候（登记新员工的表单在 1366 × 768 的屏幕上就是），内容区在对话框里滚动，
+/// 下面的字段和底部的按钮才都够得着。
+pub fn form_dialog<F: Render>(
+    title: impl Into<SharedString> + 'static,
+    width: Pixels,
+    form: &Entity<F>,
+    confirm: (&'static str, &'static str, bool),
+    on_confirm: impl Fn(&mut Window, &mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title: SharedString = title.into();
+    let form = form.clone();
+    let confirm_handler = on_confirm;
+    window.open_dialog(cx, move |dialog, window, _| {
+        let confirm_handler = confirm_handler.clone();
+        let confirm_button = standard_button(confirm.0).label(confirm.1).map(|button| {
+            if confirm.2 {
+                button.danger()
+            } else {
+                button.primary()
+            }
+        });
+        // 给对话框的标题、底部按钮和上下的边距留出的高度
+        let body_max_height = window.bounds().size.height - px(DIALOG_CHROME_HEIGHT);
+        dialog
+            .title(title.clone())
+            .w(width)
+            .child(
+                div()
+                    .id("dialog-body")
+                    .test_support()
+                    // 高度上限写在里面的滚动容器上（包装器会把它保留到最外层）；
+                    // 登记测试用的编号放在外面这层跟随内容高度的容器上
+                    .child(
+                        div()
+                            .max_h(body_max_height)
+                            // 表单在滚动容器里禁止收缩，否则一屏装不下时被压扁、字段被裁掉
+                            .child(div().flex_shrink_0().child(form.clone()))
+                            // 带滚动条的滚动容器（普通 overflow_y_scroll 不画滚动条）
+                            .overflow_y_scrollbar(),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        standard_button("dialog-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        confirm_button.on_click(move |_, window, cx| confirm_handler(window, cx)),
+                    ),
+            )
+    });
+}
+
+/// 只有一段说明和一个"关闭"按钮的对话框（例如显示刚申请查看的完整身份证号）。
+pub fn notice_dialog(
+    title: impl Into<SharedString> + 'static,
+    lines: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title: SharedString = title.into();
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title(title.clone())
+            .w(px(520.))
+            .child(
+                div()
+                    .p_4()
+                    .v_flex()
+                    .gap_2()
+                    .children(lines.iter().cloned().map(|line| div().child(line))),
+            )
+            .footer(
+                DialogFooter::new().child(
+                    standard_button("dialog-close")
+                        .label("关闭")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                ),
+            )
+    });
+}
+
+/// 带一个原因输入框的对话框内容：作废这类撤不回来的操作用它收集原因。
+///
+/// 上面逐条列出这次操作影响什么，原因必填并记进操作日志。
+pub struct ReasonForm {
+    impact: Vec<String>,
+    reason: Entity<InputState>,
+    /// 不属于原因输入框的问题；原因没填时直接显示在输入框下面。
+    problem: Option<String>,
+}
+
+impl ReasonForm {
+    pub fn new(
+        impact: Vec<String>,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let reason = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        Self {
+            impact,
+            reason,
+            problem: None,
+        }
+    }
+
+    /// 填写的原因，去掉首尾空白。
+    pub fn reason(&self, cx: &App) -> String {
+        self.reason.read(cx).value().trim().to_string()
+    }
+
+    /// 此刻的问题说明（界面测试用）。
+    pub fn problem(&self) -> Option<String> {
+        self.problem.clone()
+    }
+
+    /// 把原因填进输入框（界面测试用）。
+    pub fn set_reason(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.reason
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.problem = None;
+    }
+
+    /// 原因输入框一改，上一次的提示就消失。
+    pub fn clear_problem(&mut self, cx: &mut Context<Self>) {
+        if self.problem.is_some() {
+            self.problem = None;
+            cx.notify();
+        }
+    }
+
+    /// 显示一条问题。
+    pub fn set_problem(&mut self, problem: String, cx: &mut Context<Self>) {
+        self.problem = Some(problem);
+        cx.notify();
+    }
+}
+
+impl Render for ReasonForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("reason-form")
+            .test_support()
+            .v_flex()
+            .p_4()
+            .gap_3()
+            .children(
+                self.impact
+                    .iter()
+                    .cloned()
+                    .map(|line| div().text_sm().child(line)),
+            )
+            .child(text_field(
+                "reason-text",
+                "原因",
+                &self.reason,
+                true,
+                self.problem.as_deref(),
+                cx,
+            ))
+    }
+}
+
+/// 一个下拉：第一项是"（未填）"，后面每一项是一个编码和它的名称，读出来的是编码。
+pub struct Pick {
+    state: Entity<SelectState<Vec<String>>>,
+    /// "（未填）"之后各项对应的编码，顺序与下拉一致。
+    values: Vec<String>,
+    /// 各项显示的名称，顺序与下拉一致。
+    names: Vec<String>,
+}
+
+/// 下拉里表示"没有填"的那一项。
+const NONE_OPTION: &str = "（未填）";
+
+impl Pick {
+    /// `selected` 是一开始选中的编码；`None` 时停在"（未填）"上。
+    pub fn new(
+        options: &[(String, String)],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let values: Vec<String> = options.iter().map(|(value, _)| value.clone()).collect();
+        // 下拉里各项的名称，第一项是"（未填）"，下标和下拉一致
+        let names: Vec<String> = std::iter::once(NONE_OPTION.to_string())
+            .chain(options.iter().map(|(_, name)| name.clone()))
+            .collect();
+        let selected_ix = selected.and_then(|value| values.iter().position(|found| found == value));
+        let state = cx.new(|cx| {
+            let mut state = SelectState::new(names.clone(), Some(IndexPath::new(0)), window, cx);
+            if let Some(ix) = selected_ix {
+                state.set_selected_index(Some(IndexPath::new(ix + 1)), window, cx);
+            }
+            state
+        });
+        Self {
+            state,
+            values,
+            names,
+        }
+    }
+
+    /// 选中的编码；选在"（未填）"上时是 `None`。
+    pub fn value(&self, cx: &App) -> Option<String> {
+        let ix = self.state.read(cx).selected_index(cx)?.row;
+        (ix > 0).then(|| self.values[ix - 1].clone())
+    }
+
+    /// 选中项显示的名称；选在"（未填）"上时是"（未填）"。
+    pub fn name(&self, cx: &App) -> String {
+        self.state
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|ix| self.names.get(ix.row).cloned())
+            .unwrap_or_else(|| NONE_OPTION.to_string())
+    }
+
+    /// 按编码选中一项（界面测试用）；没有这个编码时什么都不动。
+    pub fn select(&self, value: &str, window: &mut Window, cx: &mut App) {
+        if let Some(ix) = self.values.iter().position(|found| found == value) {
+            self.state.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(ix + 1)), window, cx)
+            });
+        }
+    }
+
+    fn control(&self, id: &'static str, disabled: bool) -> Select<Vec<String>> {
+        Select::new(&self.state)
+            .id(id)
+            .w_full()
+            .h(CONTROL_HEIGHT)
+            .disabled(disabled)
+    }
+}
+
+/// 一项下拉：说明在左上角，控件在下面；有错误时原因写在下面。
+///
+/// `locked` 为真时控件只读（例如修改档案时不在这里改的几项）。
+pub fn pick_field(
+    id: &'static str,
+    label: &'static str,
+    pick: &Pick,
+    required: bool,
+    locked: bool,
+    error: Option<&str>,
+) -> Field {
+    field()
+        .label(label)
+        .required(required)
+        .child(pick.control(id, locked))
+        .when_some(error, |this, error| this.error(error.to_string()))
+}
+
+/// 读表单时顺手收集问题：哪一项认不出来就记下"字段名 + 原因"，由页面写回表单就地显示。
+pub struct FormReader<'a> {
+    cx: &'a App,
+    /// 界面自己查出来的问题：字段名和原因。
+    pub errors: Vec<(&'static str, String)>,
+}
+
+impl<'a> FormReader<'a> {
+    pub fn new(cx: &'a App) -> Self {
+        Self {
+            cx,
+            errors: Vec::new(),
+        }
+    }
+
+    /// 输入框里的文字，去掉首尾空白。
+    pub fn text(&self, state: &Entity<InputState>) -> String {
+        state.read(self.cx).value().trim().to_string()
+    }
+
+    /// 日期；留空当作没填。写得认不出来时记一条问题并返回 `None`。
+    pub fn day(
+        &mut self,
+        state: &Entity<InputState>,
+        field: &'static str,
+        label: &str,
+    ) -> Option<hr_domain::civil::Date> {
+        let raw = self.text(state);
+        if raw.is_empty() {
+            return None;
+        }
+        match hr_domain::dates::parse_date_text(&raw) {
+            Some(hr_domain::dates::ParsedDate::Day(date)) => Some(date),
+            _ => {
+                self.errors
+                    .push((field, format!("{label}要写成 2026-03-15 这样的日期")));
+                None
+            }
+        }
+    }
+
+    /// 必填的日期：留空或认不出来都记一条问题，并先用今天占位。
+    ///
+    /// 领域模型的日期字段不带"空"，所以认不出来时也要给出一个值；只要记了问题，
+    /// 页面就不会拿这份内容去保存，占位的值到不了数据库。
+    pub fn required_day(
+        &mut self,
+        state: &Entity<InputState>,
+        field: &'static str,
+        label: &str,
+    ) -> hr_domain::civil::Date {
+        self.day(state, field, label).unwrap_or_else(|| {
+            if self.text(state).is_empty() {
+                self.errors.push((field, format!("请填写{label}")));
+            }
+            hr_domain::clock::today()
+        })
+    }
+
+    /// 必填的年份：留空或认不出来都记一条问题，并先用 0 占位（道理同 [`FormReader::required_day`]）。
+    pub fn required_year(
+        &mut self,
+        state: &Entity<InputState>,
+        field: &'static str,
+        label: &str,
+    ) -> i16 {
+        self.year(state, field, label).unwrap_or_else(|| {
+            if self.text(state).is_empty() {
+                self.errors.push((field, format!("请填写{label}")));
+            }
+            0
+        })
+    }
+
+    /// 年月；留空当作没填。写得认不出来时记一条问题并返回 `None`。
+    pub fn month(
+        &mut self,
+        state: &Entity<InputState>,
+        field: &'static str,
+        label: &str,
+    ) -> Option<hr_domain::dates::YearMonth> {
+        let raw = self.text(state);
+        if raw.is_empty() {
+            return None;
+        }
+        match hr_domain::dates::YearMonth::parse(&raw) {
+            Some(month) => Some(month),
+            None => {
+                self.errors
+                    .push((field, format!("{label}要写成 2026-03 这样的年月")));
+                None
+            }
+        }
+    }
+
+    /// 四位数的年份；留空当作没填。
+    pub fn year(
+        &mut self,
+        state: &Entity<InputState>,
+        field: &'static str,
+        label: &str,
+    ) -> Option<i16> {
+        let raw = self.text(state);
+        if raw.is_empty() {
+            return None;
+        }
+        match raw.parse::<i16>() {
+            Ok(year) if (1900..=9999).contains(&year) => Some(year),
+            _ => {
+                self.errors
+                    .push((field, format!("{label}要写成 2026 这样的四位数年份")));
+                None
+            }
+        }
+    }
+
+    /// 金额（元）；留空当作没填。返回的是"分"。
+    pub fn cents(
+        &mut self,
+        state: &Entity<InputState>,
+        field: &'static str,
+        label: &str,
+    ) -> Option<i64> {
+        match hr_domain::money::parse_cents(&self.text(state)) {
+            Ok(cents) => cents,
+            Err(error) => {
+                self.errors.push((field, format!("{label}：{error}")));
+                None
+            }
+        }
+    }
+}
+
+/// 页面请外壳去做的事。页面不认识外壳，跳转一律把请求交给外壳登记的回调（[`Navigator`]）。
+pub enum Go {
+    /// 切到某个页面。
+    Page(Page),
+    /// 到员工档案打开某人，并停在指定的页签。
+    Employee(EmployeeId, DetailTab),
+    /// 到「状态变动」给某人办理。
+    StatusChange(EmployeeId),
+}
+
+/// 页面把跳转请求交给外壳的通道。带上窗口：外壳要让某个页面选中一个人时，得往那个页面的下拉里写。
+pub type Bridge = Rc<dyn Fn(Go, &mut Window, &mut App)>;
+
+/// 页面里的跳转出口。外壳建好之后把回调登记进来（`connect`），之前调用 `go` 什么也不发生。
+#[derive(Default)]
+pub struct Navigator {
+    bridge: Option<Bridge>,
+}
+
+impl Navigator {
+    pub fn connect(&mut self, bridge: Bridge) {
+        self.bridge = Some(bridge);
+    }
+
+    pub fn go(&self, to: Go, window: &mut Window, cx: &mut App) {
+        if let Some(bridge) = &self.bridge {
+            bridge(to, window, cx);
+        }
+    }
+}
+
+/// 一个下拉：每项是一个编码和它的名称，读出来的是编码。
+///
+/// 和 [`Pick`] 不同，这里没有"（未填）"：第一项就是第一个可选项，用在必须选一个的地方
+/// （变动为哪种状态、离职原因）。选项可以整批换（[`Choice::replace`]），用在一个下拉跟着
+/// 另一个下拉变的场合。
+pub struct Choice {
+    state: Entity<SelectState<Vec<String>>>,
+    /// 各项对应的编码，顺序与下拉一致。
+    codes: Vec<String>,
+    /// 各项显示的名称，顺序与下拉一致。
+    names: Vec<String>,
+}
+
+impl Choice {
+    /// `selected` 是一开始选中的编码；没给或不在选项里时选第一项。选项是空的时候下拉里什么都没有。
+    pub fn new(
+        options: &[(String, String)],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let state = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let mut choice = Self {
+            state,
+            codes: Vec::new(),
+            names: Vec::new(),
+        };
+        choice.replace(options, selected, window, cx);
+        choice
+    }
+
+    /// 换一批选项；`selected` 是要选中的编码，不在新选项里时选第一项。
+    pub fn replace(
+        &mut self,
+        options: &[(String, String)],
+        selected: Option<&str>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let names: Vec<String> = options.iter().map(|(_, name)| name.clone()).collect();
+        let ix = selected
+            .and_then(|code| options.iter().position(|(value, _)| value == code))
+            .or(if options.is_empty() { None } else { Some(0) });
+        self.codes = options.iter().map(|(code, _)| code.clone()).collect();
+        self.names = names.clone();
+        self.state.update(cx, |state, cx| {
+            state.set_items(names, window, cx);
+            state.set_selected_index(ix.map(IndexPath::new), window, cx);
+        });
+    }
+
+    /// 选中的编码；没有选项时是 `None`。
+    pub fn code(&self, cx: &App) -> Option<String> {
+        let ix = self.state.read(cx).selected_index(cx)?.row;
+        self.codes.get(ix).cloned()
+    }
+
+    /// 选中项显示的名称；没有选项时是空串。
+    pub fn name(&self, cx: &App) -> String {
+        let ix = self.state.read(cx).selected_index(cx).map(|ix| ix.row);
+        ix.and_then(|ix| self.names.get(ix).cloned())
+            .unwrap_or_default()
+    }
+
+    /// 按编码选中一项（界面测试用）；没有这个编码时什么都不动。
+    pub fn select(&self, code: &str, window: &mut Window, cx: &mut App) {
+        if let Some(ix) = self.codes.iter().position(|found| found == code) {
+            self.state.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(ix)), window, cx)
+            });
+        }
+    }
+
+    /// 下拉的实体：要订阅它的选择事件时用。
+    pub fn entity(&self) -> &Entity<SelectState<Vec<String>>> {
+        &self.state
+    }
+
+    /// 下拉控件：铺满所在的一栏。`id` 在同一屏里不能重复，一行一个下拉时把行号拼进去。
+    pub fn control(&self, id: impl Into<ElementId>) -> Select<Vec<String>> {
+        Select::new(&self.state).id(id).w_full().h(CONTROL_HEIGHT)
+    }
+}
+
+/// 一项必选的下拉：说明在左上角，控件在下面；有错误时原因写在下面。
+pub fn choice_field(
+    id: &'static str,
+    label: &'static str,
+    choice: &Choice,
+    error: Option<&str>,
+) -> Field {
+    field()
+        .label(label)
+        .required(true)
+        .child(choice.control(id))
+        .when_some(error, |this, error| this.error(error.to_string()))
+}
+
+/// 组织信息的可选项（编号或编码的文字形式，加名称），给各类表单的下拉用。
+pub struct OrgOptions {
+    pub departments: Vec<(String, String)>,
+    pub positions: Vec<(String, String)>,
+    pub grades: Vec<(String, String)>,
+    pub categories: Vec<(String, String)>,
+}
+
+/// 选项里只留启用的那些，再补上 `current` 现在用的那一项（标上"已停用"）。
+///
+/// 不补的话，下拉里找不到现在用的那一项，一保存就被当成清空了。
+pub fn with_current(
+    all: Vec<(String, String, bool)>,
+    current: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut options: Vec<(String, String)> = all
+        .iter()
+        .filter(|(_, _, active)| *active)
+        .map(|(code, name, _)| (code.clone(), name.clone()))
+        .collect();
+    if let Some(current) = current
+        && let Some((code, name, _)) = all.iter().find(|(code, _, _)| code == current)
+        && !options.iter().any(|(value, _)| value == current)
+    {
+        options.push((code.clone(), format!("{name}（已停用）")));
+    }
+    options
+}
+
+/// 某一种组织档案的全部条目：编号（文字）、名称、是否启用。
+pub fn listed<T>(
+    items: Vec<T>,
+    parts: impl Fn(T) -> (String, String, bool),
+) -> Vec<(String, String, bool)> {
+    items.into_iter().map(parts).collect()
+}
+
+/// 名册的一列在界面上用的说明（导入第二步的下拉、名册预览的表头、选列对话框）。
+///
+/// 两层表头的列把上一层写在前面（"内退月生活费 · 税前金额"）；表头文字和别的列重复时
+/// （在职名册的两列"毕业院校和专业"），用各自左边那列的学历类型区分开，再分不出就带上列的键。
+pub fn roster_label(columns: &[RosterColumn], ix: usize) -> String {
+    let column = &columns[ix];
+    let base = match column.group {
+        Some(group) => format!("{group} · {}", column.header),
+        None => column.header.clone(),
+    };
+    let duplicated = columns
+        .iter()
+        .filter(|other| other.group == column.group && other.header == column.header)
+        .count()
+        > 1;
+    if !duplicated {
+        return base;
+    }
+    // 两列"毕业院校和专业"各自跟在"全日制学历学位 / 在职学历学位"后面，键是"<学历列的键>_school"
+    let owner = columns
+        .get(ix.wrapping_sub(1))
+        .filter(|previous| column.key == format!("{}_school", previous.key));
+    match owner {
+        Some(previous) => format!("{base}（{}）", previous.header),
+        None => format!("{base}（{}）", column.key),
+    }
+}
+
+impl OrgOptions {
+    /// 读出启用的部门、职务、职级、人员类别，再加上 `current` 现在用的那几项。
+    pub fn load(
+        service: &HrService,
+        current: &hr_domain::model::EmployeeInput,
+    ) -> Result<Self, AppError> {
+        let departments = listed(service.departments()?, |item| {
+            (
+                item.id.0.to_string(),
+                item.name,
+                item.status == hr_app::ItemStatus::Active,
+            )
+        });
+        let positions = listed(service.positions()?, |item| {
+            (
+                item.id.0.to_string(),
+                item.name,
+                item.status == hr_app::ItemStatus::Active,
+            )
+        });
+        let grades = listed(service.job_grades()?, |item| {
+            (
+                item.id.0.to_string(),
+                item.name,
+                item.status == hr_app::ItemStatus::Active,
+            )
+        });
+        let categories = listed(
+            service.dictionary_items(hr_domain::model::codes::dict::PERSON_CATEGORY)?,
+            |item| (item.code, item.name, item.enabled),
+        );
+        Ok(Self {
+            departments: with_current(
+                departments,
+                current.department_id.map(|id| id.0.to_string()).as_deref(),
+            ),
+            positions: with_current(
+                positions,
+                current.position_id.map(|id| id.0.to_string()).as_deref(),
+            ),
+            grades: with_current(
+                grades,
+                current.job_grade_id.map(|id| id.0.to_string()).as_deref(),
+            ),
+            categories: with_current(categories, current.category_code.as_deref()),
+        })
+    }
+}

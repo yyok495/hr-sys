@@ -1,0 +1,20 @@
+[package]
+name = "hr-ui"
+description = "HR_SYS 界面层：GPUI Kit 应用外壳与各页面"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit = { workspace = true }
+hr-app = { path = "../hr-app" }
+# 界面直接用到领域层的类型（日期、金额换算、掩码规则）；依赖方向仍是自上而下
+hr-domain = { path = "../hr-domain" }
+
+[dev-dependencies]
+# 无头界面测试需要 test-support（只在测试构建中启用）
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

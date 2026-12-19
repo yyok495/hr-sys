@@ -1,0 +1,146 @@
+//! 各页面。每个页面是一个独立的视图实体，由外壳按当前导航决定显示哪一个。
+//!
+//! 页面之间不互相引用：要跳到别的页面时告诉外壳（[`crate::AppShell::show_employee`]），
+//! 数据变了则碰一下共用的登记处（[`DataHub`]），其余页面各自重新取数。
+
+pub mod audit_log;
+pub mod backup;
+pub mod contracts;
+pub mod data_import;
+pub mod dictionary;
+pub mod employees;
+pub mod my_views;
+pub mod organization;
+pub mod parameters;
+pub mod reminders;
+pub mod roster;
+pub mod status_change;
+
+use std::sync::Arc;
+
+use gpui_kit::{AnyElement, App, AppContext, Entity, IntoElement, Window};
+
+use hr_app::{HrService, RosterKind};
+
+use crate::nav::Page;
+use crate::support::{Bridge, DataHub};
+
+pub use employees::DetailTab;
+
+/// 全部页面实体。程序启动时一次建好，切页面只是换着显示。
+pub struct Pages {
+    pub employees: Entity<employees::EmployeesPage>,
+    pub dictionary: Entity<dictionary::DictionaryPage>,
+    pub organization: Entity<organization::OrganizationPage>,
+    pub parameters: Entity<parameters::ParametersPage>,
+    pub audit_log: Entity<audit_log::AuditLogPage>,
+    pub backup: Entity<backup::BackupPage>,
+    pub contracts: Entity<contracts::ContractsPage>,
+    pub data_import: Entity<data_import::DataImportPage>,
+    pub status_change: Entity<status_change::StatusChangePage>,
+    pub reminders: Entity<reminders::RemindersPage>,
+    /// 四张名册页，下标同 [`RosterKind::ALL`]。
+    pub rosters: [Entity<roster::RosterPage>; 4],
+    pub my_views: Entity<my_views::MyViewsPage>,
+}
+
+impl Pages {
+    pub fn new(
+        service: Arc<HrService>,
+        hub: &Entity<DataHub>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let rosters = RosterKind::ALL.map(|kind| {
+            cx.new(|cx| roster::RosterPage::new(kind, Arc::clone(&service), hub, window, cx))
+        });
+        Self {
+            employees: cx
+                .new(|cx| employees::EmployeesPage::new(Arc::clone(&service), hub, window, cx)),
+            dictionary: cx
+                .new(|cx| dictionary::DictionaryPage::new(Arc::clone(&service), hub, window, cx)),
+            organization: cx.new(|cx| {
+                organization::OrganizationPage::new(Arc::clone(&service), hub, window, cx)
+            }),
+            parameters: cx
+                .new(|cx| parameters::ParametersPage::new(Arc::clone(&service), hub, window, cx)),
+            audit_log: cx
+                .new(|cx| audit_log::AuditLogPage::new(Arc::clone(&service), hub, window, cx)),
+            backup: cx.new(|cx| backup::BackupPage::new(Arc::clone(&service), hub, window, cx)),
+            contracts: cx
+                .new(|cx| contracts::ContractsPage::new(Arc::clone(&service), hub, window, cx)),
+            status_change: cx.new(|cx| {
+                status_change::StatusChangePage::new(Arc::clone(&service), hub, window, cx)
+            }),
+            data_import: cx
+                .new(|cx| data_import::DataImportPage::new(Arc::clone(&service), hub, window, cx)),
+            reminders: cx
+                .new(|cx| reminders::RemindersPage::new(Arc::clone(&service), hub, window, cx)),
+            rosters,
+            my_views: cx
+                .new(|cx| my_views::MyViewsPage::new(Arc::clone(&service), hub, window, cx)),
+        }
+    }
+
+    /// 某张名册的页面。
+    pub fn roster(&self, kind: RosterKind) -> &Entity<roster::RosterPage> {
+        &self.rosters[RosterKind::ALL
+            .iter()
+            .position(|found| *found == kind)
+            .expect("名册类型都在 ALL 里")]
+    }
+
+    /// 外壳建好之后登记跳转通道：页面里"去状态变动""查看这个人"这类按钮经过它回到外壳。
+    pub fn connect_shell(&self, bridge: Bridge, cx: &mut App) {
+        self.employees
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.contracts
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.data_import
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.status_change
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.reminders
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.my_views
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        for page in &self.rosters {
+            page.update(cx, |page, _| page.connect_shell(bridge.clone()));
+        }
+    }
+
+    /// 切到某个页面之前调用：让一到就要是最新数据的页面重新取数。
+    pub fn refresh(&self, page: Page, cx: &mut App) {
+        // 日志在别的页面操作之后才有新内容，每次切进来都重取
+        if page == Page::AuditLog {
+            self.audit_log.update(cx, |page, cx| page.reload(cx));
+        }
+    }
+
+    /// 某个页面此刻该显示的内容。
+    pub fn view(&self, page: Page, _cx: &App) -> AnyElement {
+        match page {
+            Page::Employees => self.employees.clone().into_any_element(),
+            Page::Organization => self.organization.clone().into_any_element(),
+            Page::Dictionary => self.dictionary.clone().into_any_element(),
+            Page::SystemParams => self.parameters.clone().into_any_element(),
+            Page::Backup => self.backup.clone().into_any_element(),
+            Page::AuditLog => self.audit_log.clone().into_any_element(),
+            Page::Contracts => self.contracts.clone().into_any_element(),
+            Page::DataImport => self.data_import.clone().into_any_element(),
+            Page::StatusChanges => self.status_change.clone().into_any_element(),
+            Page::Reminders => self.reminders.clone().into_any_element(),
+            Page::MyViews => self.my_views.clone().into_any_element(),
+            Page::RosterActive => self.roster(RosterKind::Active).clone().into_any_element(),
+            Page::RosterLeft => self.roster(RosterKind::Left).clone().into_any_element(),
+            Page::RosterEarlyRetired => self
+                .roster(RosterKind::EarlyRetired)
+                .clone()
+                .into_any_element(),
+            Page::RosterNotJoined => self
+                .roster(RosterKind::NotJoined)
+                .clone()
+                .into_any_element(),
+        }
+    }
+}

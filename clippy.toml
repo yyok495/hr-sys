@@ -1,0 +1,4 @@
+# clippy 配置（与 Cargo.toml 同目录即对整个 workspace 生效）。
+# lint 级别在 Cargo.toml 的 [workspace.lints] 中声明；此处只放阈值类配置。
+# 本项目的 MSRV 与 workspace.package.rust-version 保持一致。
+msrv = "1.100.0"

@@ -1,0 +1,10 @@
+# 本机网络说明：直连 crates.io（index.crates.io / static.crates.io）与 GitHub 均超时，
+# 因此把 crates.io 源替换为阿里云镜像（稀疏索引），以便不开代理也能构建。
+#
+# - Cargo.lock 里记录的仍是 crates.io 的正式来源，换回官方源时无需改动锁文件；
+# - 代理恢复后如需改回官方源：删除本文件，或执行 `cargo build --config 'source.crates-io.replace-with=""'`。
+[source.crates-io]
+replace-with = "aliyun"
+
+[source.aliyun]
+registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"

@@ -1,0 +1,8 @@
+# 工具链固定：stable 通道（本机 1.100.1），MSVC 目标。
+# 写成 "stable" 而非具体版本号，避免 rustup 把它视为与已安装的 stable-x86_64-pc-windows-msvc
+# 不同的工具链名而重新下载。
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
