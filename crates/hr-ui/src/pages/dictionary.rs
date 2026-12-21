@@ -11,7 +11,7 @@ use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Form, field};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::table::{
@@ -21,13 +21,17 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, TestSupportExt, Window, div, px,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, Stateful, StatefulInteractiveElement, Styled, TestSupportExt, Window,
+    div, px,
 };
 
 use hr_app::{DictItem, DictType, DictionaryGroup, HrService};
 
-use crate::metrics::{CONTROL_HEIGHT, HEADER_ROW_HEIGHT, ROW_HEIGHT, standard_button};
+use crate::grid::{self, TagKind};
+use crate::metrics::{
+    CONTROL_HEIGHT, HEADER_ROW_HEIGHT, ROW_HEIGHT, standard_button, standard_input,
+};
 use crate::support::{self, DataHub, form_dialog, success, text_field};
 use crate::table_fit::{self, ColumnWidths, FitsColumns, MIN_COLUMN_WIDTH};
 use crate::widgets;
@@ -81,6 +85,16 @@ impl TableDelegate for DictItemDelegate {
 
     fn rows_count(&self, _: &App) -> usize {
         self.items.len()
+    }
+
+    // 斑马纹只画在数据行上，见 grid::zebra_row
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        grid::zebra_row(row_ix, cx)
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -161,12 +175,20 @@ impl TableDelegate for DictItemDelegate {
             }
             "status" => {
                 // 标签外面套一层横向布局才保持自身宽度：直接放进单元格会被拉伸成整格宽，列一宽就成了长条
-                let tag = if item.enabled {
-                    Tag::success().child("启用")
+                let enabled = item.enabled;
+                let kind = if enabled {
+                    TagKind::Success
                 } else {
-                    Tag::secondary().child("停用")
+                    TagKind::Neutral
                 };
-                div().h_flex().child(tag).into_any_element()
+                div()
+                    .h_flex()
+                    .child(grid::status_tag(
+                        kind,
+                        if enabled { "启用" } else { "停用" },
+                        cx,
+                    ))
+                    .into_any_element()
             }
             _ => cell(format!("{} 条", item.reference_count)).into_any_element(),
         }
@@ -218,9 +240,9 @@ impl ItemForm {
             "这个取值的含义或适用范围",
             cx,
         );
-        // 名称一改，上一次"没填名称"的提示就该消失
-        cx.subscribe_in(&name, window, |this, _, _: &InputEvent, _, cx| {
-            if this.name_error.take().is_some() {
+        // 名称一改，上一次"没填名称"的提示就该消失（只认内容改动，光标移进移出不算）
+        cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| {
+            if crate::support::content_changed(event) && this.name_error.take().is_some() {
                 cx.notify();
             }
         })
@@ -270,11 +292,7 @@ impl Render for ItemForm {
             field()
                 .label("编码")
                 .description("数据里实际保存的值；留空则按名称自动生成。一经使用不再修改")
-                .child(
-                    Input::new(&self.code)
-                        .id("dict-item-code")
-                        .h(CONTROL_HEIGHT),
-                )
+                .child(standard_input(&self.code).id("dict-item-code"))
         });
         div()
             .id("dict-item-form")
@@ -811,7 +829,7 @@ impl DictionaryPage {
             .h_full()
             .child(
                 div().p_3().flex_shrink_0().child(
-                    Input::new(&self.search)
+                    standard_input(&self.search)
                         .id("dictionary-search")
                         .prefix(Icon::new(IconName::Search)),
                 ),
@@ -874,7 +892,7 @@ impl DictionaryPage {
                 .into_any_element();
         };
         let count = self.table.read(cx).delegate().items.len();
-        let subtitle = format!("{} · 共 {count} 个取值", selected.usage);
+        let subtitle = format!("共 {count} 个取值");
         let read_only = selected.group.read_only();
         let selected_item = self.selected_item(cx);
         let nothing_selected = selected_item.is_none();
@@ -917,6 +935,13 @@ impl DictionaryPage {
                 actions,
                 cx,
             ))
+            // 用途是一整句话，接在标题后面读不成句（"……编码固定。· 共 5 个取值"），单独占一行
+            .child(
+                div()
+                    .px_4()
+                    .pb_3()
+                    .child(muted_note(&selected.usage, &theme)),
+            )
             .when_some(self.load_error.clone(), |card, error| {
                 card.child(widgets::error_banner(&error, cx))
             })
@@ -924,7 +949,6 @@ impl DictionaryPage {
                 // 列宽跟着表格的实际宽度伸缩，窗口变宽时各列铺满卡片
                 table_fit::host(&self.table, &cx.entity()).child(
                     DataTable::new(&self.table)
-                        .stripe(true)
                         .bordered(false)
                         .with_size(ROW_HEIGHT)
                         .header_row_height(HEADER_ROW_HEIGHT),

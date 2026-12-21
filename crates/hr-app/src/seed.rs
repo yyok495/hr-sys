@@ -1,8 +1,9 @@
-//! 首次启动时预置的数据字典（设计方案 6.5 节）。
+//! 预置的数据字典（设计方案 6.5 节）。
 //!
 //! 三种维护方式：预置可改（来自现有表格的 8 个、参照国家标准的 5 个、系统建议的 3 个）、
 //! 使用者自建（年度考核等次，取值已由使用者 2026-12-19 确认）、系统内置只读（3 个）。
 //! 预置只执行一次：库里已经做过预置就不再写入，使用者后来改的名称、停用的取值都不会被覆盖。
+//! 程序后来新增的预置取值（新状态、新变动类型）由 [`top_up`] 每次启动按编码补齐，同样不动已有的。
 //! 国家标准的取值以现行有效版本为准，上线前请使用者核对一遍（设计方案的要求）。
 
 use hr_domain::model::codes;
@@ -163,6 +164,8 @@ fn types() -> Vec<TypeSeed> {
                     RosterKind::NotJoined,
                 ),
                 status_item(codes::status::LEFT, "离职", false, RosterKind::Left),
+                // 退休是独立状态（使用者 2026-12-21 定），仍归入离职人员花名册
+                status_item(codes::status::RETIRED, "退休", false, RosterKind::Left),
             ],
         ),
         kind(
@@ -208,6 +211,7 @@ fn types() -> Vec<TypeSeed> {
                 plain(codes::change_type::RESUME, "复岗"),
                 plain(codes::change_type::LEAVE, "离职"),
                 plain(codes::change_type::RETIRE, "退休"),
+                plain(codes::change_type::REHIRE, "复职"),
             ],
         ),
         kind(
@@ -224,11 +228,12 @@ fn types() -> Vec<TypeSeed> {
         kind(
             codes::dict::EDUCATION_MODE,
             "教育形式",
-            "教育背景是全日制还是在职。",
+            "教育背景是全日制还是非全日制。",
             business,
             vec![
                 plain(codes::education_mode::FULL_TIME, "全日制"),
-                plain(codes::education_mode::IN_SERVICE, "在职"),
+                // 原来叫"在职"，按终端用户 2026-12-20 评审意见改名；编码不变，已有数据不受影响
+                plain(codes::education_mode::IN_SERVICE, "非全日制"),
             ],
         ),
         kind(
@@ -244,11 +249,12 @@ fn types() -> Vec<TypeSeed> {
         kind(
             codes::dict::QUALIFICATION_KIND,
             "证书类别",
-            "职称与资格：职称、职业资格。",
+            "职称与资格：职称、职业资格、职业技能等级。",
             business,
             vec![
                 plain(codes::qualification_kind::TITLE, "职称"),
                 plain(codes::qualification_kind::CERTIFICATE, "职业资格"),
+                plain(codes::qualification_kind::SKILL_LEVEL, "职业技能等级"),
             ],
         ),
         kind(
@@ -328,6 +334,10 @@ fn types() -> Vec<TypeSeed> {
                 plain("parent", "父母"),
                 plain("child", "子女"),
                 plain("sibling", "兄弟姐妹"),
+                // GB/T 4761-2008《家庭关系代码》一位代码表里的两类（终端用户 2026-12-20 评审意见）；
+                // "其他亲属""朋友""同事""其他"保留：紧急联系人不限于国标里的亲属关系
+                plain("grandchild", "孙子女"),
+                plain("grandparent", "祖父母"),
                 plain("other_relative", "其他亲属"),
                 plain("friend", "朋友"),
                 plain("colleague", "同事"),
@@ -391,7 +401,10 @@ fn types() -> Vec<TypeSeed> {
                 builtin(codes::audit::REGISTER, "登记"),
                 builtin(codes::audit::MODIFY, "修改"),
                 builtin(codes::audit::VOID, "作废"),
+                builtin(codes::audit::UNVOID, "撤销作废"),
                 builtin(codes::audit::STATUS_CHANGE, "状态变动"),
+                builtin(codes::audit::UNDO_CHANGE, "撤销变动"),
+                builtin(codes::audit::RETIRE_PLAN, "设置退休计划"),
                 builtin(codes::audit::IMPORT, "导入"),
                 builtin(codes::audit::EXPORT, "导出"),
                 builtin(codes::audit::VIEW_SENSITIVE, "查看敏感信息"),
@@ -412,6 +425,26 @@ pub fn apply(storage: &mut Storage, at: &str, by: &str) -> Result<bool, StorageE
         return Ok(false);
     }
     let tx = storage.transaction()?;
+    insert_missing(&tx, at, by)?;
+    repo::system::set_setting(&tx, SEEDED_SETTING, "1", at)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// 补齐预置：程序升级后新增的预置取值（新的在岗状态、变动类型、操作类型），库里还没有的按编码补进去。
+/// 每次启动都调用；已有的取值（使用者改过名、停用过的）一律不动。返回补了几条。
+///
+/// 没有物理删除取值的功能，所以"库里没有这个编码"只可能是从没预置过，补进去不会覆盖任何东西。
+pub fn top_up(storage: &mut Storage, at: &str, by: &str) -> Result<usize, StorageError> {
+    let tx = storage.transaction()?;
+    let added = insert_missing(&tx, at, by)?;
+    tx.commit()?;
+    Ok(added)
+}
+
+/// 把预置清单里库里还没有的字典类型和取值写进去（在调用方的事务里）。返回补了几条取值。
+fn insert_missing(tx: &rusqlite::Connection, at: &str, by: &str) -> Result<usize, StorageError> {
+    let mut added = 0;
     for kind in types() {
         let dict_type = DictType {
             code: kind.code.to_string(),
@@ -419,11 +452,18 @@ pub fn apply(storage: &mut Storage, at: &str, by: &str) -> Result<bool, StorageE
             usage: kind.usage.to_string(),
             group: kind.group,
         };
-        let existing = repo::dict::dict_types(&tx)?;
+        let existing = repo::dict::dict_types(tx)?;
         if !existing.iter().any(|found| found.code == kind.code) {
-            repo::dict::insert_dict_type(&tx, &dict_type, at)?;
+            repo::dict::insert_dict_type(tx, &dict_type, at)?;
         }
-        let present = repo::dict::dict_items(&tx, kind.code)?;
+        let present = repo::dict::dict_items(tx, kind.code)?;
+        // 补进去的取值排在最后，不打乱已有的先后
+        let next_order = present
+            .iter()
+            .map(|found: &DictItem| found.sort_order)
+            .max()
+            .unwrap_or(0);
+        let mut appended = 0usize;
         for (order, item) in kind.items.iter().enumerate() {
             if present
                 .iter()
@@ -442,12 +482,16 @@ pub fn apply(storage: &mut Storage, at: &str, by: &str) -> Result<bool, StorageE
                 builtin: item.builtin,
                 reference_count: 0,
             };
-            repo::dict::insert_dict_item(&tx, &mut record, at, by)?;
+            if !present.is_empty() {
+                // 已有的库里按"排在最后"补
+                appended += 1;
+                record.sort_order = next_order + appended as u32;
+            }
+            repo::dict::insert_dict_item(tx, &mut record, at, by)?;
+            added += 1;
         }
     }
-    repo::system::set_setting(&tx, SEEDED_SETTING, "1", at)?;
-    tx.commit()?;
-    Ok(true)
+    Ok(added)
 }
 
 #[cfg(test)]
@@ -536,16 +580,41 @@ mod tests {
                 .find(|item| item.code == code)
                 .expect("有这个取值")
         };
-        // 五个在岗状态都是程序依赖的取值，名册口径在属性上
+        // 六个在岗状态都是程序依赖的取值，名册口径在属性上
         for status in [
             codes::status::ON_DUTY,
             codes::status::STANDBY,
             codes::status::EARLY_RETIRED,
             codes::status::NOT_JOINED,
             codes::status::LEFT,
+            codes::status::RETIRED,
         ] {
             assert!(item(codes::dict::EMPLOYMENT_STATUS, status).builtin);
         }
+        // 退休归离职人员花名册、不计在职（使用者 2026-12-21 定）
+        let retired = item(codes::dict::EMPLOYMENT_STATUS, codes::status::RETIRED);
+        assert_eq!(retired.attrs.roster, Some(RosterKind::Left));
+        assert_eq!(retired.attrs.counts_as_active, Some(false));
+        assert_eq!(
+            item(codes::dict::CHANGE_TYPE, codes::change_type::REHIRE).name,
+            "复职"
+        );
+        assert_eq!(
+            item(
+                codes::dict::EDUCATION_MODE,
+                codes::education_mode::IN_SERVICE
+            )
+            .name,
+            "非全日制"
+        );
+        assert_eq!(
+            item(
+                codes::dict::QUALIFICATION_KIND,
+                codes::qualification_kind::SKILL_LEVEL
+            )
+            .name,
+            "职业技能等级"
+        );
         assert_eq!(
             item(codes::dict::EMPLOYMENT_STATUS, codes::status::LEFT)
                 .attrs
@@ -560,5 +629,78 @@ mod tests {
             .map(|item| item.name)
             .collect();
         assert_eq!(grades, ["优秀", "合格", "基本合格", "不合格"]);
+    }
+
+    #[test]
+    fn top_up_adds_new_preset_items_without_touching_existing_ones() {
+        let dir = TempDir::new("top_up");
+        let at = "2026-12-19 09:00:00";
+        let (mut storage, _) = Storage::open(&OpenOptions::new(&dir.0, at)).expect("新建数据文件");
+        apply(&mut storage, at, "测试").expect("预置");
+        // 假装这是升级前的库：没有后来新增的八个取值；使用者改过一个名称、停用过一个取值
+        {
+            let tx = storage.transaction().expect("事务");
+            for (type_code, code) in [
+                (codes::dict::EMPLOYMENT_STATUS, codes::status::RETIRED),
+                (codes::dict::CHANGE_TYPE, codes::change_type::REHIRE),
+                (codes::dict::AUDIT_ACTION, codes::audit::UNVOID),
+                (codes::dict::AUDIT_ACTION, codes::audit::UNDO_CHANGE),
+                (codes::dict::AUDIT_ACTION, codes::audit::RETIRE_PLAN),
+                (
+                    codes::dict::QUALIFICATION_KIND,
+                    codes::qualification_kind::SKILL_LEVEL,
+                ),
+                (codes::dict::CONTACT_RELATIONSHIP, "grandchild"),
+                (codes::dict::CONTACT_RELATIONSHIP, "grandparent"),
+            ] {
+                tx.execute(
+                    "DELETE FROM dict_item WHERE type_code = ?1 AND code = ?2",
+                    [type_code, code],
+                )
+                .expect("去掉新增的取值");
+            }
+            tx.execute(
+                "UPDATE dict_item SET name = '个人辞职' WHERE type_code = ?1 AND code = 'resign'",
+                [codes::dict::DEPARTURE_REASON],
+            )
+            .expect("改名");
+            tx.execute(
+                "UPDATE dict_item SET enabled = 0 WHERE type_code = ?1 AND code = 'friend'",
+                [codes::dict::CONTACT_RELATIONSHIP],
+            )
+            .expect("停用");
+            tx.commit().expect("提交");
+        }
+
+        assert_eq!(top_up(&mut storage, at, "测试").expect("补齐"), 8);
+        assert_eq!(
+            top_up(&mut storage, at, "测试").expect("再补一次"),
+            0,
+            "补过就不再补"
+        );
+
+        let items = repo::dict::all_dict_items(storage.connection()).expect("全部取值");
+        let find = |type_code: &str, code: &str| {
+            items
+                .iter()
+                .find(|item| item.type_code == type_code && item.code == code)
+                .cloned()
+                .unwrap_or_else(|| panic!("找不到 {type_code}/{code}"))
+        };
+        let retired = find(codes::dict::EMPLOYMENT_STATUS, codes::status::RETIRED);
+        assert_eq!(retired.name, "退休");
+        assert!(retired.builtin);
+        assert_eq!(retired.attrs.roster, Some(RosterKind::Left));
+        // 补进去的排在已有取值的后面
+        assert!(
+            retired.sort_order
+                > find(codes::dict::EMPLOYMENT_STATUS, codes::status::LEFT).sort_order
+        );
+        // 使用者改过、停用过的一律不动；"在职"改名的迁移只认旧名称，这里不重复处理
+        assert_eq!(
+            find(codes::dict::DEPARTURE_REASON, "resign").name,
+            "个人辞职"
+        );
+        assert!(!find(codes::dict::CONTACT_RELATIONSHIP, "friend").enabled);
     }
 }

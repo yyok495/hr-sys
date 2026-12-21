@@ -9,7 +9,7 @@ mod structured;
 use std::sync::Arc;
 
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::tag::Tag;
@@ -24,7 +24,7 @@ use hr_app::{HrService, ParameterView};
 use hr_domain::model::codes;
 use hr_domain::params::ParamKind;
 
-use crate::metrics::{CONTROL_HEIGHT, standard_button};
+use crate::metrics::{CONTROL_HEIGHT, standard_button, standard_input};
 use crate::support::{self, DataHub, form_dialog};
 use crate::widgets;
 use structured::{RuleKind, StructuredForm};
@@ -163,8 +163,11 @@ impl ParametersPage {
                     .collect();
                 // 哪一项一改，各行上一次保存时的问题提示就该消失
                 for row in &self.rows {
-                    cx.subscribe_in(&row.input, window, |this, _, _: &InputEvent, _, cx| {
-                        this.clear_problems(cx);
+                    cx.subscribe_in(&row.input, window, |this, _, event: &InputEvent, _, cx| {
+                        // 只认内容改动：光标移进、移出不清提示（见 support::content_changed）
+                        if crate::support::content_changed(event) {
+                            this.clear_problems(cx);
+                        }
                     })
                     .detach();
                 }
@@ -386,6 +389,7 @@ impl ParametersPage {
         card.into_any_element()
     }
 
+    /// 一行：名称和说明在左，当前值在中间，"保存 / 恢复默认"在右。
     fn render_row(&self, row: &ParamRow, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let key = row.view.key.clone();
@@ -434,15 +438,23 @@ impl ParametersPage {
                 this.child(div().text_xs().text_color(theme.danger).child(problem))
             });
 
+        // 输入区的宽度按内容的长短定：数字、下拉短，标题模板这类长文字才给宽的。
+        // 以前一律 360px，填一两个数字的框也拖得很长，看上去像要填一句话
+        let control_width = match row.view.kind {
+            ParamKind::Integer | ParamKind::IntegerList => px(160.),
+            ParamKind::Choice(_) => px(240.),
+            ParamKind::Text => px(480.),
+            ParamKind::Structured => px(520.),
+        };
         let control: AnyElement = match row.view.kind {
             ParamKind::Choice(_) => div()
-                .w(px(360.))
+                .w(control_width)
                 .child(
                     Select::new(row.select.as_ref().expect("选择题的参数有下拉")).h(CONTROL_HEIGHT),
                 )
                 .into_any_element(),
             ParamKind::Structured => div()
-                .w(px(360.))
+                .w(control_width)
                 .h_flex()
                 .items_center()
                 .gap_2()
@@ -451,7 +463,6 @@ impl ParametersPage {
                         .flex_1()
                         .min_w_0()
                         .text_sm()
-                        .text_color(theme.muted_foreground)
                         .overflow_hidden()
                         .child(structured_summary(&row.view)),
                 )
@@ -464,8 +475,8 @@ impl ParametersPage {
                 )
                 .into_any_element(),
             _ => div()
-                .w(px(360.))
-                .child(Input::new(&row.input).id(prefix.clone()).h(CONTROL_HEIGHT))
+                .w(control_width)
+                .child(standard_input(&row.input).id(prefix.clone()))
                 .into_any_element(),
         };
         let save_key = key.to_string();
@@ -481,21 +492,15 @@ impl ParametersPage {
             .border_color(theme.border)
             .child(description)
             .child(control)
+            // 两个按钮并排、整体靠右，占固定的宽度：没有"恢复默认"的行，"保存"也落在同一个位置
             .child(
                 div()
-                    .v_flex()
-                    .gap_1()
+                    .w(px(180.))
                     .flex_shrink_0()
-                    .child(
-                        standard_button(format!("{prefix}-save"))
-                            .primary()
-                            .label("保存")
-                            .disabled(!dirty)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let key = save_key.clone();
-                                this.save_key(&key, window, cx)
-                            })),
-                    )
+                    .h_flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_2()
                     .when(customized, |this| {
                         this.child(
                             standard_button(format!("{prefix}-reset"))
@@ -504,16 +509,30 @@ impl ParametersPage {
                                     this.reset_key(&key, window, cx)
                                 })),
                         )
-                    }),
+                    })
+                    .child(
+                        // 改过之后"保存"才是主按钮；没改的时候是灰的次要按钮，
+                        // 以前一排排淡色的主按钮看上去像每一项都急着要保存
+                        standard_button(format!("{prefix}-save"))
+                            .w(px(64.))
+                            .when(dirty, |button| button.primary())
+                            .when(!dirty, |button| button.secondary())
+                            .label("保存")
+                            .disabled(!dirty)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let key = save_key.clone();
+                                this.save_key(&key, window, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
 }
-
 impl Render for ParametersPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let groups = self.groups();
-        let mut list = div().v_flex().gap_4();
+        // 窗口最大化时每行不要跟着拉得太宽：名称和输入框隔着半个屏幕不好对照
+        let mut list = div().v_flex().gap_4().max_w(px(1180.));
         for (ix, group) in groups.iter().enumerate() {
             list = list.child(self.render_group(ix, group, cx));
         }

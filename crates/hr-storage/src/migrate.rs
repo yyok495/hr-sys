@@ -9,7 +9,11 @@ use rusqlite::Connection;
 use crate::error::StorageError;
 
 /// 全部迁移脚本，按版本从小到大排列。
-pub const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/001_init.sql"))];
+pub const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/001_init.sql")),
+    (2, include_str!("../migrations/002_employee_photo.sql")),
+    (3, include_str!("../migrations/003_review_fixes.sql")),
+];
 
 /// 本程序支持的最新结构版本。
 pub fn latest_version() -> i64 {
@@ -74,7 +78,9 @@ mod tests {
     fn an_empty_database_is_brought_up_to_date_in_one_go() {
         let mut conn = Connection::open_in_memory().expect("内存库");
         assert_eq!(current_version(&conn).unwrap(), 0);
-        assert_eq!(apply(&mut conn).unwrap(), vec![1]);
+        let done = apply(&mut conn).unwrap();
+        assert_eq!(done.first(), Some(&1), "第一个脚本建基础表");
+        assert_eq!(done.len(), MIGRATIONS.len(), "空库一次升到最新");
         assert_eq!(current_version(&conn).unwrap(), latest_version());
         // 再执行一次没有事情可做
         assert_eq!(apply(&mut conn).unwrap(), Vec::<i64>::new());
@@ -88,5 +94,19 @@ mod tests {
             .expect("假装是更新的程序建的");
         let error = apply(&mut conn).expect_err("不能用旧程序打开新库");
         assert!(matches!(error, StorageError::NewerSchema(_)));
+    }
+
+    #[test]
+    fn the_transition_table_literals_in_migration_003_match_the_domain() {
+        // 迁移靠逐字比对识别"没改过的旧默认值"，两段 JSON 必须和领域层的常量一字不差
+        let sql = &MIGRATIONS[2].1;
+        assert!(
+            sql.contains(hr_domain::params::PREVIOUS_STATUS_FLOW_JSON),
+            "迁移 003 里的旧默认流转表和 hr-domain 不一致"
+        );
+        assert!(
+            sql.contains(hr_domain::params::STATUS_FLOW_JSON),
+            "迁移 003 里的新默认流转表和 hr-domain 不一致"
+        );
     }
 }

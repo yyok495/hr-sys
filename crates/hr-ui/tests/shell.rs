@@ -24,7 +24,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext, ElementId, Entity, MouseButton, Role, TestAppContext, Window,
     WindowAppearance, point, px, size,
 };
-use hr_app::{EmployeeId, HrService};
+use hr_app::HrService;
 use hr_ui::pages::dictionary::DictionaryPage;
 use hr_ui::pages::employees::{DetailTab, EmployeesPage};
 use hr_ui::theme::{APPEARANCE_SETTING, Appearance, decode};
@@ -89,7 +89,10 @@ fn widths_total(widths: &[gpui_kit::Pixels]) -> f32 {
 }
 
 /// 员工列表各列的基准宽度，与 `pages::employees` 里的列定义一致。
-const EMPLOYEE_BASE_WIDTHS: [f32; 8] = [92., 80., 96., 84., 92., 56., 108., 104.];
+const EMPLOYEE_BASE_WIDTHS: [f32; 9] = [56., 92., 80., 96., 84., 92., 56., 108., 104.];
+
+/// 各列铺满表格时留出的余量（见 `table_fit` 里的同名常量）：铺满之后各列之和比表格宽度少这么多。
+const FILL_SLACK: f32 = 2.;
 
 /// 取员工档案页的实体。
 fn employees_page(shell: &Entity<AppShell>, cx: &App) -> Entity<EmployeesPage> {
@@ -281,7 +284,8 @@ fn sidebar_groups_fold_and_unfold(cx: &mut TestAppContext) {
     let (window, _shell) = open_shell(cx);
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        for group in ["人员信息", "工资", "社保", "报表", "系统管理"] {
+        for group in ["人员信息", "组织与岗位", "工资", "社保", "报表", "系统管理"]
+        {
             assert!(nav_item(window, group).is_some(), "一级菜单应有「{group}」");
         }
         assert!(nav_item(window, "劳动合同").is_some(), "当前组的页面应展开");
@@ -302,6 +306,47 @@ fn sidebar_groups_fold_and_unfold(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(nav_item(window, "数据字典").is_none(), "再点组名应收起");
     });
+}
+
+/// "组织与岗位"单独是一级菜单（终端用户 2026-12-20 评审提出，使用者 2026-12-21 接受）：
+/// 一级项直接就是这一页，不再套一层只有一项的二级菜单；点它进去，面包屑只有一级。
+#[gpui_kit::test]
+fn organization_is_a_top_level_item_of_its_own(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 同名的菜单项只有一个：既是模块名也是页面名，没有重复的一项
+        let same_named = window
+            .find_all_by_role(Role::TreeItem)
+            .into_iter()
+            .filter(|item| item.label() == Some("组织与岗位"))
+            .count();
+        assert_eq!(same_named, 1, "「组织与岗位」只出现一次");
+        click_nav_item(window, "组织与岗位", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).page(),
+            Page::Organization,
+            "点一级项直接进到这一页"
+        );
+        let item = nav_item(window, "组织与岗位").expect("一级项还在");
+        assert_eq!(item.selected(), Some(true), "当前页面的菜单项应是选中状态");
+    });
+    assert!(
+        Page::Organization.is_whole_group(),
+        "面包屑按这个判断只画一级"
+    );
+    assert_eq!(
+        Page::Organization.group_index(),
+        Some(1),
+        "排在「人员信息」之后"
+    );
+    assert!(
+        !Page::Contracts.is_whole_group() && !Page::Employees.is_whole_group(),
+        "别的页面照旧两级"
+    );
 }
 
 /// 从别的入口（全局搜索、面包屑）跳进一个收起的组，它的二级菜单自动展开。
@@ -376,6 +421,28 @@ fn sidebar_collapses_and_expands(cx: &mut TestAppContext) {
             assert!(
                 nav_item(window, "数据字典").is_some(),
                 "图标栏里各页面应直接可点"
+            );
+            // 图标按模块分组：模块之间（到期提醒 → 在职人员名册）的空隙，
+            // 要比同一个模块里相邻两项（数据字典 → 系统参数）之间的大
+            let within = nav_item(window, "系统参数")
+                .expect("系统参数")
+                .bounds()
+                .top()
+                - nav_item(window, "数据字典")
+                    .expect("数据字典")
+                    .bounds()
+                    .bottom();
+            let between = nav_item(window, "在职人员名册")
+                .expect("在职人员名册")
+                .bounds()
+                .top()
+                - nav_item(window, "到期提醒")
+                    .expect("到期提醒")
+                    .bounds()
+                    .bottom();
+            assert!(
+                between > within,
+                "模块之间的空隙应更大：模块间 {between:?}，模块内 {within:?}"
             );
             window.find("page-host").bounds().left()
         })
@@ -461,19 +528,24 @@ fn ctrl_k_focuses_the_global_search(cx: &mut TestAppContext) {
 fn selecting_an_employee_shows_the_detail(cx: &mut TestAppContext) {
     let (window, shell) = open_shell(cx);
     let page = cx.update(|cx| employees_page(&shell, cx));
+    // 列表按工号排序。无头窗口里表格只画得下前面几行（现在是最多 6 行），所以点第 0 行：
+    // 示例里再加工号更靠前的人也不受影响（以前点的是张三丰，前面的人一多他就排到画不出来的位置了）
+    let (row_ix, id, name) = cx.update(|cx| {
+        let row = &page.read(cx).visible_rows()[0];
+        (0usize, row.id, row.name.clone())
+    });
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(
             window.try_find("employee-detail-empty").is_some(),
             "未选中时应显示引导"
         );
-        // 列表按工号排序，第 3 行是李四方（编号 2）
-        window.click(table_row(2), cx);
+        window.click(table_row(row_ix), cx);
     });
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(page.read(cx).selected_id(), Some(EmployeeId(2)));
-        assert_eq!(page.read(cx).visible_rows()[2].name, "李四方");
+        assert_eq!(page.read(cx).selected_id(), Some(id));
+        assert_eq!(page.read(cx).visible_rows()[row_ix].name, name);
         assert!(
             window.try_find("employee-detail-empty").is_none(),
             "选中后引导应消失"
@@ -502,7 +574,9 @@ fn selecting_an_employee_shows_the_detail(cx: &mut TestAppContext) {
 fn employees_page_filters_rows(cx: &mut TestAppContext) {
     let (window, shell) = open_shell(cx);
     let page = cx.update(|cx| employees_page(&shell, cx));
-    assert_eq!(cx.update(|cx| page.read(cx).visible_rows().len()), 12);
+    // 没作废的示例员工都在（示例里另有一份已作废的，默认不列）
+    let listed = hr_app::sample::listed_count();
+    assert_eq!(cx.update(|cx| page.read(cx).visible_rows().len()), listed);
 
     let _unused = cx.update_window(window, |_, window, cx| {
         page.update(cx, |page, cx| page.search("E2021012", window, cx));
@@ -517,7 +591,7 @@ fn employees_page_filters_rows(cx: &mut TestAppContext) {
         page.update(cx, |page, cx| page.search("", window, cx));
     });
     let _unused = cx.update_window(window, |_, _window, cx| {
-        assert_eq!(page.read(cx).visible_rows().len(), 12);
+        assert_eq!(page.read(cx).visible_rows().len(), listed);
     });
 }
 
@@ -566,10 +640,10 @@ fn wide_window_fills_the_table_with_the_columns(cx: &mut TestAppContext) {
         let widths = page.read(cx).column_widths(cx);
         assert!(
             table.size.width > px(1000.),
-            "宽窗口下列表应明显宽于基准宽度之和 716：{table:?}"
+            "宽窗口下列表应明显宽于基准宽度之和 772：{table:?}"
         );
         assert!(
-            (widths_total(&widths) - f32::from(table.size.width)).abs() < 1.,
+            (widths_total(&widths) - (f32::from(table.size.width) - FILL_SLACK)).abs() < 1.,
             "各列之和应等于表格宽度：{widths:?}"
         );
         for (width, base) in widths.iter().zip(EMPLOYEE_BASE_WIDTHS) {
@@ -586,7 +660,7 @@ fn wide_window_fills_the_table_with_the_columns(cx: &mut TestAppContext) {
             .expect("表头至少有一列");
         let right_gap = f32::from(table.right()) - f32::from(last_header.bounds().right());
         assert!(
-            right_gap.abs() < 1.5,
+            (right_gap - FILL_SLACK).abs() < 1.5,
             "最后一列离表格右边缘差 {right_gap}px"
         );
     });
@@ -611,7 +685,7 @@ fn narrow_window_keeps_the_base_widths(cx: &mut TestAppContext) {
         let widths = page.read(cx).column_widths(cx);
         assert!(
             table.size.width < px(716.),
-            "窄窗口下列表应窄于基准宽度之和 716：{table:?}"
+            "窄窗口下列表应窄于基准宽度之和 772：{table:?}"
         );
         for (width, base) in widths.iter().zip(EMPLOYEE_BASE_WIDTHS) {
             assert!(
@@ -644,7 +718,7 @@ fn resizing_the_window_refits_the_columns(cx: &mut TestAppContext) {
             "拉宽窗口后各列应变宽：{widths:?}"
         );
         assert!(
-            (widths_total(&widths) - f32::from(table.size.width)).abs() < 1.,
+            (widths_total(&widths) - (f32::from(table.size.width) - FILL_SLACK)).abs() < 1.,
             "拉宽后各列之和应等于表格宽度：{widths:?} {table:?}"
         );
     });
@@ -689,7 +763,7 @@ fn dragged_column_width_survives_a_refresh(cx: &mut TestAppContext) {
             "被拖的列应加宽 60px，实际加了 {grown}px"
         );
         assert!(
-            (widths_total(&widths) - f32::from(table.size.width)).abs() < 1.,
+            (widths_total(&widths) - (f32::from(table.size.width) - FILL_SLACK)).abs() < 1.,
             "拖动后各列之和仍应等于表格宽度：{widths:?}"
         );
         for (width, old) in widths[1..].iter().zip(&before[1..]) {
@@ -735,7 +809,7 @@ fn dictionary_table_fills_its_card_on_a_wide_window(cx: &mut TestAppContext) {
             "宽窗口下取值表应宽于基准宽度之和 816：{table:?}"
         );
         assert!(
-            (widths_total(&widths) - f32::from(table.size.width)).abs() < 1.,
+            (widths_total(&widths) - (f32::from(table.size.width) - FILL_SLACK)).abs() < 1.,
             "各列之和应等于表格宽度：{widths:?}"
         );
         for (width, base) in widths.iter().zip(base) {

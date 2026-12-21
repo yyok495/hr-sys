@@ -128,6 +128,8 @@ impl HrService {
                 mask: ctx.mask,
                 reveal_sensitive,
                 retirement_rules: &ctx.retirement_rules,
+                policy_start: ctx.policy_start,
+                retirement_age_original: ctx.retirement_age_original,
             };
             let mut picked: Vec<(u32, String, Employee, Records)> = Vec::new();
             for employee in
@@ -136,7 +138,11 @@ impl HrService {
                 if rules.roster_of(&employee.input.employment_status) != Some(kind) {
                     continue;
                 }
-                let records = Records::load(storage, employee.id)?;
+                let records = Records::load(
+                    storage,
+                    employee.id,
+                    hr_domain::status_flow::is_departure(&employee.input.employment_status),
+                )?;
                 let order = ctx.names.department_order(employee.input.department_id);
                 let number = employee.input.employee_no.clone();
                 picked.push((order, number, employee, records));

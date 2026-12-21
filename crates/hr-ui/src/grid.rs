@@ -6,13 +6,14 @@
 
 use std::borrow::Cow;
 
+use gpui_kit::component::Colorize as _;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, IntoElement, ParentElement, Stateful, Styled, Window,
-    div, px,
+    App, AppContext, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, Stateful, Styled, Window, div, px,
 };
 
 use crate::metrics::{HEADER_ROW_HEIGHT, ROW_HEIGHT};
@@ -78,6 +79,38 @@ pub enum TagKind {
     Info,
 }
 
+/// 一个状态标签。中性的状态用柔和样式（浅底、彩色字），需要立刻注意的两种保持实心。
+///
+/// 使用者 2026-12-19 评审后同意把标签改柔和：原先"启用""现行""登记"全是实心色块加白字，
+/// 一列十几个非常抢眼，真正要留意的"紧急""已过期"反而被淹没。所以：
+/// - 成功（启用、现行、登记、新增）、提示（即将到期、修改）用柔和样式；
+/// - 提醒（紧急）、危险（已过期、作废、有错误）仍是实心，橙和红只留给它们；
+/// - 中性沿用组件库的次要标签。
+///
+/// 柔和样式的文字色：浅色主题下把语义色加深两成（橙色原色在浅底上对比度不够），
+/// 深色主题下语义色本来就是浅色，直接用。
+pub fn status_tag(kind: TagKind, text: impl Into<SharedString>, cx: &App) -> Tag {
+    let theme = cx.theme();
+    let tag = match kind {
+        TagKind::Neutral => Tag::secondary(),
+        TagKind::Warning => Tag::warning(),
+        TagKind::Danger => Tag::danger(),
+        TagKind::Success => tinted_tag(theme.success, cx),
+        TagKind::Info => tinted_tag(theme.info, cx),
+    };
+    tag.child(text.into())
+}
+
+/// 柔和标签：语义色 14% 的底、加深的字、32% 的细边。
+fn tinted_tag(color: Hsla, cx: &App) -> Tag {
+    let text = if cx.theme().is_dark() {
+        color
+    } else {
+        color.darken(0.2)
+    };
+    Tag::custom(color.opacity(0.14), text, color.opacity(0.32))
+}
+
 /// 一格里显示的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GridCell {
@@ -90,6 +123,8 @@ pub enum GridCell {
     Problem(String),
     /// 等宽字体：编码、工号。
     Mono(String),
+    /// 链接样式的文字（如行尾的"去处理"）：只是看上去像链接，点击仍然点的是整行。
+    Link(String),
     Tag(TagKind, String),
     /// 没有内容，显示成"—"。
     Empty,
@@ -163,6 +198,15 @@ impl TableDelegate for GridTable {
         self.rows.len()
     }
 
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        zebra_row(row_ix, cx)
+    }
+
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let column = &self.columns[col_ix];
         Column::new(column.key, column.title.as_ref())
@@ -200,16 +244,10 @@ impl TableDelegate for GridTable {
             Some(GridCell::Mono(text)) => {
                 plain(text.clone()).font_family(theme.mono_font_family.clone())
             }
+            Some(GridCell::Link(text)) => plain(text.clone()).text_color(theme.link),
             Some(GridCell::Tag(kind, text)) => {
                 // 标签外面套一层横向布局才保持自身宽度：直接放进单元格会被拉伸成整格宽
-                let tag = match kind {
-                    TagKind::Neutral => Tag::secondary(),
-                    TagKind::Success => Tag::success(),
-                    TagKind::Warning => Tag::warning(),
-                    TagKind::Danger => Tag::danger(),
-                    TagKind::Info => Tag::info(),
-                };
-                div().h_flex().child(tag.child(text.clone()))
+                div().h_flex().child(status_tag(*kind, text.clone(), cx))
             }
             // 没有内容或越界都显示成"—"
             Some(GridCell::Empty) | None => {
@@ -231,18 +269,32 @@ pub fn new_table(
             .row_selectable(selectable)
             .cell_selectable(false)
             .col_selectable(false)
+            // 通用表格没有实现点击表头排序：关掉之后表头不再画排序图标，
+            // 免得让人以为点了能排（员工档案、数据字典两页自己实现了排序，不受影响）
+            .sortable(false)
     })
 }
 
 /// 把表摆进卡片：外面这一层在排版后拿到表格的实际宽度，列宽跟着伸缩。
+///
+/// 不开组件库的斑马纹（`stripe`）：它会在最后一行下面接着画一排排空的斑马行把表格填满，
+/// 数据少的页（操作日志、备份列表）看上去像缺了数据的空行。斑马纹由 [`zebra_row`] 只画在数据行上。
 pub fn host<P: 'static>(table: &Entity<TableState<GridTable>>, page: &Entity<P>) -> Stateful<Div> {
     table_fit::host(table, page).child(
         DataTable::new(table)
-            .stripe(true)
             .bordered(false)
             .with_size(ROW_HEIGHT)
             .header_row_height(HEADER_ROW_HEIGHT),
     )
+}
+
+/// 一行数据本身的容器：单数行铺斑马纹的底色，行的编号沿用组件库的规则（`("row", 行号)`，测试靠它找行）。
+///
+/// 选中、悬停时的底色由组件库在这之后铺，会盖过斑马纹，不用自己处理。
+pub(crate) fn zebra_row(row_ix: usize, cx: &App) -> Stateful<Div> {
+    div()
+        .id(ElementId::from(("row", row_ix)))
+        .when(row_ix % 2 == 1, |row| row.bg(cx.theme().tokens.table_even))
 }
 
 /// 换掉表里的行并重画。

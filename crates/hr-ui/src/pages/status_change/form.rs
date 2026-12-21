@@ -1,7 +1,8 @@
 //! 「状态变动」的办理表单（对话框内容）：办理一次状态变动，或者状态不变、只调整部门、职务、职级、类别。
 //!
 //! 对话框下半部分始终列出"办理后会变成什么"，确认按钮在右下角；服务层按字段报回的问题就地显示。
-//! 离职、内退的附加信息跟着"变动为"出现。
+//! 离职、内退的附加信息跟着"变动为"出现；退休不用选离职原因；复职（离职、退休→在岗）多出本次入职日期
+//! 和复职后的部门、职务、职级、类别。
 
 use gpui_kit::component::form::Form;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -41,6 +42,9 @@ impl ChangeKind {
         }
     }
 }
+
+/// "办理后"说明的最后一条：办完怎么撤、撤的时候注意什么。先说最要紧的那件事（不会自动撤销）。
+const IRREVERSIBLE_NOTE: &str = "办完不会自动撤销：办错了，到员工档案的「履历」页签撤销最新的一次变动（要填原因）；之后又办过别的变动的，要先撤销后面的。";
 
 /// 表单填好的一次变动，已经带上生效日期和原因。
 pub enum Change {
@@ -84,8 +88,12 @@ pub struct ChangeForm {
     employee: EmployeeId,
     /// 办理的人的姓名，写进"办理后"的说明。
     person: String,
+    /// 办理的人的工号（复职时说明"工号不变"）。
+    employee_no: String,
     /// 打开表单时的档案，用来判断调整时哪几项真的改了。
     original: EmployeeInput,
+    /// 打开表单时的在岗状态编码：离职、退休的人变回在岗是复职。
+    from_status: String,
     status_name: String,
     targets: Vec<StatusTarget>,
     target: Choice,
@@ -196,8 +204,11 @@ impl ChangeForm {
             &allowance_before.clone(),
             &allowance_after.clone(),
         ] {
-            cx.subscribe_in(state, window, |this, _, _: &InputEvent, _, cx| {
-                this.clear_problems(cx);
+            cx.subscribe_in(state, window, |this, _, event: &InputEvent, _, cx| {
+                // 只认内容改动：光标移进、移出不清提示（见 support::content_changed）
+                if crate::support::content_changed(event) {
+                    this.clear_problems(cx);
+                }
             })
             .detach();
         }
@@ -205,7 +216,9 @@ impl ChangeForm {
             kind: material.kind,
             employee: material.employee.id,
             person: input.name.clone(),
+            employee_no: input.employee_no.clone(),
             original: input.clone(),
+            from_status: input.employment_status.clone(),
             status_name: material.status_name.to_string(),
             targets,
             target,
@@ -319,6 +332,35 @@ impl ChangeForm {
         self.target.code(cx).as_deref() == Some(codes::status::EARLY_RETIRED)
     }
 
+    /// 选中的目标状态是不是退休：离职原因固定记"退休"，不用选。
+    fn is_retire(&self, cx: &App) -> bool {
+        self.target.code(cx).as_deref() == Some(codes::status::RETIRED)
+    }
+
+    /// 这次变动是不是复职：离职、退休的人变回在岗（使用者 2026-12-21 定：沿用原工号，本公司工龄不连续）。
+    fn is_rehire(&self, cx: &App) -> bool {
+        let Some(to) = self.target.code(cx) else {
+            return false;
+        };
+        hr_domain::status_flow::is_rehire(&self.from_status, &to)
+    }
+
+    /// 对话框的标题：复职单独叫"办理复职"，其余按办的事叫。
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            ChangeKind::Adjust => ChangeKind::Adjust.title(),
+            // 离职、退休的人按默认流转表只有"复职"一个去向；流转表改过、另有去向的仍叫"办理状态变动"
+            ChangeKind::Status
+                if self.targets.len() == 1
+                    && self.targets[0].to == codes::status::ON_DUTY
+                    && hr_domain::status_flow::is_departure(&self.from_status) =>
+            {
+                "办理复职"
+            }
+            ChangeKind::Status => ChangeKind::Status.title(),
+        }
+    }
+
     /// 调整时真正改了的几项；没改的不给值。
     fn field_change(&self, cx: &App) -> FieldChange {
         let original = &self.original;
@@ -379,7 +421,15 @@ impl ChangeForm {
         let change = match self.kind {
             ChangeKind::Status => {
                 let to = self.target.code(cx).unwrap_or_default();
-                let extra = if self.is_leave(cx) {
+                let extra = if self.is_rehire(cx) {
+                    // 复职：带了部门、职务、职级、类别里改过的几项，没改的沿用上次的
+                    StatusExtra::Rehire {
+                        fields: self.field_change(cx),
+                    }
+                } else if self.is_retire(cx) {
+                    // 退休：离职原因固定记"退休"，服务层登记离职信息
+                    StatusExtra::None
+                } else if self.is_leave(cx) {
                     StatusExtra::Leave {
                         reason: self.leave_reason.code(cx).unwrap_or_default(),
                         severance_note: reader.text(&self.severance_note),
@@ -441,15 +491,34 @@ impl ChangeForm {
         match self.kind {
             ChangeKind::Status => {
                 let to_name = self.target.name(cx);
+                let date_label = if self.is_rehire(cx) {
+                    "本次入职日期"
+                } else {
+                    "生效日期"
+                };
                 lines.push(format!(
                     "{}：在岗状态由「{}」变为「{to_name}」。",
                     self.person, self.status_name
                 ));
                 lines.push(format!(
-                    "登记为「{}」，生效日期 {date}。",
+                    "登记为「{}」，{date_label} {date}。",
                     type_name(&self.change_type.code(cx).unwrap_or_default())
                 ));
-                if self.is_leave(cx) {
+                // 调整过的组织信息，"由什么变为什么"（调整那一种办法的同一个说法）
+                let differences = self.differences(cx);
+                if self.is_rehire(cx) {
+                    lines.push(format!(
+                        "工号不变（{}）；进入本公司时间改为 {date}，本公司工龄从这次入职重新算，最初进入本公司的日期单独保留。",
+                        self.employee_no
+                    ));
+                    if !differences.is_empty() {
+                        lines.push(format!("{}：{}。", self.person, differences.join("，")));
+                    }
+                } else if self.is_retire(cx) {
+                    lines.push(
+                        "同时登记离职信息：离职原因固定为「退休」。上报的离职人员花名册里照常有这个人，系统里可以按状态单独筛出退休的。".to_string(),
+                    );
+                } else if self.is_leave(cx) {
                     let amount = reader.text(&self.severance_amount);
                     let compensation = if amount.is_empty() {
                         String::new()
@@ -461,49 +530,52 @@ impl ChangeForm {
                         self.leave_reason.name(cx)
                     ));
                 } else if self.is_early_retirement(cx) {
+                    // 没填的写"未登记"，填了的带上单位，拼进同一句话才读得顺
                     let money = |text: String| {
                         if text.is_empty() {
                             "未登记".to_string()
                         } else {
-                            text
+                            format!("{text} 元")
                         }
                     };
                     lines.push(format!(
-                        "同时登记内退信息：月生活费（税前）{} 元、（税后）{} 元。",
+                        "同时登记内退信息：月生活费（税前）{}、（税后）{}。",
                         money(reader.text(&self.allowance_before)),
                         money(reader.text(&self.allowance_after))
                     ));
                 }
             }
             ChangeKind::Adjust => {
-                let now = [
-                    ("部门", self.department.name(cx)),
-                    ("职务", self.position.name(cx)),
-                    ("职级", self.job_grade.name(cx)),
-                    ("类别", self.category.name(cx)),
-                ];
-                let differences: Vec<String> = self
-                    .before
-                    .iter()
-                    .zip(now)
-                    .filter(|((_, before), (_, now))| before != now)
-                    .map(|((label, before), (_, now))| format!("{label}：{before} → {now}"))
-                    .collect();
+                let differences = self.differences(cx);
                 if differences.is_empty() {
                     lines.push("还没有改动任何一项：选了和现在不一样的才会登记。".to_string());
                 } else {
-                    lines.push(format!("{}：{}。", self.person, differences.join("；")));
+                    // 和状态变动那一句同一个说法："由什么变为什么"
+                    lines.push(format!("{}：{}。", self.person, differences.join("，")));
                     if let Some(code) = self.adjust_change_type(cx) {
                         lines.push(format!("登记为「{}」，生效日期 {date}。", type_name(code)));
                     }
                 }
             }
         }
-        lines.push(
-            "这次变动会写进变动履历和操作日志，不能直接撤销；办错了要按相反的方向再办一次。"
-                .to_string(),
-        );
+        lines.push(IRREVERSIBLE_NOTE.to_string());
         lines
+    }
+
+    /// 部门、职务、职级、类别里和打开表单时不一样的几项：`部门由「财务部」变为「审计部」`。
+    fn differences(&self, cx: &App) -> Vec<String> {
+        let now = [
+            ("部门", self.department.name(cx)),
+            ("职务", self.position.name(cx)),
+            ("职级", self.job_grade.name(cx)),
+            ("类别", self.category.name(cx)),
+        ];
+        self.before
+            .iter()
+            .zip(now)
+            .filter(|((_, before), (_, now))| before != now)
+            .map(|((label, before), (_, now))| format!("{label}由「{before}」变为「{now}」"))
+            .collect()
     }
 
     // --- 界面测试用的入口 -------------------------------------------------------
@@ -609,6 +681,7 @@ impl ChangeForm {
 
     /// "办理状态变动"的输入项。
     fn render_status(&self, cx: &App) -> AnyElement {
+        let rehire = self.is_rehire(cx);
         let mut form = Form::new()
             .columns(2)
             .child(choice_field(
@@ -623,16 +696,43 @@ impl ChangeForm {
                 &self.change_type,
                 self.error(&["change_type"]).as_deref(),
             ))
+            // 复职时这个日期是本次入职的日期：进入本公司时间改成它，本公司工龄从它重新算
             .child(self.date(
                 "change-effective-on",
-                "生效日期",
+                if rehire {
+                    "本次入职日期"
+                } else {
+                    "生效日期"
+                },
                 &self.effective_on,
                 true,
                 &["effective_date"],
                 cx,
             ))
             .child(self.text("change-note", "说明", &self.note, false, &[], cx));
-        if self.is_leave(cx) {
+        if rehire {
+            // 复职后的部门、职务、职级、类别：预填上次的，改了的才生效
+            form = form
+                .child(self.pick(
+                    "change-department",
+                    "部门",
+                    &self.department,
+                    &["department_id"],
+                ))
+                .child(self.pick("change-position", "职务", &self.position, &["position_id"]))
+                .child(self.pick(
+                    "change-job-grade",
+                    "职级",
+                    &self.job_grade,
+                    &["job_grade_id"],
+                ))
+                .child(self.pick(
+                    "change-category",
+                    "类别",
+                    &self.category,
+                    &["category_code"],
+                ));
+        } else if self.is_leave(cx) {
             form = form
                 .child(choice_field(
                     "change-leave-reason",
@@ -721,16 +821,27 @@ impl Render for ChangeForm {
             ChangeKind::Adjust => self.render_adjust(cx),
         };
         let theme = cx.theme().clone();
+        let impact = self.impact(cx);
+        // 最后一条固定是"办完怎么撤"的提示，其余是会变成什么；第一条最要紧，加粗
+        let (notes, warning) = impact
+            .split_last()
+            .map_or((&impact[..], None), |(last, rest)| {
+                (rest, Some(last.as_str()))
+            });
         let impact = widgets::card(cx)
             .p_3()
             .v_flex()
-            .gap_1()
+            .gap_2()
             .child(div().text_sm().font_semibold().child("办理后"))
-            .children(
-                self.impact(cx)
-                    .into_iter()
-                    .map(|line| div().text_sm().child(line)),
-            );
+            .children(notes.iter().enumerate().map(|(ix, line)| {
+                div()
+                    .text_sm()
+                    .when(ix == 0, |line| line.font_semibold())
+                    .child(line.clone())
+            }))
+            .when_some(warning, |card, warning| {
+                card.child(widgets::warning_line("change-warning", warning, cx))
+            });
         div()
             .id("change-form")
             .test_support()

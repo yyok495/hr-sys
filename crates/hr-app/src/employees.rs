@@ -1,13 +1,15 @@
-//! 员工档案：列表、详情、登记、修改、作废。
+//! 员工档案：列表、详情、登记、修改、作废与撤销作废。
 //!
 //! 身份证号、电话、地址在传给界面之前已经掩码；完整身份证号要单独申请（[`HrService::reveal_id_number`]）并记日志。
 //! 部门、职务、职级、类别、在岗状态这几项不能在"修改档案"里直接改，要通过状态变动留下履历。
+//! 工号保存之后不能修改（使用者 2026-12-21 定）：服务层拒绝，界面上是只读的。
 
 use hr_domain::contract::{self, Expiry};
 use hr_domain::dates::{self, YearMonth};
 use hr_domain::employee as rules;
 use hr_domain::model::codes;
 use hr_domain::model::{Contract, Employee, EmployeeId, EmployeeInput, RosterKind};
+use hr_domain::status_flow;
 use hr_storage::repo;
 
 use crate::error::AppError;
@@ -16,7 +18,7 @@ use crate::model::{
     EmployeeDetail, EmployeeRow, LeaveRecord, QualificationRecord, StatusChangeRecord,
     sequence_label,
 };
-use crate::service::{Context, HrService, Records, check_dict, describe_change};
+use crate::service::{Context, HrService, Records, check_dict, describe_change, keyword_hits};
 
 const ENTITY_EMPLOYEE: &str = "employee";
 
@@ -60,6 +62,7 @@ fn row_of(employee: &Employee, ctx: &Context, contracts: &[Contract]) -> Employe
         tenure: input.work_start_date.map_or_else(String::new, |start| {
             hr_domain::tenure::tenure_months(start, ctx.today, ctx.tenure_cutoff).to_string()
         }),
+        voided: employee.voided,
     }
 }
 
@@ -100,6 +103,8 @@ pub(crate) fn contract_record(
 pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -> EmployeeDetail {
     let input = &employee.input;
     let current = contract::current_contract(&records.contracts, ctx.today);
+    // 履历里最新的一条没撤销的变动：只有它能撤销
+    let latest_live = records.changes.iter().rev().find(|change| !change.voided);
     EmployeeDetail {
         row: row_of(employee, ctx, &records.contracts),
         ethnicity: ctx.names.dict(
@@ -122,6 +127,11 @@ pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -
         system_tenure: input.group_entry_date.map_or_else(String::new, |start| {
             hr_domain::tenure::tenure_months(start, ctx.today, ctx.tenure_cutoff).to_string()
         }),
+        // 复职过的人"进入本公司时间"是最近一次入职，最初的日期单独给出
+        first_joined_company_on: input
+            .first_entry_date
+            .filter(|first| Some(*first) != input.company_entry_date)
+            .map(dates::format_day),
         address: ctx.mask.mask_address(&input.address),
         emergency_contact_name: input.emergency_contact_name.clone(),
         emergency_contact_relation: ctx.names.dict(
@@ -188,12 +198,13 @@ pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -
                     .map_or_else(String::new, dates::format_day),
             })
             .collect(),
-        // 履历新的在前
+        // 履历新的在前。只有这个人的最新一条、没撤销过、带编号快照的变动可以撤销（档案作废了的也不能）
         changes: records
             .changes
             .iter()
             .rev()
             .map(|change| StatusChangeRecord {
+                id: change.id,
                 date: dates::format_day(change.effective_date),
                 title: ctx
                     .names
@@ -201,6 +212,15 @@ pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -
                 description: describe_change(&change.before, &change.after),
                 reason: change.reason.clone(),
                 operator: change.operator.clone(),
+                voided: change.voided,
+                void_reason: change.void_reason.clone(),
+                can_undo: !employee.voided
+                    && change.before_ref.is_some()
+                    && latest_live.is_some_and(|latest| latest.id == change.id),
+                undo_description: change
+                    .before_ref
+                    .as_ref()
+                    .map(|_| describe_change(&change.after, &change.before)),
             })
             .collect(),
         assessments: records
@@ -216,16 +236,15 @@ pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -
                     .dict(codes::dict::ASSESSMENT_GRADE, &record.grade_code),
             })
             .collect(),
-        departure: records.departure.as_ref().map(|record| LeaveRecord {
-            id: record.id,
-            leave_on: dates::format_day(record.leave_date),
-            reason_code: record.reason.clone(),
-            reason: ctx
-                .names
-                .dict(codes::dict::DEPARTURE_REASON, &record.reason),
-            severance_note: record.severance_note.clone(),
-            severance_amount_cents: record.severance_amount_cents,
-        }),
+        departure: records
+            .departure
+            .as_ref()
+            .map(|record| leave_record(record, ctx)),
+        past_departures: records
+            .past_departures
+            .iter()
+            .map(|record| leave_record(record, ctx))
+            .collect(),
         early_retirement: records
             .early_retirement
             .as_ref()
@@ -235,18 +254,44 @@ pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -
                 allowance_before_tax_cents: record.allowance_before_tax_cents,
                 allowance_after_tax_cents: record.allowance_after_tax_cents,
             }),
+        retirement: crate::retirement::view_of(input, ctx),
+    }
+}
+
+/// 一条离职记录在详情里的样子。
+fn leave_record(record: &hr_domain::model::Departure, ctx: &Context) -> LeaveRecord {
+    LeaveRecord {
+        id: record.id,
+        leave_on: dates::format_day(record.leave_date),
+        reason_code: record.reason.clone(),
+        reason: ctx
+            .names
+            .dict(codes::dict::DEPARTURE_REASON, &record.reason),
+        severance_note: record.severance_note.clone(),
+        severance_amount_cents: record.severance_amount_cents,
     }
 }
 
 impl HrService {
-    /// 员工列表：按工号排好，再按条件筛。
+    /// 员工列表：按工号排好，再按条件筛。勾了"显示已作废的档案"时已作废的也列出来（行上带作废标记）。
     pub fn employees(&self, filter: &crate::EmployeeFilter) -> Result<Vec<EmployeeRow>, AppError> {
         self.read(|storage| {
             let ctx = Context::load(storage)?;
+            let query = repo::employee::EmployeeQuery {
+                include_voided: filter.include_voided,
+                ..repo::employee::EmployeeQuery::default()
+            };
             let mut rows = Vec::new();
-            for employee in
-                repo::employee::employees(storage, &repo::employee::EmployeeQuery::default())?
-            {
+            for employee in repo::employee::employees(storage, &query)? {
+                // 身份证号的匹配在这里做：行数据里只有掩码
+                if !keyword_hits(
+                    &filter.keyword,
+                    &employee.input.name,
+                    &employee.input.employee_no,
+                    &employee.input.id_number,
+                ) {
+                    continue;
+                }
                 let contracts = repo::records::contracts(storage, employee.id, false)?;
                 rows.push(row_of(&employee, &ctx, &contracts));
             }
@@ -255,14 +300,18 @@ impl HrService {
         })
     }
 
-    /// 一名员工的完整档案。
+    /// 一名员工的完整档案。已作废的档案也取得到（行上带作废标记），界面据此只读展示并给出"撤销作废"。
     pub fn employee_detail(&self, id: EmployeeId) -> Result<Option<EmployeeDetail>, AppError> {
         self.read(|storage| {
-            let Some(employee) = live_employee(storage, id)? else {
+            let Some(employee) = repo::employee::employee(storage, id)? else {
                 return Ok(None);
             };
             let ctx = Context::load(storage)?;
-            let records = Records::load(storage, id)?;
+            let records = Records::load(
+                storage,
+                id,
+                status_flow::is_departure(&employee.input.employment_status),
+            )?;
             Ok(Some(detail_of(&employee, &records, &ctx)))
         })
     }
@@ -379,10 +428,19 @@ impl HrService {
                 && let Some(other) = repo::employee::employee_by_id_number(storage, id_number)?
                 && other.id != employee.id
             {
-                issues.error(
-                    "id_number",
-                    format!("这个身份证号已经登记在 {} 名下", other.input.name),
-                );
+                let message = if status_flow::is_departure(&other.input.employment_status) {
+                    // 复职沿用原来的档案和工号（使用者 2026-12-21 定），所以不给再登记一份
+                    format!(
+                        "这个身份证号对应已{}的 {}（工号 {}）。复职不用重新登记：请到「人员信息 › 状态变动」里给这个人办理复职",
+                        ctx.names
+                            .dict(codes::dict::EMPLOYMENT_STATUS, &other.input.employment_status),
+                        other.input.name,
+                        other.input.employee_no
+                    )
+                } else {
+                    format!("这个身份证号已经登记在 {} 名下", other.input.name)
+                };
+                issues.error("id_number", message);
             }
             // 只有提醒没有错误的照常保存
             if issues.has_errors() {
@@ -396,19 +454,25 @@ impl HrService {
     /// 登记一名新员工，或修改一名已有员工的档案。
     ///
     /// 工号为空时自动生成。居民身份证号里带着出生日期和性别，档案里没填的这两项从号码里补上。
-    /// 修改时部门、职务、职级、类别、在岗状态变了会被拒绝，这几项要到「状态变动」里办理；
-    /// 已离职、未正式入职的人不能再改档案。
+    /// 修改时工号不能改（使用者 2026-12-21 定）；部门、职务、职级、类别、在岗状态变了会被拒绝，
+    /// 这几项要到「状态变动」里办理；已离职、退休、未正式入职的人不能再改档案。
     pub fn save_employee(&self, employee: &mut Employee) -> Result<(), AppError> {
         // 号码有问题时这里不报错，下面的校验会给出具体的说明
         let _ = rules::fill_from_id_card(&mut employee.input);
         let creating = employee.id.0 == 0;
-        if creating && employee.input.employee_no.trim().is_empty() {
-            // 工号必须在校验之前生成，否则校验会报"工号没填"
-            let year = employee
-                .input
-                .company_entry_date
-                .map_or(hr_domain::clock::today().year(), |date| date.year());
-            employee.input.employee_no = self.read(|conn| Ok(next_employee_no(conn, year)))?;
+        if creating {
+            if employee.input.employee_no.trim().is_empty() {
+                // 工号必须在校验之前生成，否则校验会报"工号没填"
+                let year = employee
+                    .input
+                    .company_entry_date
+                    .map_or(hr_domain::clock::today().year(), |date| date.year());
+                employee.input.employee_no = self.read(|conn| Ok(next_employee_no(conn, year)))?;
+            }
+            // 初次进入本公司的日期：登记时就是进入本公司的日期，以后复职也不变
+            if employee.input.first_entry_date.is_none() {
+                employee.input.first_entry_date = employee.input.company_entry_date;
+            }
         }
         self.check_employee(employee)?;
         self.transaction(|tx| {
@@ -417,11 +481,33 @@ impl HrService {
                 // 新增：工号上面已经生成好了
             } else {
                 let Some(stored) = repo::employee::employee(tx, employee.id)? else {
-                    return Err(AppError::message("这名员工不存在，可能已经被作废"));
+                    return Err(AppError::message("这名员工不存在"));
                 };
-                if !hr_domain::status_flow::adjustment_allowed(&stored.input.employment_status) {
+                if stored.voided {
                     return Err(AppError::message(
-                        "已离职或未正式入职的人员不能再修改档案；如需更正，请先作废相关的变动记录",
+                        "这份档案已经作废，不能修改；要继续用请先撤销作废",
+                    ));
+                }
+                // 工号保存后不能修改（终端用户 2026-12-20 评审意见，使用者 2026-12-21 定"绝对不可改"）
+                if employee.input.employee_no.trim() != stored.input.employee_no.trim() {
+                    let mut issues = hr_domain::Issues::new();
+                    issues.error(
+                        "employee_no",
+                        format!(
+                            "工号保存后不能修改（现在是 {}）。确属录错，只能作废后重新登记",
+                            stored.input.employee_no
+                        ),
+                    );
+                    return Err(AppError::Issues(issues));
+                }
+                employee.input.employee_no = stored.input.employee_no.clone();
+                // 不在表单里的几项（初次入职日期、退休计划）沿用库里的值，不被表单提交的空值覆盖
+                employee
+                    .input
+                    .keep_program_managed_fields_from(&stored.input);
+                if !status_flow::adjustment_allowed(&stored.input.employment_status) {
+                    return Err(AppError::message(
+                        "已离职、退休或未正式入职的人员不能再修改档案；复职请到「人员信息 › 状态变动」办理，变动办错了可以在员工详情的「变动履历」里撤销",
                     ));
                 }
                 let changed = rules::changed_fields(&stored.input, &employee.input);
@@ -499,6 +585,7 @@ impl HrService {
     }
 
     /// 作废一名员工（录错了、重复登记了）。记录还留在库里，工号和身份证号可以给别人再用。
+    /// 作废用于误建、重复登记；人员离职、退休走状态变动。作废之后可以撤销（[`HrService::unvoid_employee`]）。
     pub fn void_employee(&self, id: EmployeeId, reason: &str) -> Result<(), AppError> {
         let reason = reason.trim();
         if reason.is_empty() {
@@ -508,13 +595,10 @@ impl HrService {
             let Some(employee) = repo::employee::employee(tx, id)? else {
                 return Err(AppError::message("这名员工不存在"));
             };
-            repo::employee::void_employee(tx, id, &hr_domain::clock::now_text(), &self.operator)
-                .map_err(|err| match err {
-                    hr_storage::StorageError::NotFound(_) => {
-                        AppError::message("这名员工已经作废过了")
-                    }
-                    other => other.into(),
-                })?;
+            if employee.voided {
+                return Err(AppError::message("这名员工已经作废过了"));
+            }
+            repo::employee::void_employee(tx, id, &hr_domain::clock::now_text(), &self.operator)?;
             self.audit(
                 tx,
                 codes::audit::VOID,
@@ -522,6 +606,67 @@ impl HrService {
                 &id.0.to_string(),
                 format!(
                     "作废员工 {}（{}）：{reason}",
+                    employee.input.name, employee.input.employee_no
+                ),
+                "",
+            )
+        })
+    }
+
+    /// 这名员工名下有多少条履历、多少份合同、有没有办过离职或内退：作废之前提醒"有履历的人不要作废"。
+    pub fn employee_history_count(
+        &self,
+        id: EmployeeId,
+    ) -> Result<crate::model::EmployeeHistoryCount, AppError> {
+        self.read(|storage| {
+            let records = Records::load(storage, id, false)?;
+            Ok(crate::model::EmployeeHistoryCount {
+                changes: records.changes.len(),
+                contracts: records.contracts.len(),
+                departure: records.departure.is_some() || !records.past_departures.is_empty(),
+                early_retirement: records.early_retirement.is_some(),
+            })
+        })
+    }
+
+    /// 撤销作废（使用者 2026-12-21 定）：把作废的档案恢复回来，名下的合同、履历等记录一直都在。
+    /// 工号或身份证号在作废之后已经给了别人的，这份档案不能撤销（工号又不能改，所以只能保持作废）。
+    pub fn unvoid_employee(&self, id: EmployeeId, reason: &str) -> Result<(), AppError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(AppError::message("撤销作废要填写原因，原因会记进操作日志"));
+        }
+        self.transaction(|tx| {
+            let Some(employee) = repo::employee::employee(tx, id)? else {
+                return Err(AppError::message("这名员工不存在"));
+            };
+            if !employee.voided {
+                return Err(AppError::message("这名员工的档案没有作废过"));
+            }
+            let number = employee.input.employee_no.trim();
+            if let Some(other) = repo::employee::employee_by_no(tx, number)? {
+                return Err(AppError::message(format!(
+                    "工号「{number}」在作废之后已经登记给了 {}。工号不能改，这份档案不能撤销作废",
+                    other.input.name
+                )));
+            }
+            let id_number = employee.input.id_number.trim();
+            if !id_number.is_empty()
+                && let Some(other) = repo::employee::employee_by_id_number(tx, id_number)?
+            {
+                return Err(AppError::message(format!(
+                    "这个身份证号在作废之后已经登记在 {} 名下，这份档案不能撤销作废",
+                    other.input.name
+                )));
+            }
+            repo::employee::unvoid_employee(tx, id, &hr_domain::clock::now_text(), &self.operator)?;
+            self.audit(
+                tx,
+                codes::audit::UNVOID,
+                ENTITY_EMPLOYEE,
+                &id.0.to_string(),
+                format!(
+                    "撤销作废员工 {}（{}）：{reason}",
                     employee.input.name, employee.input.employee_no
                 ),
                 "",

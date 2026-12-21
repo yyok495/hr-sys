@@ -8,11 +8,12 @@ mod form;
 
 use std::sync::Arc;
 
+use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::{Disableable, IndexPath, StyledExt, WindowExt};
+use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, StyledExt, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -23,6 +24,7 @@ use hr_app::{AppError, EmployeeDetail, EmployeeFilter, EmployeeId, HrService, St
 use hr_domain::dates;
 use hr_domain::model::codes;
 
+use crate::grid::{self, TagKind};
 use crate::metrics::{CONTROL_HEIGHT, standard_button};
 use crate::pages::DetailTab;
 use crate::support::{self, Bridge, DataHub, Go, Navigator, OrgOptions, form_dialog};
@@ -225,13 +227,15 @@ impl StatusChangePage {
         let form = cx.new(|cx| ChangeForm::new(material, window, cx));
         let page = cx.entity();
         let form_to_apply = form.clone();
+        // 离职、退休、内退让这个人离开在岗的队伍，确认按钮是红色的；复职是回来，用普通的主按钮
+        let title = form.read(cx).title();
+        let rehire = title == "办理复职";
         self.open_form = Some(form.clone());
-        // 状态变动撤不回来（只能按相反方向再办一次），所以确认按钮是红色的
         form_dialog(
-            kind.title(),
+            title,
             CHANGE_DIALOG_WIDTH,
             &form,
-            ("change-confirm", "确认办理", true),
+            ("change-confirm", "确认办理", !rehire),
             move |window, cx| {
                 page.update(cx, |page, cx| page.apply(&form_to_apply, window, cx));
             },
@@ -390,7 +394,11 @@ impl StatusChangePage {
         let can_adjust = self.detail.as_ref().is_some_and(|detail| {
             hr_domain::status_flow::adjustment_allowed(&detail.row.status_code)
         });
-        // 规范约定：新增类操作在右上
+        // 规范约定：新增类操作在右上。离职、退休的人办状态变动就是复职，按钮直接叫"办理复职"
+        let rehire = self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| hr_domain::status_flow::is_departure(&detail.row.status_code));
         let actions = div()
             .h_flex()
             .items_center()
@@ -398,7 +406,11 @@ impl StatusChangePage {
             .child(
                 standard_button("change-open-status")
                     .primary()
-                    .label("办理状态变动…")
+                    .label(if rehire {
+                        "办理复职…"
+                    } else {
+                        "办理状态变动…"
+                    })
                     .disabled(!has_targets)
                     .when(!has_targets, |button| {
                         button.tooltip("这个人现在的状态没有可以办理的变动")
@@ -412,7 +424,7 @@ impl StatusChangePage {
                     .label("调整部门、职务、职级、类别…")
                     .disabled(!can_adjust)
                     .when(!can_adjust, |button| {
-                        button.tooltip("已离职或未正式入职的人员不能再调整")
+                        button.tooltip("已离职、退休或未正式入职的人员不能再调整")
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_change(ChangeKind::Adjust, window, cx)
@@ -420,15 +432,16 @@ impl StatusChangePage {
             );
         let mut card = widgets::card(cx)
             .flex_shrink_0()
-            .child(widgets::card_header_actions(
-                "选择要办理的人",
-                Some(
-                    "先选人，再点右上角的按钮。办理之前会列出办理后的结果，点「确认办理」才生效。"
-                        .into(),
-                ),
-                actions,
+            .child(widgets::card_header_actions("状态变动", None, actions, cx))
+            // 这页不是向导，但操作有先后：一行带序号的提示比一长句说明容易照着做
+            .child(div().px_4().pb_3().child(widgets::steps_hint(
+                &[
+                    "在下面选择人员",
+                    "点右上角的按钮，选要办的事",
+                    "核对列出的结果，点「确认办理」才生效",
+                ],
                 cx,
-            ))
+            )))
             .child(
                 div().px_4().pb_3().child(widgets::field(
                     "人员",
@@ -450,6 +463,10 @@ impl StatusChangePage {
                     .test_support()
                     .px_4()
                     .pb_4()
+                    .v_flex()
+                    .gap_3()
+                    // 摘要行：选中的是谁、现在什么状态，一眼看得到（名字不能只在下面的下拉框里）
+                    .child(person_summary(detail, cx))
                     .child(person_list(detail, &self.targets)),
             );
         }
@@ -496,24 +513,41 @@ impl StatusChangePage {
                     .child(
                         div()
                             .px_4()
-                            .children(detail.changes.iter().map(|record| {
-                                let reason = if record.reason.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("；原因：{}", record.reason)
-                                };
-                                // 滚动容器里的行禁止收缩，否则条目一多就被压扁裁掉
-                                widgets::record_line(
-                                    record.title.clone(),
-                                    format!(
-                                        "{} · {} · 经办人：{}{reason}",
-                                        record.date, record.description, record.operator
-                                    ),
-                                    None,
+                            .child(
+                                // 滚动容器里的内容禁止收缩，否则条目一多就被压扁裁掉
+                                widgets::timeline(
+                                    detail
+                                        .changes
+                                        .iter()
+                                        .map(|record| {
+                                            let reason = if record.reason.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("；原因：{}", record.reason)
+                                            };
+                                            // 撤销过的变动留着，标题上写明（撤销在员工档案的"履历"页签里办）
+                                            let title = if record.voided {
+                                                format!(
+                                                    "{}（已撤销：{}）",
+                                                    record.title, record.void_reason
+                                                )
+                                            } else {
+                                                record.title.clone()
+                                            };
+                                            widgets::TimelineEntry {
+                                                when: record.date.clone(),
+                                                title,
+                                                text: format!(
+                                                    "{} · 经办人：{}{reason}",
+                                                    record.description, record.operator
+                                                ),
+                                            }
+                                        })
+                                        .collect(),
                                     cx,
                                 )
-                                .flex_shrink_0()
-                            }))
+                                .flex_shrink_0(),
+                            )
                             // 带滚动条的滚动容器（普通 overflow_y_scroll 不画滚动条）
                             .overflow_y_scrollbar(),
                     ),
@@ -521,6 +555,55 @@ impl StatusChangePage {
         }
         .into_any_element()
     }
+}
+
+/// 选中的人的摘要行：头像、姓名、在岗状态，后面是工号和所在的部门、职务。
+///
+/// 名字不能只出现在上面的下拉框里：办变动之前要先确认"选的是谁"，这一行就是给人核对用的。
+fn person_summary(detail: &EmployeeDetail, cx: &App) -> AnyElement {
+    let theme = cx.theme().clone();
+    let row = &detail.row;
+    let status_kind = if row.status == "在岗" {
+        TagKind::Success
+    } else {
+        TagKind::Neutral
+    };
+    div()
+        .id("status-change-summary")
+        .test_support()
+        .h_flex()
+        .items_center()
+        .gap_3()
+        .child(Avatar::new().name(row.name.clone()).with_size(px(40.)))
+        .child(
+            div()
+                .v_flex()
+                .gap_0p5()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .line_height(px(22.))
+                                .font_semibold()
+                                .child(row.name.clone()),
+                        )
+                        .child(grid::status_tag(status_kind, row.status.clone(), cx)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "{} · {} · {}",
+                            row.employee_no, row.department, row.post
+                        )),
+                ),
+        )
+        .into_any_element()
 }
 
 /// 选中的人的现状：几项组织信息和可以变更为哪些状态。
@@ -558,7 +641,7 @@ impl Render for StatusChangePage {
             .gap_4()
             .child(widgets::page_header(
                 "状态变动",
-                "入职、内退、待岗、复岗、离职、退休，以及状态不变的部门、职务、职级、类别调整，都在这里办理；每一次变动都写进展历。",
+                "入职、内退、待岗、复岗、离职、退休、复职，以及状态不变的部门、职务、职级、类别调整，都在这里办理；每一次变动都写进展历，最新的一次可以撤销。",
                 cx,
             ))
             .child(self.render_person(cx))

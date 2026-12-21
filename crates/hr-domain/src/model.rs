@@ -292,6 +292,28 @@ pub struct EmployeeInput {
     pub emergency_contact_relationship: Option<String>,
     pub emergency_contact_phone: String,
     pub remark: String,
+    /// 初次进入本公司的日期。复职时"进入本公司时间"改成最近一次入职的日期（本公司工龄不连续，
+    /// 使用者 2026-12-21 定），这一项保持最初的日期。
+    pub first_entry_date: Option<Date>,
+    /// 退休年龄类别（系统参数「法定退休年龄表」里某一行的编码）。为空表示没有指定，按性别估算。
+    pub retirement_category: Option<String>,
+    /// 计划退休日期（弹性提前或延迟退休时由使用者登记）；为空表示按法定退休日期。
+    pub planned_retire_date: Option<Date>,
+    /// 退休计划经职工确认的日期。
+    pub retire_plan_confirmed_on: Option<Date>,
+    pub retire_plan_note: String,
+}
+
+impl EmployeeInput {
+    /// 不在登记表单里、由程序维护的几项（初次入职日期、退休计划）。修改档案时从库里的原值带过去，
+    /// 不让表单提交上来的空值把它们覆盖掉。
+    pub fn keep_program_managed_fields_from(&mut self, stored: &EmployeeInput) {
+        self.first_entry_date = stored.first_entry_date;
+        self.retirement_category = stored.retirement_category.clone();
+        self.planned_retire_date = stored.planned_retire_date;
+        self.retire_plan_confirmed_on = stored.retire_plan_confirmed_on;
+        self.retire_plan_note = stored.retire_plan_note.clone();
+    }
 }
 
 /// 员工主数据：保存当前状态。
@@ -392,9 +414,40 @@ pub struct ChangeFields {
     pub job_grade: Option<String>,
     pub category: Option<String>,
     pub employment_status: Option<String>,
+    /// 变动当时的进入本公司日期（`YYYY-MM-DD`）；复职会改它。升级前的履历里没有这一项。
+    #[serde(default)]
+    pub company_entry_date: Option<String>,
 }
 
-/// 一条变动履历。
+/// 变动前后各项的"身份"：编号、ID、日期。和只存名称的 [`ChangeFields`] 相对——
+/// 名称查不回原来的部门、职务，撤销变动时要靠这一份把档案恢复到变动前。
+/// 日期写成 `YYYY-MM-DD` 文本（不为 jiff 开 serde 特性）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRef {
+    pub department_id: Option<i64>,
+    pub position_id: Option<i64>,
+    pub job_grade_id: Option<i64>,
+    pub category_code: Option<String>,
+    pub employment_status: String,
+    /// 变动当时的进入本公司日期。
+    pub company_entry_date: Option<String>,
+}
+
+impl ChangeRef {
+    /// 从档案的现行字段取一份快照。
+    pub fn of(input: &EmployeeInput) -> Self {
+        Self {
+            department_id: input.department_id.map(|id| id.0),
+            position_id: input.position_id.map(|id| id.0),
+            job_grade_id: input.job_grade_id.map(|id| id.0),
+            category_code: input.category_code.clone(),
+            employment_status: input.employment_status.clone(),
+            company_entry_date: input.company_entry_date.map(crate::dates::format_day),
+        }
+    }
+}
+
+/// 一条变动履历。登记之后内容不改写；办错了用"撤销"：标成已撤销并把档案恢复到变动前，记录本身留着。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmploymentChange {
     pub id: RecordId,
@@ -404,12 +457,19 @@ pub struct EmploymentChange {
     pub effective_date: Date,
     pub before: ChangeFields,
     pub after: ChangeFields,
+    /// 变动前后的编号、ID 和入职日期，撤销时按它恢复；升级前登记的履历为空，不能撤销。
+    pub before_ref: Option<ChangeRef>,
+    pub after_ref: Option<ChangeRef>,
     pub reason: String,
     pub operator: String,
     pub created_at: String,
+    pub voided: bool,
+    pub voided_at: String,
+    pub voided_by: String,
+    pub void_reason: String,
 }
 
-/// 离职信息，一人至多一条。
+/// 离职信息。复职后再次离职会有第二条，日期最新的那一条是现行的离职记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Departure {
     pub id: RecordId,
@@ -434,7 +494,7 @@ pub struct Assessment {
     pub voided: bool,
 }
 
-/// 内退信息，一人至多一条。
+/// 内退信息。复职后再次内退会有第二条，日期最新的那一条是现行的内退记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EarlyRetirement {
     pub id: RecordId,
@@ -543,6 +603,13 @@ pub mod codes {
         pub const STANDBY: &str = "standby";
         pub const NOT_JOINED: &str = "not_joined";
         pub const LEFT: &str = "left";
+        /// 退休（使用者 2026-12-21 定为独立状态；仍归入离职人员花名册）。
+        pub const RETIRED: &str = "retired";
+    }
+
+    /// 「离职原因」的取值编码。
+    pub mod departure_reason {
+        pub const RETIRE: &str = "retire";
     }
 
     /// 「变动类型」的取值编码。
@@ -558,6 +625,8 @@ pub mod codes {
         pub const RESUME: &str = "resume";
         pub const LEAVE: &str = "leave";
         pub const RETIRE: &str = "retire";
+        /// 复职：离职或退休后再次入职，沿用原来的档案和工号。
+        pub const REHIRE: &str = "rehire";
     }
 
     /// 「劳动合同类型」的取值编码。
@@ -580,6 +649,8 @@ pub mod codes {
     pub mod qualification_kind {
         pub const TITLE: &str = "title";
         pub const CERTIFICATE: &str = "certificate";
+        /// 职业技能等级（终端用户 2026-12-20 评审意见新增）。
+        pub const SKILL_LEVEL: &str = "skill_level";
     }
 
     /// 「提醒类型」的取值编码。
@@ -600,6 +671,12 @@ pub mod codes {
         pub const REGISTER: &str = "register";
         pub const MODIFY: &str = "modify";
         pub const VOID: &str = "void";
+        /// 撤销作废：把作废的档案恢复回来。
+        pub const UNVOID: &str = "unvoid";
+        /// 撤销一次办错的状态变动。
+        pub const UNDO_CHANGE: &str = "undo_change";
+        /// 设置或修改一个人的退休计划（类别、计划退休日期）。
+        pub const RETIRE_PLAN: &str = "retire_plan";
         pub const STATUS_CHANGE: &str = "status_change";
         pub const IMPORT: &str = "import";
         pub const EXPORT: &str = "export";

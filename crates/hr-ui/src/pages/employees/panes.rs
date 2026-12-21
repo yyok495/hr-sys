@@ -5,9 +5,9 @@
 
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, StyledExt};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::{
-    AnyElement, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled,
+    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled,
     TestSupportExt, div, px,
 };
 
@@ -15,6 +15,7 @@ use hr_app::{EmployeeDetail, RecordId};
 
 use super::records::RecordKind;
 use super::{DetailTab, EmployeesPage, cents_text, muted_note, or_none};
+use crate::grid::{TagKind, status_tag};
 use crate::metrics::{inline_button, inline_danger_button, standard_button};
 use crate::widgets;
 
@@ -24,6 +25,65 @@ fn section_list() -> DescriptionList {
         .columns(2)
         .label_width(px(84.))
         .bordered(false)
+}
+
+/// 同上，但标签栏更宽、每一项独占一行。给名称长的项用（"进入上级体系时间"八个字，
+/// 塞进 84px 的标签栏会被切掉末尾两个字，读起来就成了另一个意思）。
+fn wide_section_list() -> DescriptionList {
+    DescriptionList::horizontal()
+        .columns(2)
+        .label_width(px(112.))
+        .bordered(false)
+}
+
+/// "退休"一栏的各项：名称和值。算不出法定退休日期时只有一句说明。
+pub(super) fn retirement_lines(detail: &EmployeeDetail) -> Vec<(String, String)> {
+    let retirement = &detail.retirement;
+    let day_text = |day: hr_domain::civil::Date| hr_domain::dates::format_day(day);
+    let Some(current) = &retirement.current else {
+        return vec![(
+            "退休".to_string(),
+            "算不出法定退休日期：请先到「系统管理 › 系统参数」录入法定退休年龄表，并确认档案里填了出生日期和性别。"
+                .to_string(),
+        )];
+    };
+    // 女职工按 50 岁还是 55 岁退休各地认定口径不同：没设置类别时是估算，要提醒核对
+    let category = if retirement.category_set || !retirement.estimated {
+        current.label.clone()
+    } else {
+        format!("未设置（按{}估算，请核对）", current.label)
+    };
+    let planned = match retirement.planned_on {
+        // 计划日期还在，但年龄表改过之后已经不在允许的范围里
+        Some(planned) if retirement.plan_kind.is_empty() => {
+            format!("{}（已不在允许的范围里，请修改）", day_text(planned))
+        }
+        Some(planned) => format!("{}（{}）", day_text(planned), retirement.plan_kind),
+        None => "未设置，按法定退休日期".to_string(),
+    };
+    vec![
+        ("退休年龄类别".to_string(), category),
+        ("法定退休日期".to_string(), day_text(current.statutory_on)),
+        (
+            "改革前法定退休日期".to_string(),
+            day_text(current.original_on),
+        ),
+        ("计划退休日期".to_string(), planned),
+        (
+            "确认日期".to_string(),
+            retirement
+                .confirmed_on
+                .map_or_else(|| "无".to_string(), day_text),
+        ),
+        (
+            "备注".to_string(),
+            if retirement.note.is_empty() {
+                "无".to_string()
+            } else {
+                retirement.note.clone()
+            },
+        ),
+    ]
 }
 
 impl EmployeesPage {
@@ -86,26 +146,54 @@ impl EmployeesPage {
             )
             .child(DescriptionItem::new("身份证号").value(id_number).span(2));
         let id_note = if revealed {
-            "完整号码只显示到换人或点「隐藏」为止。"
+            "完整号码只显示到换人或点「隐藏完整号码」为止。"
         } else {
             "平时只显示掩码；查看完整号码会记进操作日志。"
         };
         let id_toggle = if revealed {
             inline_button("employee-id-hide")
-                .label("隐藏")
+                .icon(Icon::new(IconName::EyeOff).small())
+                .label("隐藏完整号码")
                 .on_click(cx.listener(|this, _, _, cx| this.hide_id_number(cx)))
         } else {
             inline_button("employee-id-show")
-                .label("显示")
+                .icon(Icon::new(IconName::Eye).small())
+                .label("显示完整号码")
                 .on_click(cx.listener(|this, _, window, cx| this.reveal_id_number(window, cx)))
         };
-        // 合同到期日只照实显示；"提前多少天提醒"在到期提醒页按系统参数算
-        let service_dates = section_list()
-            .child(DescriptionItem::new("参加工作时间").value(detail.work_start_on.clone()))
-            .child(DescriptionItem::new("进入上级体系").value(detail.system_start_on.clone()))
-            .child(DescriptionItem::new("进入本公司").value(row.joined_company_on.clone()))
-            .child(DescriptionItem::new("劳动合同到期").value(row.contract.display()));
-        let contact = section_list()
+        // 合同到期日只照实显示；"提前多少天提醒"在到期提醒页按系统参数算。
+        // 名称都长，每一项独占一行，标签栏用宽的那一种，名称写全。
+        let mut service_dates = wide_section_list()
+            .child(
+                DescriptionItem::new("参加工作时间")
+                    .value(detail.work_start_on.clone())
+                    .span(2),
+            )
+            .child(
+                DescriptionItem::new("进入上级体系时间")
+                    .value(detail.system_start_on.clone())
+                    .span(2),
+            );
+        // 复职过的人："进入本公司时间"是最近一次入职的日期，最初那次单独列出来
+        if let Some(first) = &detail.first_joined_company_on {
+            service_dates = service_dates.child(
+                DescriptionItem::new("初次进入本公司")
+                    .value(first.clone())
+                    .span(2),
+            );
+        }
+        let service_dates = service_dates
+            .child(
+                DescriptionItem::new("进入本公司时间")
+                    .value(row.joined_company_on.clone())
+                    .span(2),
+            )
+            .child(
+                DescriptionItem::new("劳动合同到期")
+                    .value(row.contract.display())
+                    .span(2),
+            );
+        let contact = wide_section_list()
             .child(
                 DescriptionItem::new("联系地址")
                     .value(detail.address.clone())
@@ -136,15 +224,20 @@ impl EmployeesPage {
                     .child(widgets::section_title("身份信息", cx))
                     .child(identity)
                     .child(
+                        // 按钮不折行，右边的说明占剩下的宽度、放不下时折行（不写 flex_1 + min_w_0
+                        // 的话说明不会折行，会伸出分栏被切掉）
                         div()
                             .mt_2()
                             .h_flex()
-                            .items_center()
+                            .items_start()
                             .gap_2()
-                            .child(id_toggle)
+                            .child(div().flex_shrink_0().child(id_toggle))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
+                                    .line_height(px(20.))
                                     .text_color(theme.muted_foreground)
                                     .child(id_note),
                             ),
@@ -162,10 +255,68 @@ impl EmployeesPage {
                     .child(widgets::section_title("联系", cx))
                     .child(contact),
             )
+            .child(self.render_retirement(detail, cx))
             .into_any_element()
     }
 
+    /// "退休"一栏：类别、法定退休日期和退休计划；能修改档案的人后面带"设置退休计划…"。
+    fn render_retirement(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let lines = retirement_lines(detail);
+        let has_plan = detail.retirement.planned_on.is_some() || detail.retirement.category_set;
+        let mut section = div().v_flex().child(widgets::section_title("退休", cx));
+        if lines.len() == 1 {
+            // 算不出法定退休日期：只有一句说明
+            section = section.child(muted_note(&lines[0].1, &theme));
+        } else {
+            let mut rows = wide_section_list();
+            for (name, value) in &lines {
+                rows = rows.child(
+                    DescriptionItem::new(name.clone())
+                        .value(value.clone())
+                        .span(2),
+                );
+            }
+            section = section.child(rows);
+        }
+        // 已作废的档案、已离职或退休的人不能再办退休计划：不显示按钮
+        if !detail.row.voided && hr_domain::status_flow::adjustment_allowed(&detail.row.status_code)
+        {
+            section = section.child(
+                div()
+                    .mt_2()
+                    .h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().flex_shrink_0().child(
+                        inline_button("employee-retire-plan")
+                            .icon(Icon::new(IconName::Calendar).small())
+                            .label(if has_plan {
+                                "修改退休计划…"
+                            } else {
+                                "设置退休计划…"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_retirement_plan(window, cx)
+                            })),
+                    ))
+                    .child(
+                        // 说明占剩下的宽度、放不下时折行（不写 flex_1 + min_w_0 会伸出分栏被切掉）
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .line_height(px(20.))
+                            .text_color(theme.muted_foreground)
+                            .child("计划退休日期按和本人商量的结果填，到期提醒按它算；不填按法定退休日期。"),
+                    ),
+            );
+        }
+        section.into_any_element()
+    }
+
     /// 合同、教育、职称、考核四个页签：右上角一个"新增"按钮，下面一列记录，每条可以修改、作废。
+    /// 已作废的档案只能看，这些按钮都不画。
     fn render_records(
         &self,
         detail: &EmployeeDetail,
@@ -173,12 +324,13 @@ impl EmployeesPage {
         empty_text: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let locked = detail.row.voided;
         let mut pane = div().v_flex().child(widgets::section_header(
             kind.label(),
-            Some(add_button(kind.key(), kind, cx)),
+            (!locked).then(|| add_button(kind.key(), kind, cx)),
             cx,
         ));
-        let lines = record_lines(kind, detail);
+        let lines = record_lines(kind, detail, cx);
         if lines.is_empty() {
             pane = pane.child(muted_note(empty_text, cx.theme()));
         }
@@ -190,46 +342,86 @@ impl EmployeesPage {
                 tag,
             } = line;
             let prefix = format!("{}-{ix}", kind.key());
-            let actions = line_actions(&prefix, kind, id, &text, tag, cx);
-            widgets::record_line(title, text, Some(actions), cx)
-        }))
-        .into_any_element()
-    }
-
-    /// "履历"页签：由系统在办理状态变动时写入，这里只能查看；要办变动点右上角的按钮。
-    fn render_changes(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
-        let go = div().h_flex().items_center().child(
-            standard_button("record-go-status")
-                .label("去办理")
-                .on_click(cx.listener(|this, _, window, cx| this.go_status_change(window, cx))),
-        );
-        let mut pane = div().v_flex().child(widgets::section_header(
-            "变动履历",
-            Some(go.into_any_element()),
-            cx,
-        ));
-        if detail.changes.is_empty() {
-            pane = pane.child(muted_note(
-                "还没有变动记录。入职、调岗、离职、内退等在「状态变动」办理之后，这里按时间列出每次变动。",
-                cx.theme(),
-            ));
-        }
-        pane.children(detail.changes.iter().map(|record| {
+            let actions = (!locked).then(|| line_actions(&prefix, kind, id, &text, cx));
             widgets::record_line(
-                record.title.clone(),
-                format!(
-                    "{} · {} · 经办人：{}",
-                    record.date, record.description, record.operator
-                ),
-                None,
+                title,
+                tag.map(IntoElement::into_any_element),
+                text,
+                actions,
                 cx,
             )
         }))
         .into_any_element()
     }
 
-    /// "离职内退"页签：补录、更正离职和内退信息；正常办理请到「状态变动」。
+    /// "履历"页签：办理状态变动时由系统写入，新的在前。
+    ///
+    /// 最新的一条可以撤销（按钮点开确认框，写明撤销后变回什么样、要填原因）；已撤销的留着不删，
+    /// 变灰并标"已撤销"。要办新的变动点右上角的"去办理"。已作废的档案只能看。
+    fn render_changes(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
+        let locked = detail.row.voided;
+        let go = (!locked).then(|| {
+            div()
+                .h_flex()
+                .items_center()
+                .child(
+                    standard_button("record-go-status")
+                        .label("去办理")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.go_status_change(window, cx)),
+                        ),
+                )
+                .into_any_element()
+        });
+        let mut pane = div()
+            .v_flex()
+            .child(widgets::section_header("变动履历", go, cx));
+        if detail.changes.is_empty() {
+            pane = pane.child(muted_note(
+                "还没有变动记录。入职、调岗、离职、内退等在「状态变动」办理之后，这里按时间列出每次变动。",
+                cx.theme(),
+            ));
+        }
+        let muted = cx.theme().muted_foreground;
+        for (ix, record) in detail.changes.iter().enumerate() {
+            // 撤销过的：标签写明，说明里带上撤销的原因，整行变灰
+            let tag = record
+                .voided
+                .then(|| status_tag(TagKind::Neutral, "已撤销", cx).into_any_element());
+            let text = if record.voided {
+                format!(
+                    "{} · 经办人：{} · 撤销原因：{}",
+                    record.description, record.operator, record.void_reason
+                )
+            } else if record.reason.is_empty() {
+                format!("{} · 经办人：{}", record.description, record.operator)
+            } else {
+                format!(
+                    "{} · 经办人：{} · 原因：{}",
+                    record.description, record.operator, record.reason
+                )
+            };
+            let undo = (record.can_undo && !locked).then(|| change_undo_button(ix, cx));
+            let line = widgets::record_line(
+                format!("{} · {}", record.date, record.title),
+                tag,
+                text,
+                undo,
+                cx,
+            );
+            pane = pane.child(if record.voided {
+                line.text_color(muted)
+            } else {
+                line
+            });
+        }
+        pane.into_any_element()
+    }
+
+    /// "离职内退"页签：现行一段的离职和内退信息可以补录、更正；正常办理请到「状态变动」。
+    /// 复职过的人，复职之前各段的离职记录是历史，只读。已作废的档案只能看。
     fn render_leave(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
+        let locked = detail.row.voided;
         let mut pane = div().v_flex();
         if detail.departure.is_none() && detail.early_retirement.is_none() {
             pane = pane.child(muted_note(
@@ -240,26 +432,27 @@ impl EmployeesPage {
         match &detail.departure {
             Some(departure) => {
                 let what = format!("{} {}", departure.leave_on, departure.reason);
-                let header = line_actions(
-                    "departure",
-                    RecordKind::Departure,
-                    departure.id,
-                    &what,
-                    None,
-                    cx,
-                );
+                let header = (!locked).then(|| {
+                    line_actions("departure", RecordKind::Departure, departure.id, &what, cx)
+                });
                 let severance = departure.severance_amount_cents.map_or_else(
                     || "未登记".to_string(),
                     |cents| format!("{} 元", hr_domain::money::format_cents(cents)),
                 );
                 pane = pane
-                    .child(widgets::section_header("离职", Some(header), cx))
+                    .child(widgets::section_header("离职", header, cx))
                     .child(
-                        section_list()
+                        wide_section_list()
                             .child(
-                                DescriptionItem::new("离职日期").value(departure.leave_on.clone()),
+                                DescriptionItem::new("离职日期")
+                                    .value(departure.leave_on.clone())
+                                    .span(2),
                             )
-                            .child(DescriptionItem::new("离职原因").value(departure.reason.clone()))
+                            .child(
+                                DescriptionItem::new("离职原因")
+                                    .value(departure.reason.clone())
+                                    .span(2),
+                            )
                             .child(DescriptionItem::new("经济补偿").value(severance).span(2))
                             .child(
                                 DescriptionItem::new("补偿说明")
@@ -271,7 +464,7 @@ impl EmployeesPage {
             None => {
                 pane = pane.child(widgets::section_header(
                     "离职",
-                    Some(add_button("departure", RecordKind::Departure, cx)),
+                    (!locked).then(|| add_button("departure", RecordKind::Departure, cx)),
                     cx,
                 ));
             }
@@ -279,43 +472,80 @@ impl EmployeesPage {
         match &detail.early_retirement {
             Some(early) => {
                 let what = format!("{} 起", early.start_on);
-                let header = line_actions(
-                    "early-retirement",
-                    RecordKind::EarlyRetirement,
-                    early.id,
-                    &what,
-                    None,
-                    cx,
-                );
+                let header = (!locked).then(|| {
+                    line_actions(
+                        "early-retirement",
+                        RecordKind::EarlyRetirement,
+                        early.id,
+                        &what,
+                        cx,
+                    )
+                });
                 pane = pane
-                    .child(widgets::section_header("内退", Some(header), cx))
+                    .child(widgets::section_header("内退", header, cx))
                     .child(
-                        section_list()
-                            .child(DescriptionItem::new("开始日期").value(early.start_on.clone()))
+                        wide_section_list()
+                            .child(
+                                DescriptionItem::new("开始日期")
+                                    .value(early.start_on.clone())
+                                    .span(2),
+                            )
                             .child(
                                 DescriptionItem::new("月生活费（税前）")
-                                    .value(cents_text(early.allowance_before_tax_cents)),
+                                    .value(cents_text(early.allowance_before_tax_cents))
+                                    .span(2),
                             )
                             .child(
                                 DescriptionItem::new("月生活费（税后）")
-                                    .value(cents_text(early.allowance_after_tax_cents)),
+                                    .value(cents_text(early.allowance_after_tax_cents))
+                                    .span(2),
                             ),
                     );
             }
             None => {
                 pane = pane.child(widgets::section_header(
                     "内退",
-                    Some(add_button(
-                        "early-retirement",
-                        RecordKind::EarlyRetirement,
-                        cx,
-                    )),
+                    (!locked)
+                        .then(|| add_button("early-retirement", RecordKind::EarlyRetirement, cx)),
+                    cx,
+                ));
+            }
+        }
+        // 复职过的人：复职之前各段的离职记录，日期新的在前；只是历史，不能改
+        if !detail.past_departures.is_empty() {
+            pane = pane.child(widgets::section_header("复职前的离职记录", None, cx));
+            for record in &detail.past_departures {
+                pane = pane.child(widgets::record_line(
+                    format!("{} 离职", record.leave_on),
+                    None,
+                    format!(
+                        "原因：{} · 经济补偿：{} · 补偿说明：{}",
+                        record.reason,
+                        cents_text(record.severance_amount_cents),
+                        or_none(&record.severance_note)
+                    ),
+                    None,
                     cx,
                 ));
             }
         }
         pane.into_any_element()
     }
+}
+
+/// 履历里一条可以撤销的变动后面的"撤销"按钮；`ix` 是它在详情履历里的序号（新的在前）。
+fn change_undo_button(ix: usize, cx: &Context<EmployeesPage>) -> AnyElement {
+    div()
+        .h_flex()
+        .items_center()
+        .child(
+            inline_danger_button(ElementId::from(format!("change-undo-{ix}")), cx)
+                .label("撤销")
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.open_change_undo(ix, window, cx)),
+                ),
+        )
+        .into_any_element()
 }
 
 /// 详情页签里的一条记录：它在库里的编号、标题、说明，以及标题后面的标签。
@@ -327,7 +557,7 @@ struct RecordLine {
 }
 
 /// 某一种记录在详情里的全部条目。
-fn record_lines(kind: RecordKind, detail: &EmployeeDetail) -> Vec<RecordLine> {
+fn record_lines(kind: RecordKind, detail: &EmployeeDetail, cx: &App) -> Vec<RecordLine> {
     match kind {
         RecordKind::Contract => detail
             .contracts
@@ -335,9 +565,9 @@ fn record_lines(kind: RecordKind, detail: &EmployeeDetail) -> Vec<RecordLine> {
             .map(|contract| {
                 // 只有"现行"是服务层判定的；其余的不再细分（未生效、已到期看下面的说明文字）
                 let tag = if contract.is_current {
-                    Tag::success().child("现行")
+                    status_tag(TagKind::Success, "现行", cx)
                 } else {
-                    Tag::secondary().child("非现行")
+                    status_tag(TagKind::Neutral, "非现行", cx)
                 };
                 RecordLine {
                     id: contract.id,
@@ -406,7 +636,7 @@ fn add_button(prefix: &str, kind: RecordKind, cx: &Context<EmployeesPage>) -> An
         .into_any_element()
 }
 
-/// 一条记录标题后面的标签和"修改 / 作废"按钮。
+/// 一条记录标题后面的"修改 / 作废"按钮。
 ///
 /// `what` 是这条记录的一句话说明，作废时列进影响范围；`prefix` 用来说明两个按钮的元素编号。
 fn line_actions(
@@ -414,7 +644,6 @@ fn line_actions(
     kind: RecordKind,
     id: RecordId,
     what: &str,
-    tag: Option<Tag>,
     cx: &Context<EmployeesPage>,
 ) -> AnyElement {
     let what = what.to_string();
@@ -423,7 +652,6 @@ fn line_actions(
         .items_center()
         .gap_1()
         .flex_shrink_0()
-        .children(tag)
         .child(
             inline_button(ElementId::from(format!("record-edit-{prefix}")))
                 .label("修改")

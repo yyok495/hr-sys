@@ -59,6 +59,31 @@ fn employees(service: &HrService) -> Vec<hr_app::EmployeeRow> {
         .expect("员工列表")
 }
 
+/// 按档案里的日期看某人某一天在不在职（月末人数快照的口径）：最初入职、各段离职、各次复职。
+fn employed_at(service: &HrService, row: &hr_app::EmployeeRow, when: &str) -> bool {
+    let detail = service
+        .employee_detail(row.id)
+        .expect("详情")
+        .expect("没作废的档案");
+    let first = detail
+        .first_joined_company_on
+        .clone()
+        .unwrap_or_else(|| row.joined_company_on.clone());
+    let leaves = detail
+        .past_departures
+        .iter()
+        .chain(detail.departure.iter())
+        .map(|record| day(&record.leave_on))
+        .collect::<Vec<_>>();
+    let rehires = detail
+        .changes
+        .iter()
+        .filter(|change| !change.voided && change.title == "复职")
+        .map(|change| day(&change.date))
+        .collect::<Vec<_>>();
+    hr_domain::employment::employed_on(day(when), Some(day(&first)), &leaves, &rehires)
+}
+
 fn find(service: &HrService, name: &str) -> hr_app::EmployeeRow {
     employees(service)
         .into_iter()
@@ -130,22 +155,66 @@ fn a_fresh_folder_gets_the_dictionaries_and_the_defaults() {
             .dictionary_items(codes::dict::EMPLOYMENT_STATUS)
             .expect("在岗状态")
             .len(),
-        5
+        6,
+        "在岗、待岗、内退、未正式入职、离职、退休"
     );
     let parameters = service.parameters().expect("系统参数");
     assert_eq!(parameters.len(), hr_domain::params::PARAMS.len());
     assert!(parameters.iter().all(|parameter| !parameter.customized));
     assert!(employees(&service).is_empty(), "正式打开不写示例数据");
 
-    // 再打开一次：库里已经有数据，先自动备份
+    // 再打开一次：库里已经有数据，预置不再重复；结构不用升级，启动时不做备份
+    // （使用者 2026-12-19 要求改成退出时先问、同意再备份）
     drop(service);
     let (again, report) = HrService::open(dir.path(), "测试用户").expect("再次打开");
-    assert!(report.backup.is_some(), "再次打开时先备份");
+    assert_eq!(report.backup, None, "结构不用升级时，启动不做备份");
+    assert!(!dir.path().join("backups").exists(), "启动没有留下备份文件");
     assert_eq!(
         again.dictionary_types().expect("字典类型").len(),
         20,
         "预置只做一次，不会重复"
     );
+}
+
+#[test]
+fn an_exit_backup_is_rotated_and_logged() {
+    let (service, dir) = open_empty("exit_backup");
+    service
+        .set_parameter("backup.keep", "2", None, "测试")
+        .expect("改保留份数");
+
+    // 退出时做的备份：放在备份目录，文件名带 exit- 前缀，是程序自己做的（会轮转）
+    let made = service.backup_on_exit().expect("退出时备份");
+    assert!(made.is_file());
+    assert!(
+        made.starts_with(dir.path().join("backups")),
+        "{}",
+        made.display()
+    );
+    let first = service
+        .backups()
+        .expect("备份列表")
+        .into_iter()
+        .next()
+        .expect("列表里有这一份");
+    assert!(first.name.starts_with(hr_storage::backup::PREFIX_EXIT));
+    assert!(!first.manual, "退出时的备份参与轮转");
+    // 记一条操作日志
+    let logs = service.audit_log(None, 100).expect("日志");
+    assert!(
+        logs.iter()
+            .any(|entry| entry.action == codes::audit::BACKUP
+                && entry.summary.contains("退出时备份")),
+        "{logs:?}"
+    );
+
+    // 按"备份保留份数"轮转：连做四次，只留最近的两份
+    for _ in 0..3 {
+        service.backup_on_exit().expect("退出时备份");
+    }
+    let left = service.backups().expect("备份列表");
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.iter().all(|backup| !backup.manual));
 }
 
 #[test]
@@ -387,23 +456,117 @@ fn an_employee_is_registered_with_field_messages_and_masked_details() {
         .expect_err("不能直接改部门");
     assert!(error.to_string().contains("状态变动"), "{error}");
 
-    // 作废要填原因；作废后查不到，但记录还在库里（不物理删除）
+    // 工号保存之后不能改（使用者 2026-12-21 定）：改了报"工号"这一项的错误，库里还是原来的
+    let mut stored = service.employee(employee.id).expect("档案").expect("在");
+    let original_no = stored.input.employee_no.clone();
+    stored.input.employee_no = "20260002".to_string();
+    let error = service.save_employee(&mut stored).expect_err("工号不能改");
+    let AppError::Issues(issues) = &error else {
+        panic!("改工号应该是字段问题，实际是 {error:?}");
+    };
+    let problem = issues
+        .errors
+        .iter()
+        .find(|error| error.field == Some("employee_no"))
+        .expect("应该报出工号的问题");
+    assert!(problem.message.contains("不能修改"), "{}", problem.message);
+    assert_eq!(
+        find(&service, "测试甲").employee_no,
+        original_no,
+        "库里的工号没动"
+    );
+
+    // 作废要填原因；作废后默认不列出来，记录还在库里（不物理删除）
     assert!(service.void_employee(employee.id, "  ").is_err());
     service
         .void_employee(employee.id, "重复登记了")
         .expect("作废");
-    assert!(
-        service
-            .employee_detail(employee.id)
-            .expect("详情")
-            .is_none()
-    );
+    let voided = service
+        .employee_detail(employee.id)
+        .expect("详情")
+        .expect("作废的档案还能打开，用来撤销作废");
+    assert!(voided.row.voided);
+    assert!(service.employee(employee.id).expect("档案").is_none());
     assert!(employees(&service).iter().all(|row| row.name != "测试甲"));
     assert!(
         service.audit_log(None, 10).expect("日志")[0]
             .summary
             .contains("重复登记了")
     );
+    // 勾选"显示已作废的档案"才列出来，并且带着已作废的标记
+    let shown = service
+        .employees(&EmployeeFilter {
+            include_voided: true,
+            ..EmployeeFilter::default()
+        })
+        .expect("列表");
+    let row = shown
+        .iter()
+        .find(|row| row.name == "测试甲")
+        .expect("勾选之后列出来");
+    assert!(row.voided);
+    // 作废之后身份证号不再被占着：同一个号码再登记，不再报身份证号重复
+    let error = service
+        .check_employee(&again)
+        .expect_err("别的必填项还没填");
+    let AppError::Issues(issues) = &error else {
+        panic!("应该是字段问题，实际是 {error:?}");
+    };
+    assert!(
+        !issues
+            .errors
+            .iter()
+            .any(|error| error.field == Some("id_number")),
+        "{issues:?}"
+    );
+
+    // 撤销作废要填原因；撤销之后一切都回来，工号不变
+    assert!(service.unvoid_employee(employee.id, " ").is_err());
+    service
+        .unvoid_employee(employee.id, "作废错了")
+        .expect("撤销作废");
+    assert!(
+        !service
+            .employee_detail(employee.id)
+            .expect("详情")
+            .expect("撤销之后又查得到")
+            .row
+            .voided
+    );
+    assert_eq!(find(&service, "测试甲").employee_no, original_no);
+    let audit = service.audit_log(None, 10).expect("日志");
+    assert!(audit[0].action == codes::audit::UNVOID);
+    assert!(audit[0].summary.contains("作废错了"));
+    assert!(
+        service.check_employee(&again).is_err(),
+        "恢复之后身份证号又被占着"
+    );
+    assert!(
+        service.unvoid_employee(employee.id, "再撤销一次").is_err(),
+        "没作废的档案不能撤销"
+    );
+
+    // 工号在作废之后已经给了别人：这份档案不能撤销作废（工号不能改）
+    service
+        .void_employee(employee.id, "再作废一次")
+        .expect("作废");
+    let mut other = service.new_employee().expect("空白档案");
+    other.input.name = "测试丙".to_string();
+    other.input.employee_no = original_no.clone();
+    other.input.id_number = sample_id_number("1991-06-15", "male", 5);
+    other.input.category_code = Some("staff".to_string());
+    other.input.department_id = service
+        .departments()
+        .expect("部门")
+        .into_iter()
+        .find(|department| department.name == "财务部")
+        .map(|department| department.id);
+    other.input.company_entry_date = Some(day("2026-12-01"));
+    service.save_employee(&mut other).expect("工号给了别人");
+    let error = service
+        .unvoid_employee(employee.id, "想恢复")
+        .expect_err("工号已经被占用");
+    assert!(error.to_string().contains("已经登记给"), "{error}");
 }
 
 #[test]
@@ -416,7 +579,7 @@ fn status_changes_follow_the_transition_table_and_leave_a_history() {
             .iter()
             .map(|target| target.to.as_str())
             .collect::<Vec<_>>(),
-        ["early_retired", "standby", "left"]
+        ["early_retired", "standby", "left", "retired"]
     );
 
     let today = day("2026-12-10");
@@ -434,6 +597,7 @@ fn status_changes_follow_the_transition_table_and_leave_a_history() {
         .apply_status_change(id, "on_duty", None, today, "复岗", StatusExtra::None)
         .expect("待岗回到在岗");
     assert_eq!(find(&service, "李四方").status, "在岗");
+    let original = find(&service, "李四方");
 
     // 办离职必须选离职原因
     let error = service
@@ -459,17 +623,323 @@ fn status_changes_follow_the_transition_table_and_leave_a_history() {
     assert_eq!(detail.departure.expect("离职信息").reason, "辞职");
     assert_eq!(detail.changes.len(), before + 3, "三次变动都有履历");
     assert_eq!(detail.changes[0].date, "2026-12-10");
-
-    // 已经离职的人不能再变动，也不能改档案
+    // 只有最新的一条能撤销
+    assert!(detail.changes[0].can_undo, "{:?}", detail.changes[0]);
     assert!(
-        service
-            .apply_status_change(id, "on_duty", None, today, "反悔", StatusExtra::None)
-            .is_err()
+        detail.changes[1..].iter().all(|change| !change.can_undo),
+        "更早的 要先撤销后面的"
     );
-    assert!(service.status_targets("left").expect("没有去向").is_empty());
+
+    // 已离职的人不能改档案；状态变动里只剩"复职"
     let mut stored = service.employee(id).expect("档案").expect("在");
     stored.input.address = "改不了".to_string();
     assert!(service.save_employee(&mut stored).is_err());
+    let targets = service.status_targets("left").expect("去向");
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| target.to.as_str())
+            .collect::<Vec<_>>(),
+        ["on_duty"]
+    );
+    assert_eq!(targets[0].change_types[0].0, codes::change_type::REHIRE);
+
+    // 复职：本次入职日期不能早于上次离职的日期
+    let error = service
+        .apply_status_change(
+            id,
+            "on_duty",
+            None,
+            day("2026-12-09"),
+            "办错了日期",
+            StatusExtra::Rehire {
+                fields: FieldChange::default(),
+            },
+        )
+        .expect_err("复职日期早于离职日期");
+    assert!(
+        matches!(&error, AppError::Issues(issues)
+            if issues.errors.iter().any(|error| error.field == Some("effective_date"))),
+        "{error}"
+    );
+    service
+        .apply_status_change(
+            id,
+            "on_duty",
+            None,
+            day("2026-12-20"),
+            "回来上班",
+            StatusExtra::Rehire {
+                fields: FieldChange::default(),
+            },
+        )
+        .expect("复职");
+    let back = find(&service, "李四方");
+    assert_eq!(back.status, "在岗");
+    assert_eq!(back.employee_no, original.employee_no, "沿用原工号");
+    assert_eq!(
+        back.joined_company_on, "2026-12-20",
+        "进入本公司时间从这次算起，本公司工龄不连续"
+    );
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(
+        detail.first_joined_company_on.as_deref(),
+        Some(original.joined_company_on.as_str()),
+        "最初那次进入本公司的日期单独留着"
+    );
+    assert_eq!(detail.departure, None, "复职之后没有现行一段的离职信息");
+    assert_eq!(detail.past_departures.len(), 1, "上次离职成了历史");
+    assert_eq!(detail.changes[0].title, "复职");
+    assert_eq!(detail.changes[0].reason, "回来上班");
+    assert!(detail.changes[0].can_undo);
+    assert!(
+        !detail.changes[1].can_undo,
+        "复职之后的离职记录不能直接撤销"
+    );
+
+    // 撤销复职要填原因；撤销之后回到离职，上次离职的信息又是现行的
+    let rehire = detail.changes[0].id;
+    let leave = detail.changes[1].id;
+    assert!(service.undo_change(rehire, "  ").is_err());
+    let undone = service.undo_change(rehire, "办错了").expect("撤销复职");
+    assert!(undone.voided);
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(detail.row.status, "离职");
+    assert_eq!(
+        detail.row.joined_company_on, original.joined_company_on,
+        "进入本公司时间恢复为变动前"
+    );
+    assert!(detail.changes[0].voided);
+    assert_eq!(detail.changes[0].void_reason, "办错了");
+    assert!(!detail.changes[0].can_undo);
+    assert_eq!(detail.departure.expect("离职信息").reason, "辞职");
+    assert!(detail.past_departures.is_empty());
+    assert!(
+        service.undo_change(rehire, "再撤销").is_err(),
+        "撤销过的不用再撤销"
+    );
+    assert!(service.audit_log(None, 10).expect("日志")[0].action == codes::audit::UNDO_CHANGE);
+
+    // 离职成了最新的一条，现在可以撤销它：回到在岗，随离职登记的信息作废
+    assert!(detail.changes[1].can_undo);
+    service.undo_change(leave, "人没走").expect("撤销离职");
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(detail.row.status, "在岗");
+    assert!(detail.departure.is_none(), "随离职登记的信息作废了");
+    assert!(detail.changes[2].can_undo, "复岗成了最新的一条，可以撤销它");
+    assert!(
+        detail
+            .changes
+            .iter()
+            .enumerate()
+            .all(|(index, change)| index == 2 || !change.can_undo)
+    );
+    // 撤销之后这个人又能改组织信息了
+    let mut stored = service.employee(id).expect("档案").expect("在");
+    stored.input.address = "改得了".to_string();
+    service
+        .save_employee(&mut stored)
+        .expect("在岗的人可以改档案");
+}
+
+/// 某个状态能办到的去向（编码），按顺序。
+fn targets_of(service: &HrService, from: &str) -> Vec<String> {
+    service
+        .status_targets(from)
+        .expect("去向")
+        .into_iter()
+        .map(|target| target.to)
+        .collect()
+}
+
+/// 离职人员花名册或在职名册里有没有这个人。
+fn roster_has(roster: &hr_app::Roster, name: &str) -> bool {
+    let column = roster
+        .columns
+        .iter()
+        .position(|column| column.key == "name")
+        .expect("名册应该有「name」这一列");
+    roster
+        .rows
+        .iter()
+        .any(|row| matches!(&row[column], Cell::Text(text) if text == name))
+}
+
+#[test]
+fn retiring_is_its_own_status_and_still_goes_on_the_left_roster() {
+    let (service, _dir) = open_sample("retire");
+    let id = find(&service, "李四方").id;
+
+    // 待岗、内退的人也可以办退休；内退的人还可以直接办离职
+    assert_eq!(
+        targets_of(&service, "standby"),
+        ["on_duty", "left", "retired"]
+    );
+    assert_eq!(targets_of(&service, "early_retired"), ["left", "retired"]);
+    assert_eq!(targets_of(&service, "not_joined"), ["on_duty"]);
+    assert!(targets_of(&service, "retired") == ["on_duty"]);
+
+    // 在岗 → 退休：不用选离职原因；离职信息照常登记，原因固定是"退休"
+    let count = service.employee_history_count(id).expect("名下记录数");
+    assert!(count.changes > 0 && count.has_history(), "{count:?}");
+    service
+        .apply_status_change(
+            id,
+            "retired",
+            None,
+            day("2026-12-15"),
+            "到龄",
+            StatusExtra::None,
+        )
+        .expect("办退休");
+    assert_eq!(find(&service, "李四方").status, "退休");
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(detail.changes[0].title, "退休");
+    assert_eq!(detail.changes[0].reason, "到龄");
+    let departure = detail.departure.expect("退休照常登记离职信息");
+    assert_eq!(departure.reason, "退休");
+    assert_eq!(departure.leave_on, "2026-12-15");
+
+    // 退休的人不能再改档案，状态变动里只有复职
+    let mut stored = service.employee(id).expect("档案").expect("在");
+    stored.input.address = "改不了".to_string();
+    assert!(service.save_employee(&mut stored).is_err());
+    assert_eq!(targets_of(&service, "retired"), ["on_duty"]);
+
+    // 上报的离职人员花名册里有这个人，在职名册里没有
+    let cutoff = day("2026-12-31");
+    let left = service.roster(Kind::Left, cutoff, true).expect("离职名册");
+    assert!(roster_has(&left, "李四方"));
+    let active = service
+        .roster(Kind::Active, cutoff, false)
+        .expect("在职名册");
+    assert!(!roster_has(&active, "李四方"));
+
+    // 撤销退休：回到在岗，随退休登记的离职信息作废
+    service
+        .undo_change(detail.changes[0].id, "年龄看错了")
+        .expect("撤销退休");
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(detail.row.status, "在岗");
+    assert!(detail.departure.is_none());
+    assert!(detail.changes[0].voided);
+    let active = service
+        .roster(Kind::Active, cutoff, false)
+        .expect("在职名册");
+    assert!(roster_has(&active, "李四方"));
+}
+
+#[test]
+fn someone_who_leaves_again_after_coming_back_gets_a_second_departure_record() {
+    // 示例里的沈七七 2023-06-30 离职、2025-09-01 复职：再办一次离职是另一段，上次那条留着
+    let (service, _dir) = open_sample("segments");
+    let id = find(&service, "沈七七").id;
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert!(detail.departure.is_none());
+    assert_eq!(detail.past_departures.len(), 1);
+    assert_eq!(detail.past_departures[0].leave_on, "2023-06-30");
+
+    service
+        .apply_status_change(
+            id,
+            "left",
+            Some(codes::change_type::LEAVE),
+            day("2026-12-10"),
+            "合同到期",
+            StatusExtra::Leave {
+                reason: "resign".to_string(),
+                severance_note: String::new(),
+                severance_amount_cents: None,
+            },
+        )
+        .expect("第二次离职");
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    let current = detail.departure.expect("第二段的离职信息");
+    assert_eq!(current.leave_on, "2026-12-10");
+    assert_eq!(detail.past_departures.len(), 1, "第一段的离职记录还在");
+    assert_eq!(detail.past_departures[0].leave_on, "2023-06-30");
+    assert_eq!(detail.row.joined_company_on, "2025-09-01");
+
+    // 撤销第二次离职：回到第二段的在岗，第一段不受影响
+    service
+        .undo_change(detail.changes[0].id, "办错了")
+        .expect("撤销离职");
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(detail.row.status, "在岗");
+    assert!(detail.departure.is_none());
+    assert_eq!(detail.past_departures.len(), 1);
+    assert_eq!(detail.row.joined_company_on, "2025-09-01");
+
+    // 再离职、再复职：本次入职日期不能早于上次离职，复职后有两段历史
+    service
+        .apply_status_change(
+            id,
+            "left",
+            Some(codes::change_type::LEAVE),
+            day("2026-12-10"),
+            "合同到期",
+            StatusExtra::Leave {
+                reason: "resign".to_string(),
+                severance_note: String::new(),
+                severance_amount_cents: None,
+            },
+        )
+        .expect("第二次离职");
+    service
+        .apply_status_change(
+            id,
+            "on_duty",
+            None,
+            day("2027-01-04"),
+            "又回来了",
+            StatusExtra::Rehire {
+                fields: FieldChange::default(),
+            },
+        )
+        .expect("第二次复职");
+    let detail = service.employee_detail(id).expect("详情").expect("在");
+    assert_eq!(detail.row.joined_company_on, "2027-01-04");
+    assert_eq!(detail.past_departures.len(), 2);
+    let dates: Vec<&str> = detail
+        .past_departures
+        .iter()
+        .map(|record| record.leave_on.as_str())
+        .collect();
+    assert_eq!(dates, ["2026-12-10", "2023-06-30"], "日期新的在前");
+    assert_eq!(detail.changes[0].title, "复职");
+}
+
+#[test]
+fn the_keyword_finds_people_by_id_number_too() {
+    let (service, _dir) = open_sample("keyword");
+    let target = find(&service, "李四方");
+    // 列表里只有掩码，按完整号码也要能搜到；不区分大小写
+    let full = service.reveal_id_number(target.id).expect("查看完整号码");
+    let search = |keyword: &str| {
+        service
+            .employees(&EmployeeFilter {
+                keyword: keyword.to_string(),
+                ..EmployeeFilter::default()
+            })
+            .expect("列表")
+    };
+    for keyword in [full.clone(), full.to_uppercase()] {
+        let found = search(&keyword);
+        assert_eq!(found.len(), 1, "关键字 {keyword:?}：{found:?}");
+        assert_eq!(found[0].name, "李四方");
+    }
+    // 号码中间的一段（出生日期）也算命中：别的示例员工可能同一天出生，只要求把李四方搜出来
+    let found = search(&full[6..14]);
+    assert!(found.iter().any(|row| row.name == "李四方"), "{found:?}");
+    assert!(found.len() < employees(&service).len(), "不是谁都命中");
+    // 找不到的给空列表，不报错
+    let found = service
+        .employees(&EmployeeFilter {
+            keyword: "没有这个人的关键字".to_string(),
+            ..EmployeeFilter::default()
+        })
+        .expect("列表");
+    assert!(found.is_empty());
 }
 
 #[test]
@@ -546,26 +1016,44 @@ fn rosters_are_built_from_the_rules_and_exported_to_excel() {
         .expect("导出选列");
     let picked = read_xlsx(&dir.path().join("选列.xlsx"), "在职人员名册");
     assert_eq!(picked[1], ["姓名", "部门"]);
-    assert_eq!(picked[2], ["张三丰", "总经办"]);
+    // 名册按部门、工号排，张三丰不一定在第一行（示例里同部门有工号更靠前的人），按姓名找他那一行
+    let zhang = picked
+        .iter()
+        .find(|row| row.first().is_some_and(|cell| cell == "张三丰"))
+        .expect("导出的列里有张三丰");
+    assert_eq!(zhang, &["张三丰", "总经办"]);
 
-    // 内退名册是两层表头；没有内退的人时只有标题和表头
+    // 内退名册是两层表头；示例里有两个办了内退的人（陶二十六、姜二十七），各一行
     let early = dir.path().join("内退");
     service
         .export_roster(Kind::EarlyRetired, cutoff, &early, false, true, &[])
         .expect("导出内退名册");
     let sheet = read_xlsx(&early.with_extension("xlsx"), "内退人员花名册");
-    assert_eq!(sheet.len(), 3, "标题、两层表头；没有内退的人就没有数据行");
+    assert_eq!(sheet.len(), 5, "标题、两层表头，加两个内退的人");
     assert_eq!(sheet[1][7], "内退月生活费");
     assert_eq!(sheet[2][7], "税前金额");
     assert_eq!(sheet[1][0], "序号");
+    let exported: Vec<&str> = sheet[3..]
+        .iter()
+        .filter_map(|row| {
+            row.iter()
+                .find(|cell| cell.starts_with("陶") || cell.starts_with("姜"))
+        })
+        .map(String::as_str)
+        .collect();
+    assert_eq!(exported, ["陶二十六", "姜二十七"]);
 }
 
 #[test]
 fn reminders_follow_the_configured_days() {
     let (service, _dir) = open_sample("reminders");
+    // 算在职的人里登记了固定期限合同的（离职、退休的人不再提醒合同到期）
     let with_fixed_contract = employees(&service)
         .iter()
-        .filter(|row| matches!(row.contract, ContractExpiry::Fixed { .. }))
+        .filter(|row| {
+            matches!(row.contract, ContractExpiry::Fixed { .. })
+                && !matches!(row.status_code.as_str(), "left" | "retired")
+        })
         .count();
     assert!(with_fixed_contract > 0);
 
@@ -604,25 +1092,8 @@ fn reminders_follow_the_configured_days() {
         .collect();
     assert!(left.is_empty());
 
-    // 退休提醒要先把退休年龄表录进去
-    assert!(
-        service
-            .reminders()
-            .expect("提醒")
-            .iter()
-            .all(|reminder| reminder.kind_code != "retirement")
-    );
-    service
-        .set_parameter(
-            "retirement.age_table",
-            r#"[{"gender":"female","years":55,"months":0},{"gender":"male","years":60,"months":0}]"#,
-            None,
-            "",
-        )
-        .expect("退休年龄表");
-    service
-        .set_parameter("reminder.retirement_days", "36500", None, "")
-        .expect("提前天数");
+    // 退休提醒按计划退休日期算，单独的用例在后面；这里只看提前天数留空时还没到日期的退休提醒没有了
+    // （已过日期还没办的照旧提醒，和合同到期一样；示例数据里的华二十三就是这样的）
     assert!(
         service
             .reminders()
@@ -630,6 +1101,415 @@ fn reminders_follow_the_configured_days() {
             .iter()
             .any(|reminder| reminder.kind_code == "retirement")
     );
+    service
+        .set_parameter("reminder.retirement_days", "", None, "")
+        .expect("留空");
+    let upcoming: Vec<_> = service
+        .reminders()
+        .expect("提醒")
+        .into_iter()
+        .filter(|reminder| reminder.kind_code == "retirement" && reminder.days_left >= 0)
+        .collect();
+    assert!(upcoming.is_empty());
+}
+
+/// 某人临近退休的那条提醒。
+fn retirement_reminder(service: &HrService, name: &str) -> Option<hr_app::Reminder> {
+    let id = find(service, name).id;
+    service
+        .reminders()
+        .expect("提醒")
+        .into_iter()
+        .find(|reminder| reminder.employee == id && reminder.kind_code == "retirement")
+}
+
+/// 某人详情里的退休信息。
+fn retirement_of(service: &HrService, name: &str) -> hr_app::RetirementView {
+    service
+        .employee_detail(find(service, name).id)
+        .expect("详情")
+        .expect("没作废的档案")
+        .retirement
+}
+
+/// 最近一条某种操作的日志。
+fn latest_log(service: &HrService, action: &str) -> hr_domain::model::AuditEntry {
+    service
+        .audit_log(None, 50)
+        .expect("日志")
+        .into_iter()
+        .find(|entry| entry.action == action)
+        .unwrap_or_else(|| panic!("日志里应该有{action}"))
+}
+
+#[test]
+fn retirement_reminders_follow_the_planned_date() {
+    let (service, _dir) = open_sample("retire_planned");
+    // 示例数据里办了弹性提前的人：类别明确设置为男职工，计划退休日期是改革前的法定退休日期
+    let view = retirement_of(&service, "罗九九");
+    assert!(view.category_set && !view.estimated);
+    assert_eq!(
+        view.current.as_ref().map(|option| option.key.as_str()),
+        Some("male")
+    );
+    assert_eq!(
+        view.current.as_ref().map(|option| option.statutory_on),
+        Some(day("2027-10-15"))
+    );
+    assert_eq!(view.plan_kind, "弹性提前");
+    assert_eq!(view.planned_on, Some(day("2027-03-15")));
+    assert_eq!(view.confirmed_on, Some(day("2026-12-10")));
+    assert_eq!(view.note, "本人提出弹性提前，已和本人确认");
+
+    // 计划日期没到：按计划退休日期提醒，内容写明是弹性提前和法定退休日期（提醒用的日期在列表的"到期日"一列，内容里不重复）。
+    // 示例数据的日期是写死的，按今天处在哪个阶段断言
+    let today = hr_domain::clock::today();
+    let reminder = retirement_reminder(&service, "罗九九");
+    if today <= day("2027-03-15") {
+        let reminder = reminder.expect("计划日期没到：有提醒");
+        assert_eq!(reminder.due_on, day("2027-03-15"));
+        assert_eq!(reminder.subject, "弹性提前退休；法定退休日期 2027-10-15");
+    } else if today <= day("2027-10-15") {
+        // 计划日期过了、人还在职：改按现行法定退休日期提醒，提醒里写明计划日期已过
+        let reminder = reminder.expect("法定退休日期没到：有提醒");
+        assert_eq!(reminder.due_on, day("2027-10-15"));
+        assert_eq!(reminder.subject, "计划退休日期已过，按法定退休年龄");
+    } else {
+        // 法定退休日期也过了、人还在职：按"已过期"提醒，办了退休才出列
+        let reminder = reminder.expect("过了法定退休日期还没办：仍然提醒");
+        assert_eq!(reminder.due_on, day("2027-10-15"));
+        assert_eq!(reminder.subject, "已过法定退休日期，还没办理退休");
+        assert_eq!(reminder.level, hr_domain::contract::ReminderLevel::Expired);
+    }
+
+    // 已经办了退休的人不再提醒
+    assert!(retirement_reminder(&service, "邓五五").is_none());
+    // 年龄表清空后算不出退休日期：不提醒
+    service
+        .set_parameter("retirement.age_table", "", None, "")
+        .expect("清空年龄表");
+    assert!(retirement_reminder(&service, "罗九九").is_none());
+    let view = retirement_of(&service, "罗九九");
+    assert!(view.current.is_none() && view.options.is_empty() && view.due_on.is_none());
+    // 计划本身还在档案上
+    assert_eq!(view.planned_on, Some(day("2027-03-15")));
+}
+
+#[test]
+fn a_retirement_plan_is_checked_against_the_range_and_logged() {
+    let (service, _dir) = open_sample("retire_range");
+    // 1985 年 9 月出生的男职工：改革前 60 岁是 2045-09-11，现行 63 岁是 2048-09-11，最晚 2051-09-11
+    let zhang = find(&service, "张三丰").id;
+    let view = retirement_of(&service, "张三丰");
+    // 男职工在表里只有一行：不算估算，类别也没明确设置
+    assert!(!view.category_set && !view.estimated);
+    let current = view.current.expect("算得出来");
+    assert_eq!(current.original_on, day("2045-09-11"));
+    assert_eq!(current.statutory_on, day("2048-09-11"));
+    assert_eq!(current.earliest_on, day("2045-09-11"));
+    assert_eq!(current.latest_on, day("2051-09-11"));
+    assert_eq!(view.options.len(), 1);
+    assert!(view.planned_on.is_none());
+    assert_eq!(view.due_on, Some(day("2048-09-11")));
+
+    let plan = |planned: Option<&str>, note: &str| hr_app::RetirementPlan {
+        category_key: Some("male".to_string()),
+        planned_on: planned.map(day),
+        confirmed_on: planned.map(|_| day("2026-12-01")),
+        note: note.to_string(),
+    };
+    // 早于改革前的法定退休日期：拒绝
+    let error = service
+        .set_retirement_plan(zhang, &plan(Some("2045-09-10"), ""))
+        .expect_err("太早");
+    assert_eq!(
+        error.to_string(),
+        "计划退休日期不能早于 2045-09-11：弹性提前最多 3 年，而且不能低于改革前的法定退休年龄"
+    );
+    // 晚于现行法定退休日期往后 3 年：拒绝
+    let error = service
+        .set_retirement_plan(zhang, &plan(Some("2051-09-12"), ""))
+        .expect_err("太晚");
+    assert_eq!(
+        error.to_string(),
+        "计划退休日期不能晚于 2051-09-11：弹性延迟最多 3 年"
+    );
+    assert_eq!(
+        retirement_of(&service, "张三丰").planned_on,
+        None,
+        "被拒绝的计划没有存进去"
+    );
+
+    // 恰好在最早的那一天：弹性提前。备注两头的空白去掉
+    service
+        .set_retirement_plan(zhang, &plan(Some("2045-09-11"), " 本人提出弹性提前 "))
+        .expect("弹性提前");
+    let view = retirement_of(&service, "张三丰");
+    assert!(view.category_set);
+    assert_eq!(view.plan_kind, "弹性提前");
+    assert_eq!(view.note, "本人提出弹性提前");
+    // 提醒按计划日期，不再等到法定日期
+    service
+        .set_parameter("reminder.retirement_days", "36500", None, "")
+        .expect("提前天数");
+    let reminder = retirement_reminder(&service, "张三丰").expect("有提醒");
+    assert_eq!(reminder.due_on, day("2045-09-11"));
+    assert_eq!(reminder.subject, "弹性提前退休；法定退休日期 2048-09-11");
+    // 日志记着改成了什么（改参数也记日志，按操作类型找那一条）
+    let log = latest_log(&service, codes::audit::RETIRE_PLAN);
+    assert_eq!(log.summary, "设置退休计划 张三丰（E2018001）");
+    assert_eq!(
+        log.changed_fields,
+        "退休年龄类别：男职工；计划退休日期：2045-09-11（弹性提前）；现行法定退休日期：2048-09-11；备注：本人提出弹性提前"
+    );
+
+    // 法定当天：按法定；最晚那一天：弹性延迟
+    service
+        .set_retirement_plan(zhang, &plan(Some("2048-09-11"), ""))
+        .expect("按法定");
+    assert_eq!(retirement_of(&service, "张三丰").plan_kind, "按法定");
+    service
+        .set_retirement_plan(zhang, &plan(Some("2051-09-11"), ""))
+        .expect("弹性延迟");
+    let view = retirement_of(&service, "张三丰");
+    assert_eq!(view.plan_kind, "弹性延迟");
+    assert_eq!(view.due_on, Some(day("2051-09-11")));
+
+    // 整个清除：回到按法定日期提醒
+    service
+        .set_retirement_plan(zhang, &hr_app::RetirementPlan::default())
+        .expect("清除");
+    let view = retirement_of(&service, "张三丰");
+    assert!(view.planned_on.is_none() && view.confirmed_on.is_none() && view.note.is_empty());
+    assert!(!view.category_set);
+    assert_eq!(view.due_on, Some(day("2048-09-11")));
+    let reminder = retirement_reminder(&service, "张三丰").expect("有提醒");
+    assert_eq!(reminder.subject, "到达法定退休年龄");
+    let log = latest_log(&service, codes::audit::RETIRE_PLAN);
+    assert_eq!(log.summary, "清除退休计划 张三丰（E2018001）");
+    assert_eq!(log.changed_fields, "清除退休计划");
+}
+
+#[test]
+fn a_womans_retirement_category_is_an_estimate_until_it_is_set() {
+    let (service, _dir) = open_sample("retire_category");
+    // 1991 年 3 月出生的女职工：表里有原 55 岁、原 50 岁两行，没设置类别时按退休最早的那一行估算
+    let view = retirement_of(&service, "沈七七");
+    assert!(!view.category_set && view.estimated);
+    let keys: Vec<&str> = view
+        .options
+        .iter()
+        .map(|option| option.key.as_str())
+        .collect();
+    assert_eq!(keys, ["female_55", "female_50"]);
+    assert_eq!(
+        view.current.as_ref().map(|option| option.key.as_str()),
+        Some("female_50")
+    );
+    assert_eq!(
+        view.current.as_ref().map(|option| option.statutory_on),
+        Some(day("2046-03-25"))
+    );
+    service
+        .set_parameter("reminder.retirement_days", "36500", None, "")
+        .expect("提前天数");
+    let reminder = retirement_reminder(&service, "沈七七").expect("有提醒");
+    assert_eq!(
+        reminder.subject,
+        "到达法定退休年龄（类别未设置，按最早一类估算，请核对）"
+    );
+
+    // 明确设置成原 55 岁那一类（只设类别、不定计划日期）
+    service
+        .set_retirement_plan(
+            find(&service, "沈七七").id,
+            &hr_app::RetirementPlan {
+                category_key: Some("female_55".to_string()),
+                ..hr_app::RetirementPlan::default()
+            },
+        )
+        .expect("只设类别");
+    let view = retirement_of(&service, "沈七七");
+    assert!(view.category_set && !view.estimated);
+    assert_eq!(
+        view.current.as_ref().map(|option| option.label.as_str()),
+        Some("女职工（原法定 55 岁）")
+    );
+    assert_eq!(
+        view.current.as_ref().map(|option| option.statutory_on),
+        Some(day("2049-03-25"))
+    );
+    let reminder = retirement_reminder(&service, "沈七七").expect("有提醒");
+    assert_eq!(reminder.subject, "到达法定退休年龄");
+    let log = latest_log(&service, codes::audit::RETIRE_PLAN);
+    assert_eq!(log.changed_fields, "退休年龄类别：女职工（原法定 55 岁）");
+
+    // 两类的改革前法定退休日期都是 55 岁（2046-03-25）：早于它对原 55 岁那类太早，按设置好的类别校验
+    let error = service
+        .set_retirement_plan(
+            find(&service, "沈七七").id,
+            &hr_app::RetirementPlan {
+                category_key: Some("female_55".to_string()),
+                planned_on: Some(day("2046-03-24")),
+                ..hr_app::RetirementPlan::default()
+            },
+        )
+        .expect_err("对这一类太早");
+    assert_eq!(
+        error.to_string(),
+        "计划退休日期不能早于 2046-03-25：弹性提前最多 3 年，而且不能低于改革前的法定退休年龄"
+    );
+}
+
+#[test]
+fn a_lapsed_plan_falls_back_to_the_statutory_date() {
+    let (service, _dir) = open_sample("retire_lapsed");
+    // 临时换一张表：男职工的改革前年龄正好是张三丰去年的周岁（改革前的法定退休日期在 12 到 23 个月前），
+    // 政策从 2000 年起施行、每 1 个月出生延迟 1 个月、最多 36 个月，现行法定退休日期在 13 到 25 个月之后
+    let zhang = find(&service, "张三丰");
+    let birth = day("1985-09-11");
+    let today = hr_domain::clock::today();
+    let years = hr_domain::tenure::age_at(birth, today).expect("年龄") as i32 - 1;
+    service
+        .set_parameter(
+            "retirement.age_table",
+            &hr_domain::params::retirement_rules_json(&[hr_domain::roster::RetirementRule {
+                code: "test".to_string(),
+                gender: "male".to_string(),
+                years,
+                delay_step: 1,
+                max_delay: 36,
+                ..Default::default()
+            }]),
+            None,
+            "测试",
+        )
+        .expect("年龄表");
+    service
+        .set_parameter("retirement.policy_start", "2000-01", None, "测试")
+        .expect("政策起始年月");
+    let view = retirement_of(&service, "张三丰");
+    let current = view.current.expect("算得出来");
+    assert!(current.original_on < today);
+    assert!(current.statutory_on > today);
+    assert_eq!(
+        hr_domain::retirement::add_months(current.original_on, 36),
+        Some(current.statutory_on)
+    );
+    service
+        .set_parameter("reminder.retirement_days", "36500", None, "")
+        .expect("提前天数");
+
+    // 计划日期（改革前的法定退休日期）已经过了、人还在职：按现行法定退休日期提醒，提醒里写明计划日期已过
+    service
+        .set_retirement_plan(
+            zhang.id,
+            &hr_app::RetirementPlan {
+                category_key: Some("test".to_string()),
+                planned_on: Some(current.original_on),
+                ..hr_app::RetirementPlan::default()
+            },
+        )
+        .expect("计划日期在范围内");
+    let view = retirement_of(&service, "张三丰");
+    assert_eq!(view.plan_kind, "弹性提前");
+    assert_eq!(view.planned_on, Some(current.original_on));
+    assert_eq!(view.due_on, Some(current.statutory_on));
+    let reminder = retirement_reminder(&service, "张三丰").expect("有提醒");
+    assert_eq!(reminder.due_on, current.statutory_on);
+    assert_eq!(reminder.subject, "计划退休日期已过，按法定退休年龄");
+}
+
+#[test]
+fn retirement_plans_are_refused_where_they_make_no_sense() {
+    let (service, _dir) = open_sample("retire_rules");
+    let zhang = find(&service, "张三丰").id;
+    let plan = |category: &str, planned: Option<&str>, confirmed: Option<&str>, note: &str| {
+        hr_app::RetirementPlan {
+            category_key: Some(category.to_string()),
+            planned_on: planned.map(day),
+            confirmed_on: confirmed.map(day),
+            note: note.to_string(),
+        }
+    };
+    // 已退休的人不办理
+    let error = service
+        .set_retirement_plan(
+            find(&service, "邓五五").id,
+            &plan("male", Some("2025-01-01"), None, ""),
+        )
+        .expect_err("已退休");
+    assert_eq!(
+        error.to_string(),
+        "已离职、退休或未正式入职的人员不办理退休计划"
+    );
+    // 已作废的档案
+    let voided = service
+        .employees(&EmployeeFilter {
+            include_voided: true,
+            ..EmployeeFilter::default()
+        })
+        .expect("列表")
+        .into_iter()
+        .find(|row| row.name == "何二二二")
+        .expect("已作废的示例")
+        .id;
+    let error = service
+        .set_retirement_plan(voided, &plan("male", None, None, ""))
+        .expect_err("已作废");
+    assert_eq!(
+        error.to_string(),
+        "这份档案已经作废，不能修改；要继续用请先撤销作废"
+    );
+    // 不存在的人
+    let error = service
+        .set_retirement_plan(hr_app::EmployeeId(999_999), &plan("male", None, None, ""))
+        .expect_err("不存在");
+    assert_eq!(error.to_string(), "这名员工不存在");
+    // 类别不在年龄表里
+    let error = service
+        .set_retirement_plan(zhang, &plan("no_such", None, None, ""))
+        .expect_err("类别不存在");
+    assert_eq!(
+        error.to_string(),
+        "退休年龄类别不在年龄表里，请重新选择；年龄表在「系统管理 › 系统参数」里维护"
+    );
+    // 确认日期晚于今天
+    let error = service
+        .set_retirement_plan(
+            zhang,
+            &plan("male", Some("2045-09-11"), Some("2099-01-01"), ""),
+        )
+        .expect_err("确认日期在未来");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "确认日期不能晚于今天（{}）",
+            hr_domain::dates::format_day(hr_domain::clock::today())
+        )
+    );
+    // 只填确认日期
+    let error = service
+        .set_retirement_plan(zhang, &plan("male", None, Some("2026-12-01"), ""))
+        .expect_err("没有计划日期");
+    assert_eq!(error.to_string(), "填了确认日期，就要先填计划退休日期");
+    // 备注太长
+    let error = service
+        .set_retirement_plan(zhang, &plan("male", None, None, &"字".repeat(201)))
+        .expect_err("备注太长");
+    assert_eq!(error.to_string(), "备注最多写 200 个字");
+    // 年龄表为空：算不出范围，定不了计划日期
+    service
+        .set_parameter("retirement.age_table", "", None, "测试")
+        .expect("清空年龄表");
+    let error = service
+        .set_retirement_plan(zhang, &plan("", Some("2045-09-11"), None, ""))
+        .expect_err("没有年龄表");
+    assert_eq!(
+        error.to_string(),
+        "年龄表里没有这个人适用的退休年龄，请先到「系统管理 › 系统参数」填好退休年龄表"
+    );
+    assert_eq!(retirement_of(&service, "张三丰").planned_on, None);
 }
 
 #[test]
@@ -693,6 +1573,7 @@ fn views_and_snapshots_are_kept_with_the_database() {
     );
 
     // 月末人数快照：上个月的月末和现在人数一样时，每一行加起来等于在职的人
+    // （示例里 2026-03-31 离职的和 2025-12-20 退休的不算；2025-09-01 复职的算）
     let last_month = hr_domain::dates::YearMonth::of(hr_domain::clock::today())
         .previous()
         .expect("上个月");
@@ -700,7 +1581,29 @@ fn views_and_snapshots_are_kept_with_the_database() {
     let rows = service.headcount_snapshot(last_month).expect("快照");
     assert!(!rows.is_empty());
     let total: i64 = rows.iter().map(|row| row.headcount).sum();
-    assert_eq!(total as usize, employees(&service).len());
+    let employed_now = employees(&service)
+        .iter()
+        .filter(|row| !matches!(row.status_code.as_str(), "left" | "retired"))
+        .count();
+    assert_eq!(total as usize, employed_now);
+
+    // 更早的月份：那个月末之后才离开的人照算（2025-12 退休、2026-03 离职的两个人都在），
+    // 复职的人复职之前不算（2025-09-01 复职的沈七七不在），之后才入职的人也不在
+    let rehired = find(&service, "沈七七");
+    assert!(
+        !employed_at(&service, &rehired, "2025-08-31"),
+        "复职之前不算"
+    );
+    assert!(employed_at(&service, &rehired, "2025-09-30"), "复职之后算");
+    let before_comeback = hr_domain::dates::YearMonth::new(2025, 8).expect("月份");
+    service.snapshot_headcount(before_comeback).expect("快照");
+    let rows = service.headcount_snapshot(before_comeback).expect("快照");
+    let total: i64 = rows.iter().map(|row| row.headcount).sum();
+    let employed_then = employees(&service)
+        .iter()
+        .filter(|row| employed_at(&service, row, "2025-08-31"))
+        .count();
+    assert_eq!(total as usize, employed_then);
 
     drop(service);
     let (again, _) = HrService::open(dir.path(), "测试用户").expect("再次打开");
@@ -864,6 +1767,28 @@ fn importing_the_rosters_works_end_to_end() {
     ] {
         assert!(new_items.contains(wanted), "{new_items} 里应该有 {wanted}");
     }
+    // 按类别的数量：界面上表格上面只写一行"部门 x、职务 y……"，整份清单收起来。
+    // 每一类的数量都要和清单里对得上的项数相同，类别名用日常用语
+    let counts = &preview.new_item_counts;
+    assert_eq!(
+        counts.iter().map(|(_, count)| count).sum::<usize>(),
+        preview.new_items.len(),
+        "按类别的数量之和应等于清单的项数：{counts:?}"
+    );
+    for (kind, count) in counts {
+        let listed = preview
+            .new_items
+            .iter()
+            .filter(|item| {
+                item.starts_with(&format!("{kind}「"))
+                    || item.starts_with(&format!("{kind}的取值「"))
+            })
+            .count();
+        assert_eq!(
+            listed, *count,
+            "「{kind}」这一类的数量应和清单对得上：{new_items}"
+        );
+    }
 
     // 第五步：写入。先自动备份，再写库
     let result = service.import_apply(&plan).expect("导入");
@@ -923,12 +1848,14 @@ fn importing_the_rosters_works_end_to_end() {
 
     let third = by_name("测试丙");
     assert_eq!(third.row.status, "在岗");
-    assert_eq!(third.education.len(), 2, "全日制和在职各一条");
+    assert_eq!(third.education.len(), 2, "全日制和非全日制各一条");
     assert!(
         third
             .education
             .iter()
-            .any(|record| record.form == "在职" && record.education == "大学本科")
+            .any(|record| record.form == "非全日制" && record.education == "大学本科"),
+        "花名册里写的\"在职\"，记到预置的\"非全日制\"上：{:?}",
+        third.education
     );
 
     // 离职的人：没有身份证号也能导入，首次签订合同的时间只有起始日
@@ -956,8 +1883,13 @@ fn importing_the_rosters_works_end_to_end() {
         left.row.employee_no.starts_with("2015"),
         "没有进入公司的时间，工号按首次签订合同的年份"
     );
+    // 花名册上离职原因是"退休"的：状态是"退休"（和离职分开），离职信息照常登记，
+    // 上报时仍归离职人员花名册
+    let retired = by_name("测试戊");
+    assert_eq!(retired.row.status, "退休");
+    assert_eq!(retired.row.status_code, codes::status::RETIRED);
     assert_eq!(
-        by_name("测试戊").departure.expect("离职信息").reason,
+        retired.departure.expect("退休照常登记离职信息").reason,
         "退休"
     );
 
@@ -1287,7 +2219,11 @@ fn contract_rows_put_the_most_urgent_first_and_match_the_reminders() {
         .expect("修改");
 
     let rows = service.contract_rows().expect("合同清单");
-    assert_eq!(rows.len(), hr_app::sample::employee_count(), "每个人一行");
+    assert_eq!(
+        rows.len(),
+        hr_app::sample::listed_count(),
+        "没作废的每个人一行"
+    );
     // 缓急只升不降：已到期的在最前，不在提醒范围里的在最后
     let ranks: Vec<u8> = rows
         .iter()
@@ -1329,4 +2265,367 @@ fn contract_rows_put_the_most_urgent_first_and_match_the_reminders() {
         .find(|row| row.status_code == codes::status::ON_DUTY)
         .expect("示例里有在岗的人");
     assert!(on_duty.active);
+}
+
+/// 画一张纯色测试图（编造内容），返回 PNG 字节。
+fn png_bytes(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+    let mut image = image::RgbImage::new(width, height);
+    for (_, _, pixel) in image.enumerate_pixels_mut() {
+        *pixel = image::Rgb(color);
+    }
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("编码 PNG");
+    bytes
+}
+
+/// 员工照片：选图入库（压缩成两张 JPEG）、换新直接覆盖、清除、日志、列表小图一次取齐。
+#[test]
+fn employee_photos_are_compressed_stored_and_replaced() {
+    let (service, _dir) = open_sample("photo");
+    let employee = find(&service, "张三丰");
+
+    // 大图入库：压成最长边 800 的原图 + 160 的缩略图，都是 JPEG
+    let big = png_bytes(2400, 1200, [120, 80, 40]);
+    service
+        .set_employee_photo(employee.id, &big)
+        .expect("设置照片");
+    let stored = service
+        .employee_photo(employee.id)
+        .expect("读回")
+        .expect("有了照片");
+    let photo = image::load_from_memory(&stored.photo).expect("原图是有效图片");
+    assert!(
+        photo.width().max(photo.height()) <= hr_app::photo::PHOTO_MAX_EDGE,
+        "原图压缩到 {} 以内：{}x{}",
+        hr_app::photo::PHOTO_MAX_EDGE,
+        photo.width(),
+        photo.height()
+    );
+    let thumb = image::load_from_memory(&stored.thumb).expect("缩略图是有效图片");
+    assert_eq!(
+        thumb.width().max(thumb.height()),
+        160,
+        "小图最长边是 160：{}x{}",
+        thumb.width(),
+        thumb.height()
+    );
+
+    // 换新：直接覆盖，还是只有一条现行照片
+    let second = png_bytes(400, 400, [10, 200, 30]);
+    service
+        .set_employee_photo(employee.id, &second)
+        .expect("换照片");
+    let replaced = service
+        .employee_photo(employee.id)
+        .expect("读回")
+        .expect("还有照片");
+    assert!(replaced.photo != stored.photo, "换新之后照片内容变了");
+
+    // 列表小图一次取齐
+    let rows = employees(&service);
+    let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+    let thumbs = service.employee_thumbs(&ids).expect("批量小图");
+    assert_eq!(thumbs.len(), 1, "只有一个人有照片：{thumbs:?}");
+    assert_eq!(thumbs[0].0, employee.id);
+
+    // 操作日志记了两次设置
+    let log = service.audit_log(None, 50).expect("日志");
+    assert_eq!(
+        log.iter()
+            .filter(|entry| entry.summary.contains("照片"))
+            .count(),
+        2,
+        "设置和换新各记一条：{log:?}"
+    );
+
+    // 清除：照片没有了
+    service.clear_employee_photo(employee.id).expect("清除");
+    assert!(service.employee_photo(employee.id).expect("读回").is_none());
+    assert!(service.employee_thumbs(&ids).expect("批量小图").is_empty());
+
+    // 不是图片的字节要被拒掉，并给出说得通的提示
+    let error = service
+        .set_employee_photo(employee.id, b"not an image at all")
+        .expect_err("乱字节不是图片");
+    assert!(error.to_string().contains("图片"), "{}", error);
+}
+
+/// HEIC 是 iPhone 常见格式，库不支持：明确告诉人怎么转，而不是报"图片损坏"。
+#[test]
+fn a_heic_photo_is_named_as_such() {
+    let mut heic = Vec::new();
+    heic.extend_from_slice(b"\0\0\0 ftypheic");
+    heic.extend_from_slice(&[0u8; 64]);
+    let error = hr_app::photo::decode(&heic).expect_err("HEIC 读不了");
+    assert!(error.to_string().contains("HEIC"), "{}", error);
+}
+
+/// 可打印的入职信息表：能生成、结构核对（标签都在、身份证 18 格、人事区在最后）。
+#[test]
+fn the_onboarding_form_is_printable_and_layout_stable() {
+    let dir = TempDir::new("onboarding");
+    std::fs::create_dir_all(dir.path()).expect("建临时目录");
+    let path = dir.path().join("入职信息表.xlsx");
+    hr_app::onboarding::write_onboarding_form(&path).expect("生成");
+    let scanned = hr_app::HrService::scan_workbook(&path).expect("读回");
+    assert_eq!(scanned.sheets.len(), 1, "只有一个工作表");
+    let sheet = &scanned.sheets[0];
+    assert_eq!(sheet.name, hr_app::onboarding::SHEET_NAME);
+    // 不是名册：标题行没有"名册"字样，导入向导会把认成"不导入"，这是有意的（这张表走照片识别）
+    assert!(!sheet.title.contains("名册"), "{}", sheet.title);
+    // 用 calamine 直接核对版式：标签与格数
+    let mut book = calamine::open_workbook_auto(&path).expect("打开");
+    let range = book.worksheet_range(&sheet.name).expect("读工作表");
+    let cell_text = |row: u32, col: u32| -> String {
+        range
+            .get_value((row, col))
+            .map(|value| match value {
+                Data::String(text) => text.to_string(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(cell_text(0, 0), "员工入职信息表", "第 0 行是标题");
+    let width = range.width();
+    let height = range.height();
+    // 身份证那一行：前 6 列是标签，后面 18 个格子一位一格（每个格子写了一个空格占住位置，
+    // 否则整行空白会被读表的库截掉）
+    let mut id_cells = 0u32;
+    let mut on_id_row = false;
+    for row in 0..height {
+        if cell_text(row as u32, 0) == "居民身份证号" {
+            on_id_row = true;
+            let mut column = 6usize;
+            while column < width && cell_text(row as u32, column as u32) == " " {
+                id_cells += 1;
+                column += 1;
+            }
+        }
+    }
+    assert!(on_id_row, "版式里应有身份证一行");
+    assert_eq!(
+        width,
+        usize::from(hr_app::onboarding::COLUMNS),
+        "整张表 24 列等宽、正好铺满 A4；列数变了总宽就变了"
+    );
+    assert_eq!(id_cells, 18, "身份证号一位一格，共 18 格：{id_cells}");
+    let all = (0..height)
+        .map(|r| {
+            (0..width)
+                .map(|c| cell_text(r as u32, c as u32))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    for wanted in [
+        "姓    名",
+        "政治面貌",
+        "现居住地址",
+        "人员类别",
+        "以下由人事填写",
+    ] {
+        assert!(all.contains(wanted), "版式里应有「{wanted}」：\n{all}");
+    }
+}
+
+/// 示例数据里 1970–1980 年出生的人（使用者 2026-12-21 要求补的，全部编造）覆盖了退休功能的几种情况：
+/// 三类退休年龄、三种计划、内退、已过法定退休日期还在岗、没设类别的估算。日期按现行政策逐个核对。
+#[test]
+fn sample_people_born_in_the_seventies_cover_the_retirement_cases() {
+    let (service, _dir) = open_sample("retire_cases");
+    let statutory = |name: &str| {
+        retirement_of(&service, name)
+            .current
+            .map(|option| option.statutory_on)
+            .unwrap_or_else(|| panic!("{name} 应该算得出退休日期"))
+    };
+    // 男职工：从 1965 年 1 月出生的起，每 4 个月出生的延迟 1 个月，最多 36 个月
+    assert_eq!(statutory("冯十一"), day("2031-05-08"));
+    assert_eq!(statutory("褚十二"), day("2032-10-19"));
+    assert_eq!(statutory("卫十三"), day("2034-09-26"));
+    assert_eq!(statutory("蒋十四"), day("2037-04-05"));
+    assert_eq!(statutory("韩十五"), day("2039-07-30"));
+    assert_eq!(
+        statutory("杨十六"),
+        day("2043-02-14"),
+        "1980 年出生的男职工延迟到封顶的 63 周岁"
+    );
+    // 原 55 岁退休的女职工：从 1970 年 1 月出生的起，每 4 个月延迟 1 个月，最多 36 个月
+    assert_eq!(statutory("朱十七"), day("2027-04-14"));
+    assert_eq!(statutory("秦十八"), day("2027-11-22"));
+    assert_eq!(statutory("尤十九"), day("2029-07-01"));
+    assert_eq!(statutory("施二十"), day("2035-07-23"));
+    // 原 50 岁退休的女职工：从 1975 年 1 月出生的起，每 2 个月延迟 1 个月，最多 60 个月
+    assert_eq!(statutory("孔二十一"), day("2027-05-09"));
+    assert_eq!(statutory("严二十二"), day("2027-12-18"));
+    assert_eq!(
+        statutory("华二十三"),
+        day("2026-11-21"),
+        "到了法定退休日期还没办的人"
+    );
+    assert_eq!(statutory("金二十四"), day("2033-09-08"));
+
+    // 类别是明确设置的：不算估算；没设置的（魏二十五）按退休最早的一类估算并提醒核对
+    let set = retirement_of(&service, "朱十七");
+    assert!(set.category_set && !set.estimated);
+    assert_eq!(
+        set.current.map(|option| option.key),
+        Some("female_55".to_string())
+    );
+    let estimated = retirement_of(&service, "魏二十五");
+    assert!(!estimated.category_set && estimated.estimated);
+    // 按"原 50 岁"那一类算最早：1979 年 2 月出生是 52 岁 1 个月
+    assert_eq!(
+        estimated.current.as_ref().map(|option| option.key.clone()),
+        Some("female_50".to_string())
+    );
+    assert_eq!(
+        estimated.current.map(|option| option.statutory_on),
+        Some(day("2031-03-06"))
+    );
+
+    // 三种计划：弹性延迟、按法定、弹性提前
+    let plan_of = |name: &str| {
+        let view = retirement_of(&service, name);
+        (view.plan_kind, view.planned_on)
+    };
+    assert_eq!(
+        plan_of("褚十二"),
+        ("弹性延迟".to_string(), Some(day("2033-10-19")))
+    );
+    assert_eq!(
+        plan_of("卫十三"),
+        ("按法定".to_string(), Some(day("2034-09-26")))
+    );
+    assert_eq!(
+        plan_of("尤十九"),
+        ("弹性提前".to_string(), Some(day("2028-08-01")))
+    );
+
+    // 办了内退的两个人：状态是内退，有内退记录，进内退人员花名册
+    let early_roster = service
+        .roster(Kind::EarlyRetired, hr_domain::clock::today(), false)
+        .expect("内退名册");
+    for (name, since) in [("陶二十六", "2024-06-01"), ("姜二十七", "2025-07-01")] {
+        let row = find(&service, name);
+        assert_eq!(row.status_code, "early_retired", "{name}");
+        let detail = service.employee_detail(row.id).expect("详情").expect("在");
+        assert_eq!(
+            detail.early_retirement.map(|record| record.start_on),
+            Some(since.to_string())
+        );
+        assert!(
+            early_roster.people.contains(&row.id),
+            "{name} 应在内退名册里"
+        );
+    }
+    // 内退的女职工类别明确设成原 50 岁一类
+    assert_eq!(statutory("姜二十七"), day("2028-09-11"));
+
+    // 到了法定退休日期还没办的（华二十三，2026-11-21）：按"已过期"提醒；提前天数清空了也提醒，
+    // 这时还没到日期的人（孔二十一）不再提醒
+    let overdue = retirement_reminder(&service, "华二十三").expect("过了日期还没办的人要提醒");
+    assert_eq!(overdue.due_on, day("2026-11-21"));
+    assert!(overdue.days_left < 0);
+    assert_eq!(overdue.subject, "已过法定退休日期，还没办理退休");
+    assert_eq!(overdue.level, hr_domain::contract::ReminderLevel::Expired);
+    service
+        .set_parameter("reminder.retirement_days", "", None, "")
+        .expect("留空");
+    assert!(
+        retirement_reminder(&service, "孔二十一").is_none(),
+        "还没到日期的不提醒"
+    );
+    assert!(
+        retirement_reminder(&service, "华二十三").is_some(),
+        "过了日期没办的仍然提醒"
+    );
+}
+
+/// 给已有的库补示例数据：先备份；只加工号不在库里的示例员工（空库连组织结构一起建），
+/// 示例要用的退休参数只在还没设置时填上；再补一次什么都不加，使用者自己登记的人、清空的参数都不动；记一笔日志。
+#[test]
+fn sample_people_can_be_topped_up_into_an_existing_database() {
+    let (service, _dir) = open_empty("top_up");
+    let (first, backup) = service.top_up_sample().expect("补示例数据");
+    assert_eq!(
+        first.added.len(),
+        hr_app::sample::listed_count() + 1,
+        "全部示例员工，含已作废的那一个"
+    );
+    assert_eq!(
+        first.filled_parameters,
+        ["retirement.age_table", "reminder.retirement_days"]
+    );
+    assert_eq!(employees(&service).len(), hr_app::sample::listed_count());
+    assert!(backup.exists(), "补之前做了备份：{}", backup.display());
+    assert!(
+        backup
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("before-import-")),
+        "{}",
+        backup.display()
+    );
+    // 补进去的人和新建示例库里的一样：算得出退休日期、有退休计划
+    let kong = retirement_of(&service, "孔二十一");
+    assert_eq!(
+        kong.current.map(|option| option.statutory_on),
+        Some(day("2027-05-09"))
+    );
+    assert_eq!(
+        retirement_of(&service, "尤十九").planned_on,
+        Some(day("2028-08-01"))
+    );
+    let entry = latest_log(&service, "import");
+    assert!(entry.summary.contains("补入示例员工"), "{}", entry.summary);
+
+    // 使用者自己的东西：登记一个人、把退休提醒的提前天数清空
+    let mut kept = service.new_employee().expect("空白档案");
+    kept.input.name = "测试丙".to_string();
+    kept.input.employee_no = "E2026999".to_string();
+    kept.input.gender = Some("male".to_string());
+    kept.input.birth_date = Some(day("1984-02-29"));
+    kept.input.id_type = Some(codes::ID_TYPE_RESIDENT.to_string());
+    kept.input.id_number = sample_id_number("1984-02-29", "male", 7);
+    kept.input.category_code = Some("staff".to_string());
+    kept.input.department_id = service
+        .departments()
+        .expect("部门")
+        .into_iter()
+        .find(|department| department.name == "财务部")
+        .map(|department| department.id);
+    kept.input.company_entry_date = Some(day("2020-01-06"));
+    kept.input.address = "某市某区示例路 7 号".to_string();
+    kept.input.emergency_contact_name = "赵某某".to_string();
+    kept.input.emergency_contact_phone = "13900002222".to_string();
+    service.save_employee(&mut kept).expect("登记");
+    service
+        .set_parameter("reminder.retirement_days", "", None, "")
+        .expect("清空");
+    let entries = service.audit_log(None, 200).expect("日志").len();
+
+    // 再补一次：什么都不加，清空的参数不填回去，自己登记的人还在，也不再记日志
+    let (second, _) = service.top_up_sample().expect("再补一次");
+    assert!(second.added.is_empty(), "{:?}", second.added);
+    assert!(second.filled_parameters.is_empty());
+    assert!(employees(&service).iter().any(|row| row.name == "测试丙"));
+    let retirement_days = || {
+        service
+            .parameters()
+            .expect("参数")
+            .into_iter()
+            .find(|parameter| parameter.key == "reminder.retirement_days")
+            .expect("有这一项")
+            .value
+    };
+    assert_eq!(retirement_days(), "", "使用者清空的参数不被填回去");
+    assert_eq!(service.audit_log(None, 200).expect("日志").len(), entries);
 }

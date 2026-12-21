@@ -5,7 +5,7 @@
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::Form;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{ActiveTheme, StyledExt};
 use gpui_kit::{
@@ -17,7 +17,7 @@ use hr_domain::mask::MaskRules;
 use hr_domain::roster::RetirementRule;
 use hr_domain::status_flow::Transition;
 
-use crate::metrics::{CONTROL_HEIGHT, standard_button};
+use crate::metrics::{CONTROL_HEIGHT, standard_button, standard_input};
 use crate::support::text_field;
 
 /// 哪一种规则。
@@ -36,11 +36,15 @@ struct MaskFields {
     address_head: Entity<InputState>,
 }
 
-/// 退休年龄表的一行：性别 + 岁数 + 月数。
+/// 退休年龄表的一行：名称、编码、性别、改革前的岁数和月数、渐进式延迟的规则。
 struct RetireRow {
+    name: Entity<InputState>,
+    code: Entity<InputState>,
     gender: Entity<SelectState<Vec<String>>>,
     years: Entity<InputState>,
     months: Entity<InputState>,
+    delay_step: Entity<InputState>,
+    max_delay: Entity<InputState>,
 }
 
 /// 流转表的一行：变动前 → 变动后 + 可以登记的变动类型（编码、名称、是否勾选）。
@@ -148,6 +152,8 @@ impl StructuredForm {
         cx: &mut Context<Self>,
     ) -> RetireRow {
         RetireRow {
+            name: text_input(&rule.name, window, cx),
+            code: text_input(&rule.code, window, cx),
             gender: dropdown(
                 self.genders.iter().map(|(_, name)| name.clone()).collect(),
                 self.genders
@@ -158,6 +164,8 @@ impl StructuredForm {
             ),
             years: text_input(&rule.years.to_string(), window, cx),
             months: text_input(&rule.months.to_string(), window, cx),
+            delay_step: text_input(&rule.delay_step.to_string(), window, cx),
+            max_delay: text_input(&rule.max_delay.to_string(), window, cx),
         }
     }
 
@@ -218,12 +226,15 @@ impl StructuredForm {
                     let Some((gender, _)) =
                         picked(&row.gender, cx).and_then(|picked| self.genders.get(picked))
                     else {
-                        return Err(format!("第 {} 行没有选性别", ix + 1));
+                        return Err(format!("第 {} 行没有选适用性别", ix + 1));
                     };
-                    let years: i32 = input_text(&row.years, cx)
-                        .parse()
-                        .map_err(|_| format!("第 {} 行的退休年龄（岁）要填整数", ix + 1))?;
-                    let months: i32 = input_text(&row.months, cx).parse().unwrap_or(0);
+                    let whole = |state: &Entity<InputState>, what: &str| -> Result<i32, String> {
+                        input_text(state, cx)
+                            .parse::<i32>()
+                            .map_err(|_| format!("第 {} 行的{what}要填整数", ix + 1))
+                    };
+                    let years = whole(&row.years, "退休年龄（岁）")?;
+                    let months = whole(&row.months, "退休年龄里不足一年的月数")?;
                     if !(40..=80).contains(&years) {
                         return Err(format!(
                             "第 {} 行的退休年龄（岁）应在 40 到 80 之间",
@@ -233,10 +244,29 @@ impl StructuredForm {
                     if months > 11 {
                         return Err(format!("第 {} 行不足一年的月数应在 0 到 11 之间", ix + 1));
                     }
+                    let delay_step = whole(&row.delay_step, "「每几个月出生延迟 1 个月」")?;
+                    let max_delay = whole(&row.max_delay, "「最多延迟月数」")?;
+                    if delay_step < 0 || max_delay < 0 {
+                        return Err(format!(
+                            "第 {} 行的延迟规则要填 0 或正整数（0 表示不延迟）",
+                            ix + 1
+                        ));
+                    }
+                    // 编码可以不填（旧格式的行没有）；填了就不能和别的行重复，员工的退休年龄类别靠它指过来
+                    let code = input_text(&row.code, cx);
+                    if !code.is_empty()
+                        && rules.iter().any(|rule: &RetirementRule| rule.key() == code)
+                    {
+                        return Err(format!("第 {} 行的编码「{code}」和前面的行重复了", ix + 1));
+                    }
                     rules.push(RetirementRule {
+                        code,
+                        name: input_text(&row.name, cx),
                         gender: gender.clone(),
                         years,
                         months,
+                        delay_step,
+                        max_delay,
                     });
                 }
                 if rules.is_empty() {
@@ -290,7 +320,7 @@ impl StructuredForm {
                         .first()
                         .map_or_else(String::new, |(code, _)| code.clone()),
                     years: 60,
-                    months: 0,
+                    ..RetirementRule::default()
                 };
                 self.retire.push(self.new_retire_row(rule, window, cx));
             }
@@ -367,49 +397,126 @@ impl StructuredForm {
                         cx,
                     )),
             )
+            .child(mask_preview(self.mask_rules(cx).as_ref(), cx))
             .child(self.render_problem(cx))
             .into_any_element()
     }
 
+    /// 此刻四个框里填的规则；有的框还没填成 0 或正整数时是 `None`（预览用，不报错）。
+    fn mask_rules(&self, cx: &App) -> Option<MaskRules> {
+        let mask = self.mask.as_ref()?;
+        let number = |state: &Entity<InputState>| input_text(state, cx).parse::<usize>().ok();
+        Some(MaskRules {
+            id_head: number(&mask.id_head)?,
+            id_tail: number(&mask.id_tail)?,
+            phone_tail: number(&mask.phone_tail)?,
+            address_head: number(&mask.address_head)?,
+        })
+    }
+
+    /// "按现行政策填入"：用现行的三行替换表里的各行。参数仍然是数据，保存之前使用者可以再改。
+    fn fill_with_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retire = hr_domain::retirement::current_policy_rules()
+            .into_iter()
+            .map(|rule| self.new_retire_row(rule, window, cx))
+            .collect();
+        self.problem = None;
+        cx.notify();
+    }
+
     fn render_retire(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let mut list = div().v_flex().gap_2();
+        let muted = theme.muted_foreground;
+        // 带小标题的一格：小标题在上、输入框在下，宽度按小标题的长短定
+        let labeled = |label: &'static str, width: f32, control: AnyElement| {
+            div()
+                .w(px(width))
+                .flex_shrink_0()
+                .v_flex()
+                .gap_1()
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(control)
+        };
+        let mut list = div().v_flex().gap_3();
         for (ix, row) in self.retire.iter().enumerate() {
             list = list.child(
                 div()
-                    .h_flex()
-                    .items_center()
+                    .v_flex()
                     .gap_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(theme.border)
                     .child(
                         div()
-                            .w(px(140.))
-                            .child(Select::new(&row.gender).h(CONTROL_HEIGHT)),
+                            .h_flex()
+                            .items_end()
+                            .gap_2()
+                            .child(labeled(
+                                "名称",
+                                190.,
+                                standard_input(&row.name)
+                                    .id(format!("retire-name-{ix}"))
+                                    .into_any_element(),
+                            ))
+                            .child(labeled(
+                                "适用性别",
+                                120.,
+                                Select::new(&row.gender)
+                                    .h(CONTROL_HEIGHT)
+                                    .into_any_element(),
+                            ))
+                            .child(labeled(
+                                "编码（可不填）",
+                                130.,
+                                standard_input(&row.code)
+                                    .id(format!("retire-code-{ix}"))
+                                    .into_any_element(),
+                            ))
+                            .child(div().flex_1())
+                            .child(self.remove_button(ix, cx)),
                     )
                     .child(
-                        div().w(px(90.)).child(
-                            Input::new(&row.years)
-                                .id(format!("retire-years-{ix}"))
-                                .h(CONTROL_HEIGHT),
-                        ),
-                    )
-                    .child(div().text_sm().child("岁"))
-                    .child(
-                        div().w(px(90.)).child(
-                            Input::new(&row.months)
-                                .id(format!("retire-months-{ix}"))
-                                .h(CONTROL_HEIGHT),
-                        ),
-                    )
-                    .child(div().text_sm().child("个月"))
-                    .child(self.remove_button(ix, cx)),
+                        div()
+                            .h_flex()
+                            .items_end()
+                            .gap_2()
+                            .child(labeled(
+                                "改革前退休年龄（岁）",
+                                140.,
+                                standard_input(&row.years)
+                                    .id(format!("retire-years-{ix}"))
+                                    .into_any_element(),
+                            ))
+                            .child(labeled(
+                                "其中不足一年的月数",
+                                150.,
+                                standard_input(&row.months)
+                                    .id(format!("retire-months-{ix}"))
+                                    .into_any_element(),
+                            ))
+                            .child(labeled(
+                                "每几个月出生延迟 1 个月",
+                                190.,
+                                standard_input(&row.delay_step)
+                                    .id(format!("retire-delay-step-{ix}"))
+                                    .into_any_element(),
+                            ))
+                            .child(labeled(
+                                "最多延迟月数",
+                                120.,
+                                standard_input(&row.max_delay)
+                                    .id(format!("retire-max-delay-{ix}"))
+                                    .into_any_element(),
+                            )),
+                    ),
             );
         }
         if self.retire.is_empty() {
             list = list.child(
                 div()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("还没有录入。不录入就不做临近退休的提醒。"),
+                    .text_color(muted)
+                    .child("还没有录入。不录入就算不出法定退休日期，也不做临近退休的提醒。点右上角的「按现行政策填入」可以一键填好，核对后再保存。"),
             );
         }
         div()
@@ -418,17 +525,17 @@ impl StructuredForm {
             .v_flex()
             .gap_3()
             .p_4()
-            .child(div().text_sm().text_color(theme.muted_foreground).child(
-                "按性别给出退休年龄；不足一年的月数填在「个月」里。请按现行政策录入，系统不预置。",
+            .child(self.header(
+                "每一行是一个退休年龄类别。渐进式延迟：从「延迟退休政策起始年月」往前推改革前退休年龄的那个出生月份起，每 N 个月出生的人推迟 1 个月，最多推迟 M 个月；填 0 表示不延迟。请按现行政策录入，系统不预置。",
+                Some(self.policy_button(cx)),
+                cx,
             ))
             .child(list)
-            .child(self.add_button(cx))
             .child(self.render_problem(cx))
             .into_any_element()
     }
 
     fn render_flow(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
         let mut list = div().v_flex().gap_3();
         for (ix, row) in self.flow.iter().enumerate() {
             let mut types = div().h_flex().items_center().gap_3().flex_wrap();
@@ -480,15 +587,52 @@ impl StructuredForm {
             .v_flex()
             .gap_3()
             .p_4()
+            // "添加一条"放在最上面：流转表默认就有十几行，放在列表末尾要滚动到底才找得到
+            .child(self.header(
+                "每一行是一种允许的变动：从这个状态可以办到那个状态，办理时可以登记成下面勾选的变动类型。不在表里的变动办不了。",
+                None,
+                cx,
+            ))
+            .child(list)
+            .child(self.render_problem(cx))
+            .into_any_element()
+    }
+
+    /// 编辑器顶部的说明和右边的按钮（`extra` 在"添加一条"的左边）。
+    fn header(
+        &self,
+        note: &str,
+        extra: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .h_flex()
+            .items_start()
+            .justify_between()
+            .gap_3()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("每一行是一种允许的变动：从这个状态可以办到那个状态，办理时可以登记成下面勾选的变动类型。不在表里的变动办不了。"),
+                    .text_color(muted)
+                    .child(note.to_string()),
             )
-            .child(list)
-            .child(self.add_button(cx))
-            .child(self.render_problem(cx))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .gap_2()
+                    .children(extra)
+                    .child(self.add_button(cx)),
+            )
+    }
+
+    fn policy_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        standard_button("rule-fill-policy")
+            .label("按现行政策填入")
+            .on_click(cx.listener(|this, _, window, cx| this.fill_with_policy(window, cx)))
             .into_any_element()
     }
 
@@ -526,4 +670,56 @@ impl Render for StructuredForm {
             RuleKind::Transitions => self.render_flow(cx),
         }
     }
+}
+
+/// 掩码规则的预览：拿编造的示例数据按此刻填的规则遮一遍。
+///
+/// "保留前几位、后几位"是什么意思，光看字段名想不出来；对着例子改数字，效果立刻看得见。
+/// 示例数据全是编造的（身份证号以 000000 开头、电话以 1380000 开头），不含任何真实信息。
+fn mask_preview(rules: Option<&MaskRules>, cx: &App) -> AnyElement {
+    let theme = cx.theme().clone();
+    let muted = theme.muted_foreground;
+    let row = |label: &'static str, value: String| {
+        div()
+            .h_flex()
+            .items_baseline()
+            .gap_3()
+            .text_sm()
+            .child(
+                div()
+                    .w(px(96.))
+                    .flex_shrink_0()
+                    .text_color(muted)
+                    .child(label),
+            )
+            .child(div().child(value))
+    };
+    let body = match rules {
+        Some(rules) => div()
+            .v_flex()
+            .gap_1()
+            .child(row("身份证号", rules.mask_id("000000199001010000")))
+            .child(row("电话", rules.mask_phone("13800001234")))
+            .child(row(
+                "地址",
+                rules.mask_address("示例省示例市示例区示例路 1 号"),
+            ))
+            .into_any_element(),
+        None => div()
+            .text_sm()
+            .text_color(muted)
+            .child("四个框里都填 0 或正整数之后，这里用编造的示例数据显示遮挡的效果。")
+            .into_any_element(),
+    };
+    div()
+        .id("mask-preview")
+        .test_support()
+        .p_4()
+        .v_flex()
+        .gap_2()
+        .border_t_1()
+        .border_color(theme.border)
+        .child(div().text_sm().font_semibold().child("效果预览"))
+        .child(body)
+        .into_any_element()
 }

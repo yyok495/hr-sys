@@ -113,6 +113,20 @@ impl Addition {
         }
     }
 
+    /// 属于哪一类：单位、部门、职务、职级，或者哪个字典的取值。界面上先按类报数量，
+    /// 整份清单收起来（全列出来会占掉半屏，下面的校验结果表就没地方了）。
+    pub(crate) fn kind_label(&self, ctx: &Context) -> String {
+        match self {
+            Addition::Unit(_) => "单位".to_string(),
+            Addition::Department { .. } => "部门".to_string(),
+            Addition::Position(_) => "职务".to_string(),
+            Addition::Grade(_) => "职级".to_string(),
+            Addition::DictValue { type_code, .. } => {
+                format!("{}的取值", ctx.names.type_name(type_code))
+            }
+        }
+    }
+
     /// 列出和建立的先后：单位在最前，部门挂在单位下面。
     pub(crate) fn order(&self) -> u8 {
         match self {
@@ -227,7 +241,7 @@ impl Checking<'_> {
         } else {
             self.error(
                 field,
-                format!("{what}不存在。请先到「人员信息 › 组织与岗位」或「数据字典」里新增，或勾选「库里没有的自动新增」"),
+                format!("{what}不存在。请先到「组织与岗位」或「数据字典」里新增，或勾选「库里没有的自动新增」"),
             );
         }
     }
@@ -300,7 +314,7 @@ impl Checking<'_> {
             } else if ids.is_empty() {
                 self.error(
                     "unit",
-                    "表里没有写所在单位，库里也还没有单位。请先到「人员信息 › 组织与岗位」里新增单位；或者填好系统参数里的公司名称，并勾选「库里没有的自动新增」",
+                    "表里没有写所在单位，库里也还没有单位。请先到「组织与岗位」里新增单位；或者填好系统参数里的公司名称，并勾选「库里没有的自动新增」",
                 );
             }
             return None;
@@ -464,9 +478,20 @@ fn check_person(
             }
         }
         RosterKind::NotJoined => codes::status::NOT_JOINED.to_string(),
-        RosterKind::Left => codes::status::LEFT.to_string(),
+        RosterKind::Left => {
+            // 解除合同原因是"退休"的人是独立的"退休"状态（使用者 2026-12-21 定），仍归入离职人员花名册
+            let reason = person.value("reason").trim();
+            match ctx.names.code_of(codes::dict::DEPARTURE_REASON, reason) {
+                Some(code) if code == codes::departure_reason::RETIRE => {
+                    codes::status::RETIRED.to_string()
+                }
+                _ => codes::status::LEFT.to_string(),
+            }
+        }
         RosterKind::EarlyRetired => codes::status::EARLY_RETIRED.to_string(),
     };
+    // 初次进入本公司的日期：导入时就是表里的进入本公司时间（复职过的历史数据没有这一项，只能这样）
+    input.first_entry_date = input.company_entry_date;
 
     // 身份证号：从号码回填出生日期和性别
     if !input.id_number.is_empty()

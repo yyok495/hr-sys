@@ -16,8 +16,8 @@ use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, Disableable, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, Styled, TestSupportExt, Window, div, px,
 };
 
 use hr_app::{
@@ -27,7 +27,7 @@ use hr_app::{
 use hr_domain::model::codes;
 
 use crate::grid::{self, GridCell, GridColumn, GridTable, TagKind};
-use crate::metrics::standard_button;
+use crate::metrics::{inline_button, standard_button};
 use crate::support::{self, DataHub, form_dialog};
 use crate::table_fit;
 use crate::widgets;
@@ -45,12 +45,13 @@ const UNIT_COLUMNS: [GridColumn; 4] = [
     GridColumn::right("sort", "排序", 60.),
     GridColumn::new("status", "状态", 84.),
 ];
+// 基准宽度加起来（448）不超过左侧卡片的宽度（468）：这张表在 1366 宽的窗口下不该出现横向滚动
 const DEPARTMENT_COLUMNS: [GridColumn; 5] = [
-    GridColumn::new("name", "部门", 130.),
-    GridColumn::new("unit", "所属单位", 110.),
-    GridColumn::new("parent", "上级部门", 100.),
+    GridColumn::new("name", "部门", 124.),
+    GridColumn::new("unit", "所属单位", 100.),
+    GridColumn::new("parent", "上级部门", 92.),
     GridColumn::right("sort", "排序", 60.),
-    GridColumn::new("status", "状态", 84.),
+    GridColumn::new("status", "状态", 72.),
 ];
 const POSITION_COLUMNS: [GridColumn; 4] = [
     GridColumn::new("name", "职务", 200.),
@@ -400,6 +401,16 @@ impl OrganizationPage {
         cx.notify();
     }
 
+    /// 此刻打开着的表单里某个字段的问题说明（界面测试用）；没有打开表单时是 `None`。
+    pub fn form_problem(&self, field: &'static str, cx: &App) -> Option<String> {
+        let form = self.form.as_ref()?;
+        form.read(cx)
+            .errors
+            .iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, message)| message.clone())
+    }
+
     /// 当前显示的档案名称：左边是单位和部门，右边是当前页签的那一种（界面测试用）。
     pub fn names(&self, kind: OrgKind) -> Vec<String> {
         match kind {
@@ -567,6 +578,53 @@ impl OrganizationPage {
         if !values.sort_order_text.is_empty() && values.sort_order.is_none() {
             errors.push(("sort_order", "排序要填整数".to_string()));
         }
+        // 编码和已有的档案重复：就地写在编码框下面，并且说清和谁重复。名称可以重复（不同单位可以有同名的部门），不查。
+        // 以前要等保存失败了才在表单最下面出现一句"已经存在"，看不出是哪一栏、和谁重复
+        let existing: Vec<(i64, String, String)> = match kind {
+            OrgKind::Unit => self
+                .units
+                .iter()
+                .map(|unit| (unit.id.0, unit.code.clone(), unit.name.clone()))
+                .collect(),
+            OrgKind::Department => self
+                .ordered
+                .iter()
+                .map(|department| {
+                    (
+                        department.id.0,
+                        department.code.clone(),
+                        department.name.clone(),
+                    )
+                })
+                .collect(),
+            OrgKind::Position => self
+                .positions
+                .iter()
+                .map(|position| (position.id.0, position.code.clone(), position.name.clone()))
+                .collect(),
+            OrgKind::Grade => self
+                .grades
+                .iter()
+                .map(|grade| (grade.id.0, grade.code.clone(), grade.name.clone()))
+                .collect(),
+        };
+        // 修改时不算它自己
+        let others: Vec<_> = existing
+            .iter()
+            .filter(|(other_id, _, _)| *other_id != id)
+            .collect();
+        let code = values.code.trim();
+        if !code.is_empty()
+            && let Some((_, _, owner)) = others
+                .iter()
+                .find(|(_, taken, _)| taken.trim().eq_ignore_ascii_case(code))
+        {
+            errors.push((
+                "code",
+                format!("编码「{code}」已经被「{owner}」占用了，换一个"),
+            ));
+        }
+
         let problem = (kind == OrgKind::Department && values.unit_id.is_none())
             .then(|| "请选择所属单位".to_string());
         if !errors.is_empty() || problem.is_some() {
@@ -765,25 +823,107 @@ impl OrganizationPage {
     }
 
     // --- 渲染 ---------------------------------------------------------------
-
-    /// 左边那组操作：新增单位、新增部门、修改、停用或启用。
-    fn left_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = matches!(
-            self.selection,
-            Some(Selection::Unit(_)) | Some(Selection::Department(_))
-        );
-        let active = match self.selection {
-            Some(Selection::Unit(id)) => self
+    /// 现在选中的是不是这一种档案，以及选中的那份是否还在用。
+    ///
+    /// 页面上的"修改 / 停用 / 启用"都是针对选中的那一行：选中的不是这一种档案时按钮要变灰，
+    /// 按钮上写"停用"还是"启用"看那份档案现在的状态。
+    fn selection_state(&self, kind: OrgKind) -> (bool, bool) {
+        let active = match (kind, self.selection) {
+            (OrgKind::Unit, Some(Selection::Unit(id))) => self
                 .units
                 .iter()
                 .any(|unit| unit.id == id && is_active(unit.status)),
-            Some(Selection::Department(id)) => self
+            (OrgKind::Department, Some(Selection::Department(id))) => self
                 .ordered
                 .iter()
                 .any(|department| department.id == id && is_active(department.status)),
+            (OrgKind::Position, Some(Selection::Position(id))) => self
+                .positions
+                .iter()
+                .any(|position| position.id == id && is_active(position.status)),
+            (OrgKind::Grade, Some(Selection::Grade(id))) => self
+                .grades
+                .iter()
+                .any(|grade| grade.id == id && is_active(grade.status)),
             _ => false,
         };
+        (self.selected_kind() == Some(kind), active)
+    }
+
+    /// 针对"选中的那一行"的两个操作：修改、停用或启用。没有选中这一种档案时变灰。
+    ///
+    /// `part` 用来说明两个按钮的元素编号（unit / department / right）。
+    fn row_actions(&self, part: &'static str, kind: OrgKind, cx: &mut Context<Self>) -> AnyElement {
+        let (selected, active) = self.selection_state(kind);
         div()
+            .h_flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                inline_button(ElementId::from(format!("org-edit-{part}")))
+                    .label("修改")
+                    .disabled(!selected)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_edit(window, cx))),
+            )
+            .child(
+                inline_button(ElementId::from(format!("org-toggle-{part}")))
+                    .label(if active { "停用" } else { "启用" })
+                    .disabled(!selected)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_status(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// 一张表上面的小标题行：左边是名称和数量，右边是针对选中一行的"修改 / 停用"。
+    fn section_bar(
+        &self,
+        title: &'static str,
+        count: usize,
+        part: &'static str,
+        kind: OrgKind,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        div()
+            .id(ElementId::from(format!("org-section-{part}")))
+            .test_support()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .pt_3()
+            .pb_1()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .h_flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{count} 个")),
+                    ),
+            )
+            .child(self.row_actions(part, kind, cx))
+            .into_any_element()
+    }
+
+    /// 左侧卡片：标题行右边是两个"新增"；单位表、部门表各有一条小标题行，"修改 / 停用"跟着各自的表。
+    ///
+    /// 以前四个按钮挤在标题下面的一行里，既放不下，"修改 / 启用"也看不出是针对单位还是针对部门。
+    fn render_left_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let subtitle = format!(
+            "共 {} 个单位 · {} 个部门",
+            self.units.len(),
+            self.ordered.len()
+        );
+        // 规范约定：新增类操作在右上。单位通常只有一个，"新增单位"是次要操作，排在"新增部门"左边
+        let adds = div()
             .h_flex()
             .items_center()
             .gap_2()
@@ -798,111 +938,41 @@ impl OrganizationPage {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_add(OrgKind::Department, window, cx)
                     })),
-            )
-            .child(
-                standard_button("org-edit-left")
-                    .label("修改")
-                    .disabled(!selected)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_edit(window, cx))),
-            )
-            .child(
-                standard_button("org-toggle-left")
-                    .label(if active { "停用" } else { "启用" })
-                    .disabled(!selected)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_status(window, cx))),
-            )
-            .into_any_element()
-    }
-
-    /// 右边那组操作：新增、修改、停用或启用（针对当前页签的那一种档案）。
-    fn right_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let kind = self.tab_kind();
-        let selected = self.selected_kind() == Some(kind);
-        let active = match (kind, self.selection) {
-            (OrgKind::Position, Some(Selection::Position(id))) => self
-                .positions
-                .iter()
-                .any(|position| position.id == id && is_active(position.status)),
-            (OrgKind::Grade, Some(Selection::Grade(id))) => self
-                .grades
-                .iter()
-                .any(|grade| grade.id == id && is_active(grade.status)),
-            _ => false,
-        };
-        div()
-            .h_flex()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .child(
-                standard_button("org-add-right")
-                    .primary()
-                    .label(format!("新增{}", kind.label()))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.open_add(kind, window, cx)),
-                    ),
-            )
-            .child(
-                standard_button("org-edit-right")
-                    .label("修改")
-                    .disabled(!selected)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_edit(window, cx))),
-            )
-            .child(
-                standard_button("org-toggle-right")
-                    .label(if active { "停用" } else { "启用" })
-                    .disabled(!selected)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_status(window, cx))),
-            )
-            .into_any_element()
-    }
-
-    fn render_left_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let subtitle = format!(
-            "共 {} 个单位 · {} 个部门",
-            self.units.len(),
-            self.ordered.len()
-        );
+            );
         widgets::card(cx)
             .w(SIDE_WIDTH)
             .flex_shrink_0()
             .h_full()
-            .child(widgets::card_header(
+            .child(widgets::card_header_actions(
                 "单位与部门",
                 Some(subtitle.into()),
+                adds,
                 cx,
             ))
             .when_some(self.load_error.clone(), |card, error| {
                 card.child(widgets::error_banner(&error, cx))
             })
-            .child(
-                // 操作放在标题下面一行：卡片不宽，四个按钮挤不进标题行
-                div()
-                    .h_flex()
-                    .justify_end()
-                    .px_4()
-                    .pb_3()
-                    .flex_shrink_0()
-                    .child(self.left_actions(cx)),
-            )
+            .child(self.section_bar("单位", self.units.len(), "unit", OrgKind::Unit, cx))
             .child(
                 div()
                     .h(UNIT_LIST_HEIGHT)
                     .flex_shrink_0()
                     .child(grid::host(&self.unit_table, &cx.entity())),
             )
-            .child(
-                div()
-                    .px_4()
-                    .pt_2()
-                    .flex_shrink_0()
-                    .child(div().text_sm().font_semibold().child("部门")),
-            )
+            .child(self.section_bar(
+                "部门",
+                self.ordered.len(),
+                "department",
+                OrgKind::Department,
+                cx,
+            ))
             .child(grid::host(&self.department_table, &cx.entity()))
             .into_any_element()
     }
 
+    /// 右侧卡片：页签和"新增"在同一行，下面一条小标题行放着针对选中一行的"修改 / 停用"。
     fn render_right_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let kind = self.tab_kind();
         let count = match self.tab {
             OrgTab::Positions => self.positions.len(),
             OrgTab::Grades => self.grades.len(),
@@ -912,34 +982,39 @@ impl OrganizationPage {
             .min_w_0()
             .h_full()
             .child(
-                TabBar::new("org-tabs")
-                    .underline()
-                    .child(Tab::new().label("职务"))
-                    .child(Tab::new().label("职级"))
-                    .selected_index(match self.tab {
-                        OrgTab::Positions => 0,
-                        OrgTab::Grades => 1,
-                    })
-                    .on_click(
-                        cx.listener(|this, index: &usize, _, cx| this.set_tab(*index == 0, cx)),
-                    ),
-            )
-            .child(
                 div()
                     .h_flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .px_4()
-                    .py_2()
+                    .pt_2()
                     .flex_shrink_0()
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("共 {count} 条")),
+                        div().flex_1().min_w_0().child(
+                            TabBar::new("org-tabs")
+                                .underline()
+                                .child(Tab::new().label("职务"))
+                                .child(Tab::new().label("职级"))
+                                .selected_index(match self.tab {
+                                    OrgTab::Positions => 0,
+                                    OrgTab::Grades => 1,
+                                })
+                                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                    this.set_tab(*index == 0, cx)
+                                })),
+                        ),
                     )
-                    .child(self.right_actions(cx)),
+                    .child(
+                        standard_button("org-add-right")
+                            .primary()
+                            .label(format!("新增{}", kind.label()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_add(kind, window, cx)
+                            })),
+                    ),
             )
+            .child(self.section_bar(kind.label(), count, "right", kind, cx))
             .child(grid::host(&self.archive_table, &cx.entity()))
             .into_any_element()
     }

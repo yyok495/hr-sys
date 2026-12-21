@@ -69,6 +69,31 @@ fn every_page_builds_a_unique_accessibility_tree(cx: &mut TestAppContext) {
         employees.update(cx, |page, cx| page.open_add(window, cx));
     });
     draw(window, cx);
+
+    // 识别入职表做完之后的样子也要过一遍：带关闭按钮的说明条、几行说明、栏目下面的提醒
+    let recognized = hr_app::ocr::Recognition {
+        fields: vec![hr_app::ocr::RecognizedField {
+            field: hr_app::ocr::Field::Name,
+            text: "李明远".to_string(),
+            confidence: 0.6,
+            note: Some("识别的把握不大（约 60%），请对照原件核对".to_string()),
+        }],
+        labels_found: 12,
+        missing: Vec::new(),
+        unplaced: vec![("联系电话".to_string(), "13800002222".to_string())],
+        notes: vec![
+            "这些内容认出来了，但登记表单里没有对应的栏目，需要的话请另外记下：联系电话 13800002222。"
+                .to_string(),
+            "有 1 项把握不够大（那一栏下面有橙色提示），请对照原件重点核对；其余填入的项也请过目一遍。"
+                .to_string(),
+        ],
+    };
+    let _unused = cx.update_window(window, |_, window, cx| {
+        employees.update(cx, |page, cx| {
+            page.apply_recognition(&recognized, window, cx)
+        });
+    });
+    draw(window, cx);
 }
 
 /// 贴近使用者的第一次启动：空数据库（不是示例数据）加几条启动通知（迁移、备份）。

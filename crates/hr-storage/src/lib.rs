@@ -1,7 +1,10 @@
 //! HR_SYS 存储层：SQLite 数据库的打开、迁移、备份和各表的读写。
 //!
-//! 打开数据库（[`Storage::open`]）的顺序是固定的：先看库的结构版本 → 已经有数据就先备份一份 →
-//! 执行还没执行过的迁移。迁移在一个事务里完成，任何一步出错库都不会被改动（规范第 1、5 节）。
+//! 打开数据库（[`Storage::open`]）的顺序是固定的：先看库的结构版本 → 有还没执行的迁移就先备份一份 →
+//! 执行迁移。迁移在一个事务里完成，任何一步出错库都不会被改动（规范第 1、5 节）。
+//!
+//! 平时不再每次打开都备份：使用者 2026-12-19 要求改成退出时先问、同意了再备份
+//! （见 [`Storage::backup_into`] 和 `hr-app` 的退出备份）。导入、合并、恢复之前的自动备份不变。
 //!
 //! 各表的读写函数在 [`repo`] 里，都是接受 `&Connection` 的自由函数；[`Storage`] 上的同名方法
 //! 只是转调。要把几步写入放进一个事务，用 [`Storage::transaction`]。
@@ -25,6 +28,7 @@ use rusqlite::{Connection, Transaction};
 
 pub use error::StorageError;
 use repo::dict::MergeReport;
+pub use repo::employee::EmployeePhoto;
 use repo::employee::EmployeeQuery;
 
 /// 打开的数据库。
@@ -63,18 +67,21 @@ impl OpenOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenReport {
     pub database_path: PathBuf,
-    /// 这次打开时做的备份；空库第一次打开时没有东西可备，是 `None`。
+    /// 这次打开时、升级数据结构之前做的备份；没有升级（或空库第一次打开）时是 `None`。
     pub backup: Option<PathBuf>,
     /// 这次执行了的迁移版本。
     pub migrated: Vec<i64>,
     /// 因为超过保留份数而删掉的旧备份。
     pub pruned: Vec<PathBuf>,
-    /// 不影响使用、但应该让使用者知道的事（例如启动备份没做成）。
+    /// 不影响使用、但应该让使用者知道的事。
     pub warnings: Vec<String>,
 }
 
 impl Storage {
     /// 打开（第一次是新建）数据目录里的数据库，把它更新到本程序的结构版本。
+    ///
+    /// 只有在要升级数据结构时才先备份一份（`pre-migrate-`）：升级改的是全部数据的存放方式，
+    /// 出错了要能回到升级之前。那一份备份做不成就不升级。
     pub fn open(options: &OpenOptions) -> Result<(Storage, OpenReport), StorageError> {
         let dir = options.data_dir.clone();
         if !data_dir::ensure_writable(&dir) {
@@ -103,52 +110,47 @@ impl Storage {
             pruned: Vec::new(),
             warnings: Vec::new(),
         };
-        if !is_new {
-            // 已经有数据：先备份，再动结构。迁移前的备份做不成就不迁移。
-            let prefix = if needs_migration {
-                backup::PREFIX_PRE_MIGRATE
-            } else {
-                backup::PREFIX_AUTO
-            };
-            let made = Self::backup_into(
+        if !is_new && needs_migration {
+            // 已经有数据、又要动结构：先备份，再迁移。备份做不成就不迁移
+            let (backup, pruned) = Self::backup_into(
                 &conn,
-                options.backup_dir.as_deref(),
-                &dir,
-                prefix,
+                &data_dir::backup_dir(options.backup_dir.as_deref(), &dir),
+                backup::PREFIX_PRE_MIGRATE,
                 &options.now,
                 options.backup_keep,
-            );
-            match made {
-                Ok((backup, pruned)) => {
-                    report.backup = Some(backup);
-                    report.pruned = pruned;
-                }
-                Err(err) if needs_migration => return Err(err),
-                Err(err) => report
-                    .warnings
-                    .push(format!("启动时的自动备份没有做成：{err}")),
-            }
+            )?;
+            report.backup = Some(backup);
+            report.pruned = pruned;
         }
 
         report.migrated = migrate::apply(&mut conn)?;
         Ok((Storage { conn, path }, report))
     }
 
-    /// 把数据库在线备份到备份目录，并按份数轮转。
-    fn backup_into(
+    /// 把数据库在线备份到 `dir`，并按份数轮转。返回备份文件和因为超过份数而删掉的旧备份。
+    pub fn backup_into(
         conn: &Connection,
-        configured: Option<&Path>,
-        data_dir: &Path,
+        dir: &Path,
         prefix: &str,
         at: &str,
         keep: u32,
     ) -> Result<(PathBuf, Vec<PathBuf>), StorageError> {
-        let dir = data_dir::backup_dir(configured, data_dir);
-        std::fs::create_dir_all(&dir).map_err(|err| StorageError::io(&dir, err))?;
-        let target = backup::unique_path(&dir, &backup::file_name(prefix, at));
+        std::fs::create_dir_all(dir).map_err(|err| StorageError::io(dir, err))?;
+        let target = backup::unique_path(dir, &backup::file_name(prefix, at));
         copy_database(conn, &target)?;
-        let pruned = backup::prune(&dir, keep as usize)?;
+        let pruned = backup::prune(dir, keep as usize)?;
         Ok((target, pruned))
+    }
+
+    /// 做一份会按份数轮转的备份（退出时的备份走这里），返回备份文件的位置。
+    pub fn backup_rotating(
+        &self,
+        dir: &Path,
+        prefix: &str,
+        at: &str,
+        keep: u32,
+    ) -> Result<PathBuf, StorageError> {
+        Self::backup_into(&self.conn, dir, prefix, at, keep).map(|(target, _)| target)
     }
 
     /// 数据库文件的位置。
@@ -172,7 +174,7 @@ impl Storage {
     }
 
     /// 按给定的文件名前缀备份到指定目录。恢复前做的备份以 `before-restore-` 开头，
-    /// 和手动备份、启动备份区分得开。
+    /// 和手动备份、退出时的备份区分得开。
     pub fn backup_as(&self, dir: &Path, prefix: &str, at: &str) -> Result<PathBuf, StorageError> {
         std::fs::create_dir_all(dir).map_err(|err| StorageError::io(dir, err))?;
         let target = backup::unique_path(dir, &backup::file_name(prefix, at));
@@ -335,12 +337,16 @@ storage_methods!(read employee => {
     fn employee_by_no(employee_no: &str) -> Result<Option<Employee>, StorageError>;
     fn employee_by_id_number(id_number: &str) -> Result<Option<Employee>, StorageError>;
     fn employee_count(statuses: &[String]) -> Result<u32, StorageError>;
+    fn employee_photo(id: EmployeeId) -> Result<Option<EmployeePhoto>, StorageError>;
+    fn employee_thumbs(ids: &[EmployeeId]) -> Result<Vec<(EmployeeId, Vec<u8>)>, StorageError>;
 });
 
 storage_methods!(write employee => {
     fn insert_employee(employee: &mut Employee, at: &str, by: &str) -> Result<(), StorageError>;
     fn update_employee(employee: &Employee, at: &str, by: &str) -> Result<(), StorageError>;
     fn void_employee(id: EmployeeId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn set_employee_photo(photo: &EmployeePhoto, at: &str, by: &str) -> Result<(), StorageError>;
+    fn clear_employee_photo(id: EmployeeId) -> Result<(), StorageError>;
 });
 
 storage_methods!(read records => {

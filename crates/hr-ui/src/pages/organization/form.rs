@@ -4,7 +4,7 @@
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Form, field};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{ActiveTheme, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,7 +16,7 @@ use gpui_kit::{
 use hr_app::{Department, DepartmentId, JobGrade, Position, Unit, UnitId};
 
 use crate::metrics::CONTROL_HEIGHT;
-use crate::support::text_field;
+use crate::support::{text_field, text_input};
 
 /// 下拉里表示"没有"的那一项（没有上级部门、通用职级）。
 pub(super) const NONE_OPTION: &str = "（无）";
@@ -251,9 +251,12 @@ impl OrgForm {
             cx,
         );
 
-        // 任何一项一改，上一次的问题提示就该消失
+        // 任何一项一改，上一次的问题提示就该消失（只认内容改动，光标移进移出不算）
         for state in [&name, &code, &short_name, &sort_order] {
-            cx.subscribe_in(state, window, |this, _, _: &InputEvent, _, cx| {
+            cx.subscribe_in(state, window, |this, _, event: &InputEvent, _, cx| {
+                if !crate::support::content_changed(event) {
+                    return;
+                }
                 if !this.errors.is_empty() || this.problem.is_some() {
                     this.errors.clear();
                     this.problem = None;
@@ -345,8 +348,10 @@ impl Render for OrgForm {
                 .w(px(320.))
                 .child(Select::new(state).h(CONTROL_HEIGHT))
         };
-        // 编码一经使用不再修改，所以只有新增时（和随时可改的职务）才显示
+        // 编码一经使用不再修改，所以只有新增时（和随时可改的职务）才显示。
+        // 出错时（职级必填、和已有档案重号）红字写在这个框下面，顶替平时的填写提示
         let code = (creating || self.kind == OrgKind::Position).then(|| {
+            let code_error = error("code");
             field()
                 .label(if self.kind == OrgKind::Grade {
                     "职级编码"
@@ -354,7 +359,16 @@ impl Render for OrgForm {
                     "编码"
                 })
                 .description(self.kind.code_hint())
-                .child(Input::new(&self.code).id("org-code").h(CONTROL_HEIGHT))
+                .child(text_input(&self.code, "org-code", code_error.is_some(), cx))
+                .when_some(code_error, |this, code_error| {
+                    this.description_fn(move |_, cx| {
+                        crate::widgets::problem_line(
+                            crate::support::problem_id("org-code"),
+                            &code_error,
+                            cx,
+                        )
+                    })
+                })
         });
         let mut form = Form::new()
             .child(text_field(

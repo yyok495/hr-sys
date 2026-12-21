@@ -12,6 +12,7 @@ use gpui_kit::{
 
 use hr_app::{HrService, RosterKind, RosterView};
 
+use crate::grid::{self, TagKind};
 use crate::metrics::{inline_button, standard_button};
 use crate::pages::roster::page_of;
 use crate::support::{self, Bridge, DataHub, Go, Navigator};
@@ -170,8 +171,15 @@ impl Render for MyViewsPage {
                         ),
                 )
                 .into_any_element();
+            // 状态标签紧跟名称：哪张名册改过、哪张还是默认，扫一眼就分得开
+            let state = if customized {
+                grid::status_tag(TagKind::Info, "已自定义", cx)
+            } else {
+                grid::status_tag(TagKind::Neutral, "默认", cx)
+            };
             card = card.child(widgets::record_line(
                 row.kind.name(),
+                Some(div().h_flex().child(state).into_any_element()),
                 describe(row),
                 Some(actions),
                 cx,

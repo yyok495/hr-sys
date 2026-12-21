@@ -128,7 +128,7 @@ fn the_import_preview_table_gets_real_height(cx: &mut TestAppContext) {
             }
             assert_eq!(page.step_no(), 3, "停在校验与预览");
             // 示例库里没有文件里的那些部门，先勾上"自动新增"
-            page.set_add_missing(true, cx);
+            page.set_add_missing(true, window, cx);
             page.check(window, cx);
         });
     });

@@ -12,8 +12,12 @@ pub mod employees;
 mod error;
 pub mod import;
 pub mod model;
+pub mod ocr;
+pub mod onboarding;
+pub mod photo;
 pub mod records;
 pub mod reminders;
+pub mod retirement;
 pub mod rosters;
 pub mod sample;
 mod seed;
@@ -37,8 +41,8 @@ pub use model::{
     DictionaryGroup, EarlyRetireRecord, EarlyRetirement, Education, EducationRecord, Employee,
     EmployeeDetail, EmployeeId, EmployeeInput, EmployeeRow, EmploymentChange, ItemStatus, JobGrade,
     JobGradeId, LeaveRecord, ParameterView, Position, PositionId, Qualification,
-    QualificationRecord, RecordId, Reminder, RosterKind, StatusChangeRecord, StatusOption,
-    StatusTarget, Unit, UnitId,
+    QualificationRecord, RecordId, Reminder, RetirementOption, RetirementPlan, RetirementView,
+    RosterKind, StatusChangeRecord, StatusOption, StatusTarget, Unit, UnitId,
 };
 pub use rosters::Roster;
 pub use service::{EmployeeFilter, HrService, Startup, describe_change};

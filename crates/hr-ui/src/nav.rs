@@ -1,6 +1,8 @@
-//! 导航：一级五组和各自的页面。
+//! 导航：一级六组和各自的页面。
 //!
-//! 一级导航固定为人员信息、工资、社保、报表、系统管理，定稿前不得自行增删。
+//! 一级导航为人员信息、组织与岗位、工资、社保、报表、系统管理。前五组是使用者 2026-12-18 定的；
+//! 2026-12-20 终端用户评审提出"组织与岗位"要单独成一级（原来在"人员信息"下面），使用者 2026-12-21 接受。
+//! 定稿前不得自行增删。
 
 use gpui_kit::assets::IconName;
 
@@ -28,11 +30,8 @@ impl Page {
     /// 所在一级模块的名称，也就是面包屑的第一级。
     pub fn group(self) -> &'static str {
         match self {
-            Page::Employees
-            | Page::Organization
-            | Page::Contracts
-            | Page::StatusChanges
-            | Page::Reminders => "人员信息",
+            Page::Employees | Page::Contracts | Page::StatusChanges | Page::Reminders => "人员信息",
+            Page::Organization => "组织与岗位",
             Page::RosterActive
             | Page::RosterLeft
             | Page::RosterEarlyRetired
@@ -44,6 +43,12 @@ impl Page {
             | Page::Backup
             | Page::AuditLog => "系统管理",
         }
+    }
+
+    /// 这一项所在的一级模块是不是只有这一个页面、而且和它同名（组织与岗位）。
+    /// 是的话左侧菜单里一级项直接就是这一页，面包屑也只有一级。
+    pub fn is_whole_group(self) -> bool {
+        self.title() == self.group()
     }
 
     /// 一级模块在左侧菜单里的序号。
@@ -76,6 +81,7 @@ impl Page {
     pub fn home(group: &str) -> Option<Page> {
         match group {
             "人员信息" => Some(Page::Employees),
+            "组织与岗位" => Some(Page::Organization),
             "报表" => Some(Page::RosterActive),
             "系统管理" => Some(Page::Dictionary),
             _ => None,
@@ -136,19 +142,34 @@ pub struct NavGroup {
     pub items: &'static [Page],
 }
 
+impl NavGroup {
+    /// 这一组是不是只有一个页面、而且和组同名：这时一级项直接就是这一页，不再套一层二级菜单。
+    pub fn is_leaf(&self) -> bool {
+        let [page] = self.items else {
+            return false;
+        };
+        page.title() == self.label
+    }
+}
+
 /// 左侧菜单的全部分组，顺序即显示顺序。
-pub const NAV_GROUPS: [NavGroup; 5] = [
+pub const NAV_GROUPS: [NavGroup; 6] = [
     NavGroup {
         label: "人员信息",
         icon: IconName::Contact,
         tag: None,
         items: &[
             Page::Employees,
-            Page::Organization,
             Page::Contracts,
             Page::StatusChanges,
             Page::Reminders,
         ],
+    },
+    NavGroup {
+        label: "组织与岗位",
+        icon: IconName::Network,
+        tag: None,
+        items: &[Page::Organization],
     },
     NavGroup {
         label: "工资",

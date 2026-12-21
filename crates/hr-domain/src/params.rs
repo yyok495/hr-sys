@@ -42,6 +42,12 @@ const CUTOFF_CHOICES: &[(&str, &str)] = &[
     ("as_of", "截止到当天"),
 ];
 
+/// 内退名册"距离退休时间"按哪个年龄算。
+pub const RETIREMENT_AGE_BASIS_CHOICES: &[(&str, &str)] = &[
+    ("reform", "改革后的法定退休年龄（含延迟）"),
+    ("original", "改革前的法定退休年龄"),
+];
+
 /// 全部系统参数。
 pub const PARAMS: &[ParamSpec] = &[
     ParamSpec {
@@ -137,7 +143,7 @@ pub const PARAMS: &[ParamSpec] = &[
         label: "临近退休提前提醒天数",
         default: "",
         kind: ParamKind::IntegerList,
-        description: "用逗号隔开。需要先在下面录入法定退休年龄表，否则算不出退休日期。",
+        description: "用逗号隔开。按这个人的计划退休日期算（没设置计划的按现行法定退休日期）；需要先在下面录入法定退休年龄表，否则算不出退休日期。",
         group: "到期提醒",
     },
     ParamSpec {
@@ -145,7 +151,23 @@ pub const PARAMS: &[ParamSpec] = &[
         label: "法定退休年龄表",
         default: "",
         kind: ParamKind::Structured,
-        description: "按性别和出生时间给出退休年龄（岁、月）。由使用者按现行政策录入，系统不预置。",
+        description: "每一行是一个退休年龄类别：适用的性别、改革前的退休年龄，以及渐进式延迟的规则。由使用者按现行政策录入（可以点「按现行政策填入」），系统不预置。",
+        group: "计算规则",
+    },
+    ParamSpec {
+        key: "retirement.policy_start",
+        label: "延迟退休政策起始年月",
+        default: "2025-01",
+        kind: ParamKind::Text,
+        description: "写成 2025-01 这样的年月。法定退休年龄表里有延迟规则的行，从这个年月起按出生年月逐月推迟。",
+        group: "计算规则",
+    },
+    ParamSpec {
+        key: "roster.retirement_age_basis",
+        label: "内退名册「距离退休时间」按哪个年龄算",
+        default: "reform",
+        kind: ParamKind::Choice(RETIREMENT_AGE_BASIS_CHOICES),
+        description: "现有表格的表头写的是「原法定退休时间」。默认按改革后的法定退休年龄（含延迟）算；上报要求和原表一致时改成改革前的。",
         group: "计算规则",
     },
     ParamSpec {
@@ -177,7 +199,7 @@ pub const PARAMS: &[ParamSpec] = &[
         label: "备份保留份数",
         default: "10",
         kind: ParamKind::Integer,
-        description: "超过份数时删掉最旧的备份。启动时的自动备份和手动备份共用这个上限。",
+        description: "超过份数时删掉最旧的备份。退出时、升级和恢复前自动做的备份共用这个上限；手动备份不受限制。",
         group: "备份",
     },
 ];
@@ -197,7 +219,11 @@ pub fn default_value(key: &str) -> Option<&'static str> {
 }
 
 /// 流转表参数的默认内容（[`crate::status_flow::default_transitions`] 的 JSON）。
-pub const STATUS_FLOW_JSON: &str = r#"[{"from":"not_joined","to":"on_duty","change_types":["onboard"]},{"from":"on_duty","to":"early_retired","change_types":["early_retire"]},{"from":"on_duty","to":"standby","change_types":["standby"]},{"from":"on_duty","to":"left","change_types":["leave","retire"]},{"from":"standby","to":"on_duty","change_types":["resume"]},{"from":"standby","to":"left","change_types":["leave","retire"]},{"from":"early_retired","to":"left","change_types":["retire","leave"]}]"#;
+pub const STATUS_FLOW_JSON: &str = r#"[{"from":"not_joined","to":"on_duty","change_types":["onboard"]},{"from":"on_duty","to":"early_retired","change_types":["early_retire"]},{"from":"on_duty","to":"standby","change_types":["standby"]},{"from":"on_duty","to":"left","change_types":["leave"]},{"from":"on_duty","to":"retired","change_types":["retire"]},{"from":"standby","to":"on_duty","change_types":["resume"]},{"from":"standby","to":"left","change_types":["leave"]},{"from":"standby","to":"retired","change_types":["retire"]},{"from":"early_retired","to":"left","change_types":["leave"]},{"from":"early_retired","to":"retired","change_types":["retire"]},{"from":"left","to":"on_duty","change_types":["rehire"]},{"from":"retired","to":"on_duty","change_types":["rehire"]}]"#;
+
+/// 升级前的默认流转表（[`crate::status_flow::previous_transitions`] 的 JSON）。
+/// 迁移 003 用它识别"库里存的还是没改过的旧默认值"的流转表，把它换成新的；测试核对两处一字不差。
+pub const PREVIOUS_STATUS_FLOW_JSON: &str = r#"[{"from":"not_joined","to":"on_duty","change_types":["onboard"]},{"from":"on_duty","to":"early_retired","change_types":["early_retire"]},{"from":"on_duty","to":"standby","change_types":["standby"]},{"from":"on_duty","to":"left","change_types":["leave","retire"]},{"from":"standby","to":"on_duty","change_types":["resume"]},{"from":"standby","to":"left","change_types":["leave","retire"]},{"from":"early_retired","to":"left","change_types":["retire","leave"]}]"#;
 
 /// 掩码规则参数的默认内容。
 pub const MASK_RULES_JSON: &str = r#"{"id_head":6,"id_tail":4,"phone_tail":4,"address_head":6}"#;
@@ -302,7 +328,13 @@ pub fn validate_value(key: &str, value: &str) -> Result<(), DomainError> {
                 )));
             }
         }
-        ParamKind::Text => {}
+        ParamKind::Text => {
+            if key == "retirement.policy_start" && !value.is_empty() {
+                crate::dates::YearMonth::parse(value).ok_or_else(|| {
+                    DomainError::general("延迟退休政策起始年月要写成 2025-01 这样的年月")
+                })?;
+            }
+        }
         ParamKind::Structured => match key {
             "mask.rules" if !value.is_empty() => {
                 // 先要求是一个对象：serde 对结构体也接受数组（按位置取值），"[]" 会被当成"全用默认"
@@ -324,8 +356,32 @@ pub fn validate_value(key: &str, value: &str) -> Result<(), DomainError> {
                 }
             }
             "retirement.age_table" if !value.is_empty() => {
-                serde_json::from_str::<Vec<crate::roster::RetirementRule>>(value)
+                let rules: Vec<crate::roster::RetirementRule> = serde_json::from_str(value)
                     .map_err(|_| DomainError::general("法定退休年龄表的格式不对"))?;
+                let mut keys = Vec::new();
+                for rule in &rules {
+                    if rule.gender.trim().is_empty() {
+                        return Err(DomainError::general("法定退休年龄表里有没选性别的行"));
+                    }
+                    if !(0..=120).contains(&rule.years) || !(0..=11).contains(&rule.months) {
+                        return Err(DomainError::general(
+                            "法定退休年龄表里的岁数要在 0 到 120 之间、月数要在 0 到 11 之间",
+                        ));
+                    }
+                    if rule.delay_step < 0 || rule.max_delay < 0 {
+                        return Err(DomainError::general("法定退休年龄表里的延迟规则不能是负数"));
+                    }
+                    // 有编码的行之间不能重复（员工的退休年龄类别按编码指过来）
+                    if !rule.code.trim().is_empty() {
+                        let code = rule.code.trim().to_string();
+                        if keys.contains(&code) {
+                            return Err(DomainError::general(format!(
+                                "法定退休年龄表里编码「{code}」出现了两次"
+                            )));
+                        }
+                        keys.push(code);
+                    }
+                }
             }
             _ => {}
         },
@@ -369,6 +425,13 @@ mod tests {
             crate::status_flow::default_transitions(),
             "默认 JSON 与代码里的表一致"
         );
+        let previous: Vec<crate::status_flow::Transition> =
+            serde_json::from_str(PREVIOUS_STATUS_FLOW_JSON).unwrap();
+        assert_eq!(
+            previous,
+            crate::status_flow::previous_transitions(),
+            "旧默认 JSON 与代码里的旧表一致（迁移 003 靠它逐字比对）"
+        );
         assert_eq!(parse_mask_rules(""), MaskRules::default());
         assert_eq!(parse_mask_rules(MASK_RULES_JSON), MaskRules::default());
         assert_eq!(parse_mask_rules("坏的 json"), MaskRules::default());
@@ -405,6 +468,7 @@ mod tests {
             gender: "male".to_string(),
             years: 60,
             months: 3,
+            ..crate::roster::RetirementRule::default()
         }];
         assert_eq!(
             parse_retirement_rules(&retirement_rules_json(&retirement)),
@@ -452,5 +516,44 @@ mod tests {
         );
         assert!(validate_value("retirement.age_table", r#"[{"gender":"male"}]"#).is_err());
         assert!(validate_value("no.such.key", "1").is_err());
+    }
+
+    #[test]
+    fn retirement_parameters_are_checked() {
+        // "按现行政策填入"的三行能通过校验；延迟规则、编码都写进去
+        let rules = crate::retirement::current_policy_rules();
+        assert!(validate_value("retirement.age_table", &retirement_rules_json(&rules)).is_ok());
+        assert_eq!(
+            parse_retirement_rules(&retirement_rules_json(&rules)),
+            rules
+        );
+        // 编码重复、没选性别、岁数离谱、延迟规则是负数：都拒绝并说明原因
+        let duplicated = r#"[{"code":"male","gender":"male","years":60},{"code":"male","gender":"female","years":55}]"#;
+        let error = validate_value("retirement.age_table", duplicated).unwrap_err();
+        assert!(error.to_string().contains("出现了两次"), "{error}");
+        let error =
+            validate_value("retirement.age_table", r#"[{"gender":"","years":60}]"#).unwrap_err();
+        assert!(error.to_string().contains("没选性别"), "{error}");
+        let error = validate_value("retirement.age_table", r#"[{"gender":"male","years":150}]"#)
+            .unwrap_err();
+        assert!(error.to_string().contains("0 到 120"), "{error}");
+        let error = validate_value(
+            "retirement.age_table",
+            r#"[{"gender":"male","years":60,"delay_step":-1}]"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("不能是负数"), "{error}");
+
+        // 政策起始年月写成年月
+        assert_eq!(default_value("retirement.policy_start"), Some("2025-01"));
+        assert!(validate_value("retirement.policy_start", "2025-01").is_ok());
+        assert!(validate_value("retirement.policy_start", "2025年1月").is_ok());
+        assert!(validate_value("retirement.policy_start", "2025/13").is_err());
+        let error = validate_value("retirement.policy_start", "2025-01-01").unwrap_err();
+        assert!(error.to_string().contains("2025-01 这样的年月"), "{error}");
+        // 内退名册的口径只能二选一，默认按改革后的年龄
+        assert_eq!(default_value("roster.retirement_age_basis"), Some("reform"));
+        assert!(validate_value("roster.retirement_age_basis", "original").is_ok());
+        assert!(validate_value("roster.retirement_age_basis", "before").is_err());
     }
 }

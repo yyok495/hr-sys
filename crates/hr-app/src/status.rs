@@ -1,13 +1,21 @@
-//! 状态变动：在岗、待岗、内退、离职、未正式入职之间怎么办变动，以及状态不变只调整部门、职务、职级、类别。
+//! 状态变动：在岗、待岗、内退、离职、退休、未正式入职之间怎么办变动，以及状态不变只调整部门、职务、职级、类别。
 //!
 //! 每一次变动都做三件事：改主数据、留一条履历、记操作日志，三件事在同一个事务里。
-//! 哪些状态之间允许变动由系统参数里的流转表决定（使用者 2026-12-19 确认了默认的那张）。
+//! 哪些状态之间允许变动由系统参数里的流转表决定（默认表见 `hr_domain::status_flow`）。
+//!
+//! 2026-12-20 终端用户评审之后的两项变化（使用者 2026-12-21 定）：
+//! - 退休是独立状态，办理时离职原因固定记"退休"，人仍归入离职人员花名册；
+//! - 离职、退休的人可以复职：沿用原来的档案和工号，"进入本公司时间"改成这次入职的日期（本公司工龄不连续）。
+//!
+//! 履历登记之后不改写。办错了用 [`HrService::undo_change`] 撤销：只能撤最新的一条，
+//! 档案恢复到变动前，那条履历标成"已撤销"，随它登记的离职、内退信息一并作废。
 
 use hr_domain::civil::Date;
 use hr_domain::dates;
 use hr_domain::model::codes;
 use hr_domain::model::{
-    ChangeFields, Departure, EarlyRetirement, EmployeeId, EmploymentChange, RecordId,
+    ChangeFields, ChangeRef, DepartmentId, Departure, EarlyRetirement, EmployeeId,
+    EmploymentChange, JobGradeId, PositionId, RecordId,
 };
 use hr_domain::status_flow;
 use hr_storage::repo;
@@ -17,6 +25,7 @@ use crate::model::StatusTarget;
 use crate::service::{Context, HrService, check_dict};
 
 const ENTITY_EMPLOYEE: &str = "employee";
+const ENTITY_CHANGE: &str = "employment_change";
 
 /// 办状态变动时一起登记的信息。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,15 +44,27 @@ pub enum StatusExtra {
         allowance_before_tax_cents: Option<i64>,
         allowance_after_tax_cents: Option<i64>,
     },
+    /// 复职：这次入职后的部门、职务、职级、类别（给了值的才改，没给的沿用上次的）。
+    Rehire { fields: FieldChange },
 }
 
 /// 状态不变时可以调整的几项：给了值的才改。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldChange {
-    pub department_id: Option<hr_domain::model::DepartmentId>,
-    pub position_id: Option<hr_domain::model::PositionId>,
-    pub job_grade_id: Option<hr_domain::model::JobGradeId>,
+    pub department_id: Option<DepartmentId>,
+    pub position_id: Option<PositionId>,
+    pub job_grade_id: Option<JobGradeId>,
     pub category_code: Option<String>,
+}
+
+impl FieldChange {
+    /// 把给了值的几项写到档案上。
+    fn apply_to(&self, input: &mut hr_domain::model::EmployeeInput) {
+        input.department_id = self.department_id.or(input.department_id);
+        input.position_id = self.position_id.or(input.position_id);
+        input.job_grade_id = self.job_grade_id.or(input.job_grade_id);
+        input.category_code = self.category_code.clone().or(input.category_code.clone());
+    }
 }
 
 /// 一名员工当前的组织信息和状态（名称）。
@@ -61,7 +82,64 @@ fn fields_of(employee: &hr_domain::model::Employee, ctx: &Context) -> ChangeFiel
             ctx.names
                 .dict(codes::dict::EMPLOYMENT_STATUS, &input.employment_status),
         ),
+        company_entry_date: input.company_entry_date.map(dates::format_day),
     }
+}
+
+/// `YYYY-MM-DD` 文本转日期。
+fn day_of(text: &str) -> Option<Date> {
+    match dates::parse_date_text(text) {
+        Some(dates::ParsedDate::Day(day)) => Some(day),
+        _ => None,
+    }
+}
+
+/// 登记一条离职信息：同一个人同一个离职日期已经有一条有效的就更新它，否则新增
+/// （复职后再次离职是另一段，日期不同，各存各的）。
+fn write_departure(
+    tx: &rusqlite::Transaction<'_>,
+    record: &mut Departure,
+    at: &str,
+    by: &str,
+) -> Result<(), AppError> {
+    record.severance_note = record.severance_note.trim().to_string();
+    match repo::records::live_departure_on(tx, record.employee_id, record.leave_date)? {
+        Some(existing) => {
+            record.id = existing.id;
+            repo::records::update_departure(tx, record, at, by)?;
+        }
+        None => repo::records::insert_departure(tx, record, at, by)?,
+    }
+    Ok(())
+}
+
+/// 登记一条内退信息，规则同 [`write_departure`]。
+fn write_early_retirement(
+    tx: &rusqlite::Transaction<'_>,
+    record: &mut EarlyRetirement,
+    at: &str,
+    by: &str,
+) -> Result<(), AppError> {
+    match repo::records::live_early_retirement_on(tx, record.employee_id, record.start_date)? {
+        Some(existing) => {
+            record.id = existing.id;
+            repo::records::update_early_retirement(tx, record, at, by)?;
+        }
+        None => repo::records::insert_early_retirement(tx, record, at, by)?,
+    }
+    Ok(())
+}
+
+/// 现行一段的离职记录里日期最新的那条（复职前的各段不算）：`since` 是这一段的开始日期。
+fn current_segment_departure(
+    tx: &rusqlite::Transaction<'_>,
+    employee_id: EmployeeId,
+    since: Option<Date>,
+) -> Result<Option<Departure>, AppError> {
+    Ok(repo::records::live_departures(tx, employee_id)?
+        .into_iter()
+        .filter(|record| since.is_none_or(|since| record.leave_date >= since))
+        .max_by_key(|record| record.leave_date))
 }
 
 impl HrService {
@@ -95,7 +173,10 @@ impl HrService {
         })
     }
 
-    /// 办一次状态变动：改主数据的状态，留一条履历；办离职、内退时顺带登记离职、内退信息。
+    /// 办一次状态变动：改主数据的状态，留一条履历；办离职、退休、内退时顺带登记离职、内退信息。
+    ///
+    /// 复职（离职、退休→在岗）沿用工号，把"进入本公司时间"改成生效日期，初次入职日期不动。
+    /// 办退休时离职原因固定为"退休"。
     pub fn apply_status_change(
         &self,
         id: EmployeeId,
@@ -112,6 +193,9 @@ impl HrService {
             Ok((employee, Context::load(storage)?))
         })?;
         let from = employee.input.employment_status.clone();
+        let retiring = to == codes::status::RETIRED;
+        let departing = status_flow::is_departure(to);
+        let rehiring = status_flow::is_rehire(&from, to);
         let mut issues = hr_domain::Issues::new();
         check_dict(
             &ctx,
@@ -150,10 +234,42 @@ impl HrService {
                     }
                 }
             }
+            StatusExtra::Rehire { fields } => {
+                if let Some(code) = fields.category_code.as_deref() {
+                    check_dict(
+                        &ctx,
+                        &mut issues,
+                        "category_code",
+                        codes::dict::PERSON_CATEGORY,
+                        Some(code),
+                    );
+                }
+            }
             StatusExtra::None => {}
         }
-        if to == codes::status::LEFT && !matches!(extra, StatusExtra::Leave { .. }) {
+        if departing && !retiring && !matches!(extra, StatusExtra::Leave { .. }) {
             issues.error("reason", "办理离职要选择离职原因");
+        }
+        if rehiring {
+            // 复职的这次入职不能早于上次的离职（或内退开始）日期
+            let last_end = self.read(|storage| {
+                let departure = repo::records::departure(storage, id, false)?;
+                let early = repo::records::early_retirement(storage, id, false)?;
+                Ok(departure
+                    .map(|record| record.leave_date)
+                    .into_iter()
+                    .chain(early.map(|record| record.start_date))
+                    .max())
+            })?;
+            if last_end.is_some_and(|last| effective_date <= last) {
+                issues.error(
+                    "effective_date",
+                    format!(
+                        "本次入职日期不能早于上次的离职日期 {}",
+                        last_end.map_or_else(String::new, dates::format_day)
+                    ),
+                );
+            }
         }
         if let Err(error) = ctx.transitions.check(&from, to, change_type) {
             issues.errors.push(error);
@@ -165,20 +281,67 @@ impl HrService {
         let kind = change_type
             .map(str::to_string)
             .or_else(|| status_flow::preferred_change_type(&ctx.transitions, &from, to))
-            .unwrap_or_else(|| codes::change_type::LEAVE.to_string());
+            .unwrap_or_else(|| {
+                if retiring {
+                    codes::change_type::RETIRE.to_string()
+                } else {
+                    codes::change_type::LEAVE.to_string()
+                }
+            });
 
         let before = fields_of(&employee, &ctx);
-        let mut after = before.clone();
-        after.employment_status = Some(ctx.names.dict(codes::dict::EMPLOYMENT_STATUS, to));
+        let before_ref = ChangeRef::of(&employee.input);
         employee.input.employment_status = to.to_string();
+        if rehiring {
+            if let StatusExtra::Rehire { fields } = &extra {
+                fields.apply_to(&mut employee.input);
+            }
+            // 沿用工号；本公司工龄从这次入职重新算，初次入职日期留着
+            employee.input.company_entry_date = Some(effective_date);
+            if employee.input.first_entry_date.is_none() {
+                employee.input.first_entry_date = Some(effective_date);
+            }
+        }
+        let after = fields_of(&employee, &ctx);
+        let after_ref = ChangeRef::of(&employee.input);
+
+        // 办离职、退休时写的离职记录
+        let departure_data = match (&extra, retiring) {
+            (
+                StatusExtra::Leave {
+                    severance_note,
+                    severance_amount_cents,
+                    ..
+                },
+                true,
+            ) => Some((
+                codes::departure_reason::RETIRE.to_string(),
+                severance_note.clone(),
+                *severance_amount_cents,
+            )),
+            (_, true) => Some((
+                codes::departure_reason::RETIRE.to_string(),
+                String::new(),
+                None,
+            )),
+            (
+                StatusExtra::Leave {
+                    reason,
+                    severance_note,
+                    severance_amount_cents,
+                },
+                false,
+            ) => Some((
+                reason.clone(),
+                severance_note.clone(),
+                *severance_amount_cents,
+            )),
+            _ => None,
+        };
 
         self.transaction(|tx| {
-            repo::employee::update_employee(
-                tx,
-                &employee,
-                &hr_domain::clock::now_text(),
-                &self.operator,
-            )?;
+            let now = hr_domain::clock::now_text();
+            repo::employee::update_employee(tx, &employee, &now, &self.operator)?;
             let mut change = EmploymentChange {
                 id: RecordId(0),
                 employee_id: id,
@@ -186,75 +349,43 @@ impl HrService {
                 effective_date,
                 before: before.clone(),
                 after: after.clone(),
+                before_ref: Some(before_ref),
+                after_ref: Some(after_ref),
                 reason: reason.trim().to_string(),
                 operator: self.operator.clone(),
                 created_at: String::new(),
+                voided: false,
+                voided_at: String::new(),
+                voided_by: String::new(),
+                void_reason: String::new(),
             };
-            repo::records::insert_change(tx, &mut change, &hr_domain::clock::now_text())?;
-            match extra {
-                StatusExtra::Leave {
-                    reason,
+            repo::records::insert_change(tx, &mut change, &now)?;
+            if let Some((leave_reason, severance_note, severance_amount_cents)) = departure_data {
+                let mut departure = Departure {
+                    id: RecordId(0),
+                    employee_id: id,
+                    leave_date: effective_date,
+                    reason: leave_reason,
                     severance_note,
                     severance_amount_cents,
-                } => {
-                    let mut departure = Departure {
-                        id: RecordId(0),
-                        employee_id: id,
-                        leave_date: effective_date,
-                        reason,
-                        severance_note: severance_note.trim().to_string(),
-                        severance_amount_cents,
-                        voided: false,
-                    };
-                    match repo::records::departure(tx, id, false)? {
-                        Some(existing) => {
-                            departure.id = existing.id;
-                            repo::records::update_departure(
-                                tx,
-                                &departure,
-                                &hr_domain::clock::now_text(),
-                                &self.operator,
-                            )?;
-                        }
-                        None => repo::records::insert_departure(
-                            tx,
-                            &mut departure,
-                            &hr_domain::clock::now_text(),
-                            &self.operator,
-                        )?,
-                    }
-                }
-                StatusExtra::EarlyRetire {
+                    voided: false,
+                };
+                write_departure(tx, &mut departure, &now, &self.operator)?;
+            }
+            if let StatusExtra::EarlyRetire {
+                allowance_before_tax_cents,
+                allowance_after_tax_cents,
+            } = extra
+            {
+                let mut early = EarlyRetirement {
+                    id: RecordId(0),
+                    employee_id: id,
+                    start_date: effective_date,
                     allowance_before_tax_cents,
                     allowance_after_tax_cents,
-                } => {
-                    let mut record = EarlyRetirement {
-                        id: RecordId(0),
-                        employee_id: id,
-                        start_date: effective_date,
-                        allowance_before_tax_cents,
-                        allowance_after_tax_cents,
-                        voided: false,
-                    };
-                    match repo::records::early_retirement(tx, id, false)? {
-                        Some(existing) => {
-                            record.id = existing.id;
-                            repo::records::update_early_retirement(
-                                tx,
-                                &record,
-                                &hr_domain::clock::now_text(),
-                                &self.operator,
-                            )?;
-                        }
-                        None => repo::records::insert_early_retirement(
-                            tx,
-                            &mut record,
-                            &hr_domain::clock::now_text(),
-                            &self.operator,
-                        )?,
-                    }
-                }
-                StatusExtra::None => {}
+                    voided: false,
+                };
+                write_early_retirement(tx, &mut early, &now, &self.operator)?;
             }
             self.audit(
                 tx,
@@ -296,7 +427,7 @@ impl HrService {
         })?;
         if !status_flow::adjustment_allowed(&employee.input.employment_status) {
             return Err(AppError::message(
-                "已离职或未正式入职的人员不能再调整部门、职务、职级和类别",
+                "已离职、退休或未正式入职的人员不能再调整部门、职务、职级和类别",
             ));
         }
         let mut issues = hr_domain::Issues::new();
@@ -325,24 +456,16 @@ impl HrService {
             return Err(AppError::Issues(issues));
         }
         let before = fields_of(&employee, &ctx);
-        employee.input.department_id = change.department_id.or(employee.input.department_id);
-        employee.input.position_id = change.position_id.or(employee.input.position_id);
-        employee.input.job_grade_id = change.job_grade_id.or(employee.input.job_grade_id);
-        employee.input.category_code = change
-            .category_code
-            .clone()
-            .or(employee.input.category_code.clone());
+        let before_ref = ChangeRef::of(&employee.input);
+        change.apply_to(&mut employee.input);
         let after = fields_of(&employee, &ctx);
         if before == after {
             return Err(AppError::message("没有改动任何一项"));
         }
+        let after_ref = ChangeRef::of(&employee.input);
         self.transaction(|tx| {
-            repo::employee::update_employee(
-                tx,
-                &employee,
-                &hr_domain::clock::now_text(),
-                &self.operator,
-            )?;
+            let now = hr_domain::clock::now_text();
+            repo::employee::update_employee(tx, &employee, &now, &self.operator)?;
             let mut record = EmploymentChange {
                 id: RecordId(0),
                 employee_id: id,
@@ -350,11 +473,17 @@ impl HrService {
                 effective_date,
                 before: before.clone(),
                 after: after.clone(),
+                before_ref: Some(before_ref),
+                after_ref: Some(after_ref),
                 reason: reason.trim().to_string(),
                 operator: self.operator.clone(),
                 created_at: String::new(),
+                voided: false,
+                voided_at: String::new(),
+                voided_by: String::new(),
+                void_reason: String::new(),
             };
-            repo::records::insert_change(tx, &mut record, &hr_domain::clock::now_text())?;
+            repo::records::insert_change(tx, &mut record, &now)?;
             self.audit(
                 tx,
                 codes::audit::STATUS_CHANGE,
@@ -373,8 +502,122 @@ impl HrService {
         })
     }
 
-    /// 某人的变动履历，按生效日期排列。
+    /// 某人的变动履历（含已撤销的），按生效日期排列。
     pub fn change_history(&self, id: EmployeeId) -> Result<Vec<EmploymentChange>, AppError> {
         self.read(|storage| Ok(repo::records::changes(storage, id)?))
     }
+
+    /// 撤销一个人**最新的一条**变动：部门、职务、职级、类别、状态、进入本公司日期恢复到变动前，
+    /// 那条履历标成"已撤销"（不删除），随这次变动登记的离职、内退信息一并作废。
+    ///
+    /// 升级前登记的履历没有保存变动前的编号，撤不了；之后又办过变动的要先撤后面的。
+    pub fn undo_change(
+        &self,
+        change_id: RecordId,
+        reason: &str,
+    ) -> Result<EmploymentChange, AppError> {
+        let reason = reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(AppError::message("撤销要填写原因，原因会记进操作日志"));
+        }
+        self.transaction(|tx| {
+            let now = hr_domain::clock::now_text();
+            let Some(change) = repo::records::change(tx, change_id)? else {
+                return Err(AppError::message("这条变动记录不存在"));
+            };
+            if change.voided {
+                return Err(AppError::message("这条变动已经撤销过了"));
+            }
+            let Some(mut employee) = crate::employees::live_employee(tx, change.employee_id)? else {
+                return Err(AppError::message("这名员工不存在，或者已经被作废"));
+            };
+            let has_later = repo::records::changes(tx, change.employee_id)?.into_iter().any(
+                |other| {
+                    !other.voided
+                        && (other.effective_date, other.id) > (change.effective_date, change.id)
+                },
+            );
+            if has_later {
+                return Err(AppError::message(
+                    "这不是这个人最新的一次变动：要先撤销后面那次，才能撤销这一次",
+                ));
+            }
+            let Some(before_ref) = change.before_ref.clone() else {
+                return Err(AppError::message(
+                    "这次变动登记于升级之前，没有保存变动前的编号，不能撤销；需要的话按相反的方向再办一次",
+                ));
+            };
+
+            // 档案恢复到变动前
+            employee.input.department_id = before_ref.department_id.map(DepartmentId);
+            employee.input.position_id = before_ref.position_id.map(PositionId);
+            employee.input.job_grade_id = before_ref.job_grade_id.map(JobGradeId);
+            employee.input.category_code = before_ref.category_code.clone();
+            employee.input.employment_status = before_ref.employment_status.clone();
+            if let Some(entry) = before_ref.company_entry_date.as_deref().and_then(day_of) {
+                employee.input.company_entry_date = Some(entry);
+            }
+            repo::employee::update_employee(tx, &employee, &now, &self.operator)?;
+            repo::records::void_change(tx, change_id, &reason, &now, &self.operator)?;
+
+            // 随这次变动登记的离职、内退信息一并作废：只动现行一段的记录，复职前的各段是历史，留着
+            let segment_start = repo::records::rehire_dates(tx, change.employee_id)?
+                .into_iter()
+                .filter(|date| *date <= change.effective_date)
+                .max();
+            match change.change_type.as_str() {
+                codes::change_type::LEAVE | codes::change_type::RETIRE => {
+                    if let Some(departure) =
+                        current_segment_departure(tx, change.employee_id, segment_start)?
+                    {
+                        repo::records::void_departure(tx, departure.id, &now, &self.operator)?;
+                    }
+                }
+                codes::change_type::EARLY_RETIRE => {
+                    if let Some(early) = current_segment_early_retirement(
+                        tx,
+                        change.employee_id,
+                        segment_start,
+                    )? {
+                        repo::records::void_early_retirement(tx, early.id, &now, &self.operator)?;
+                    }
+                }
+                _ => {}
+            }
+
+            let ctx = Context::load(tx)?;
+            self.audit(
+                tx,
+                codes::audit::UNDO_CHANGE,
+                ENTITY_CHANGE,
+                &change_id.0.to_string(),
+                format!(
+                    "撤销 {}（{}）在 {} 的变动「{}」，恢复为变动前（{}）；原因：{reason}",
+                    employee.input.name,
+                    employee.input.employee_no,
+                    dates::format_day(change.effective_date),
+                    ctx.names.dict(codes::dict::CHANGE_TYPE, &change.change_type),
+                    crate::service::describe_change(&change.after, &change.before),
+                ),
+                "",
+            )?;
+            let undone = repo::records::change(tx, change_id)?
+                .ok_or_else(|| AppError::message("这条变动记录不存在"))?;
+            Ok(undone)
+        })
+    }
+}
+
+/// 现行一段的内退记录里日期最新的那条；`since` 是这一段的开始日期。
+fn current_segment_early_retirement(
+    tx: &rusqlite::Transaction<'_>,
+    employee_id: EmployeeId,
+    since: Option<Date>,
+) -> Result<Option<EarlyRetirement>, AppError> {
+    let Some(latest) = repo::records::early_retirement(tx, employee_id, false)? else {
+        return Ok(None);
+    };
+    Ok(since
+        .is_none_or(|since| latest.start_date >= since)
+        .then_some(latest))
 }

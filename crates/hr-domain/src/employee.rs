@@ -277,6 +277,7 @@ impl ChangeNames<'_> {
             job_grade: Some(self.job_grade.to_string()),
             category: Some(self.category.to_string()),
             employment_status: Some(self.employment_status.to_string()),
+            company_entry_date: None,
         }
     }
 }

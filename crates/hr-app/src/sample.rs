@@ -11,12 +11,15 @@ use hr_domain::dates::YearMonth;
 use hr_domain::id_card::check_digit;
 use hr_domain::model::codes;
 use hr_domain::model::{
-    Assessment, ChangeFields, Contract, Department, Education, Employee, EmployeeInput,
-    EmploymentChange, ItemStatus, JobGrade, Position, Qualification, RecordId, RosterKind, Unit,
-    UnitId,
+    Assessment, ChangeFields, ChangeRef, Contract, Department, DepartmentId, Departure,
+    EarlyRetirement, Education, Employee, EmployeeId, EmployeeInput, EmploymentChange, ItemStatus,
+    JobGrade, JobGradeId, Position, PositionId, Qualification, RecordId, RosterKind, Unit, UnitId,
 };
+use hr_domain::params::retirement_rules_json;
+use hr_domain::retirement;
 use hr_domain::roster;
 use hr_storage::repo;
+use hr_storage::repo::employee::EmployeeQuery;
 use hr_storage::{Storage, StorageError};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook};
 
@@ -55,6 +58,484 @@ enum SeedContract {
     OpenEnded,
     NotRecorded,
 }
+
+/// 入职之后的经历。在岗的人没有这一项；另外几类是 2026-12-20 评审之后补的示例
+/// （退休、离职、离职后复职、已作废），让演示版看得到新功能。全部编造。
+enum SeedAfter {
+    /// 办了退休：退休日期。
+    Retired(&'static str),
+    /// 辞职离开：离职日期。
+    Left(&'static str),
+    /// 离职后复职：(离职日期, 复职日期, 复职后的部门)。工号沿用，本公司工龄从复职之日起算。
+    Rehired(&'static str, &'static str, &'static str),
+    /// 重复登记，已作废。
+    Voided,
+    /// 在岗，设置了退休计划：(退休年龄类别编码, 计划退休日期, 确认日期, 备注)。退休提醒按计划日期算。
+    RetirementPlan(&'static str, &'static str, &'static str, &'static str),
+    /// 在岗，只明确了退休年龄类别、没设计划。女职工按 50 岁还是 55 岁退各地口径不同，系统不替人判断，
+    /// 示例里由人事明确选一类。
+    RetirementCategory(&'static str),
+    /// 办了内退：(开始日期, 退休年龄类别编码)。类别为 `None` 表示没有设置。
+    EarlyRetired(&'static str, Option<&'static str>),
+}
+
+/// 入职之后另有经历的示例员工。
+struct ExtraSeed {
+    seed: Seed,
+    after: SeedAfter,
+}
+
+const EXTRAS: &[ExtraSeed] = &[
+    // 退休：1975 年 8 月出生的女职工，按现行政策 50 岁 4 个月退休
+    ExtraSeed {
+        seed: Seed {
+            no: "E2003017",
+            name: "邓五五",
+            department: "行政部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "2003-07-01",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1975-08-20",
+            work_start: "1997-07",
+            system_start: "2003-07",
+            native_place: "江苏南京",
+            political_status: "party_member",
+            education: ("college", "", "示例职业学院", "行政管理"),
+            qualification: None,
+            promotion: None,
+            id_tail: 150,
+            address: "某市某区示例路 150 号",
+        },
+        after: SeedAfter::Retired("2025-12-20"),
+    },
+    // 辞职
+    ExtraSeed {
+        seed: Seed {
+            no: "E2019004",
+            name: "许六六",
+            department: "投资部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2019-04-15",
+            contract: SeedContract::Fixed("2026-04-14"),
+            gender: "male",
+            birth: "1992-06-11",
+            work_start: "2014-07",
+            system_start: "2019-04",
+            native_place: "江苏苏州",
+            political_status: "masses",
+            education: ("bachelor", "bachelor", "示例大学", "金融学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 162,
+            address: "某市某区示例路 162 号",
+        },
+        after: SeedAfter::Left("2026-03-31"),
+    },
+    // 2023 年辞职、2025 年复职（换到了财务部）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2016008",
+            name: "沈七七",
+            department: "财务部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2016-03-01",
+            contract: SeedContract::Fixed("2028-08-31"),
+            gender: "female",
+            birth: "1991-03-25",
+            work_start: "2013-07",
+            system_start: "2016-03",
+            native_place: "江苏常州",
+            political_status: "league_member",
+            education: ("bachelor", "bachelor", "示例学院", "会计学"),
+            qualification: Some(("title", "初级会计师", "assistant", "2015-12")),
+            promotion: None,
+            id_tail: 174,
+            address: "某市某区示例路 174 号",
+        },
+        after: SeedAfter::Rehired("2023-06-30", "2025-09-01", "行政部"),
+    },
+    // 登记时名字敲错了一条，已作废（勾选"显示已作废的档案"才看得到；撤销作废的示例用它）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2024013",
+            name: "何二二二",
+            department: "风控部",
+            post: "专员",
+            grade: "R1",
+            category: "staff",
+            joined: "2024-10-14",
+            contract: SeedContract::NotRecorded,
+            gender: "male",
+            birth: "2002-03-27",
+            work_start: "2024-07",
+            system_start: "2024-10",
+            native_place: "江苏徐州",
+            political_status: "masses",
+            education: ("bachelor", "bachelor", "示例学院", "审计学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 106,
+            address: "某市某区示例路 104 号",
+        },
+        after: SeedAfter::Voided,
+    },
+    // 临近退休、办了弹性提前：1967 年 3 月出生的男职工，现行法定退休日期是 2027-10-15（60 岁 7 个月），
+    // 改革前的法定退休日期是 2027-03-15，计划提前到这一天（弹性提前最早到这里）
+    ExtraSeed {
+        seed: Seed {
+            no: "E1998003",
+            name: "罗九九",
+            department: "投资部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "1998-07-01",
+            contract: SeedContract::OpenEnded,
+            gender: "male",
+            birth: "1967-03-15",
+            work_start: "1990-07",
+            system_start: "1998-07",
+            native_place: "江苏无锡",
+            political_status: "masses",
+            education: ("bachelor", "bachelor", "示例大学", "经济学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 130,
+            address: "某市某区示例路 130 号",
+        },
+        after: SeedAfter::RetirementPlan(
+            "male",
+            "2027-03-15",
+            "2026-12-10",
+            "本人提出弹性提前，已和本人确认",
+        ),
+    },
+    // ---- 2026-12-21 按使用者要求补的一批：1970–1980 年出生、临近退休的人，给退休功能做测试（全部编造）。
+    // 日期都按现行政策（2025 年 1 月起渐进式延迟）算，测试里核对过 ----
+    // 男职工，1971 年 3 月出生：现行法定退休日期 2032-10-19（61 岁 7 个月），计划弹性延迟一年
+    ExtraSeed {
+        seed: Seed {
+            no: "E2008012",
+            name: "褚十二",
+            department: "财务部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "2008-09-01",
+            contract: SeedContract::OpenEnded,
+            gender: "male",
+            birth: "1971-03-19",
+            work_start: "1993-07",
+            system_start: "2008-09",
+            native_place: "江苏南通",
+            political_status: "party_member",
+            education: ("college", "", "示例职业学院", "会计学"),
+            qualification: Some(("title", "初级会计师", "assistant", "1998-12")),
+            promotion: None,
+            id_tail: 152,
+            address: "某市某区示例路 152 号",
+        },
+        after: SeedAfter::RetirementPlan(
+            "male",
+            "2033-10-19",
+            "2026-11-20",
+            "本人愿意多干一年，已和本人确认",
+        ),
+    },
+    // 男职工，1972 年 9 月出生：现行法定退休日期 2034-09-26（62 周岁），计划就按法定日期
+    ExtraSeed {
+        seed: Seed {
+            no: "E2010016",
+            name: "卫十三",
+            department: "行政部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "2010-07-01",
+            contract: SeedContract::OpenEnded,
+            gender: "male",
+            birth: "1972-09-26",
+            work_start: "1994-07",
+            system_start: "2010-07",
+            native_place: "江苏镇江",
+            political_status: "party_member",
+            education: ("college", "", "示例职业学院", "档案管理"),
+            qualification: Some(("title", "中级档案管理员", "intermediate", "2019-10")),
+            promotion: None,
+            id_tail: 154,
+            address: "某市某区示例路 154 号",
+        },
+        after: SeedAfter::RetirementPlan(
+            "male",
+            "2034-09-26",
+            "2026-12-01",
+            "按法定年龄退休，已和本人确认",
+        ),
+    },
+    // 原 55 岁退休的女职工，1971 年 10 月出生：现行法定退休日期 2027-04-14（55 岁 6 个月），类别明确设置、没设计划
+    ExtraSeed {
+        seed: Seed {
+            no: "E2006011",
+            name: "朱十七",
+            department: "财务部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "2006-08-01",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1971-10-14",
+            work_start: "1993-07",
+            system_start: "2006-08",
+            native_place: "江苏无锡",
+            political_status: "party_member",
+            education: ("college", "", "示例职业学院", "会计学"),
+            qualification: Some(("title", "中级会计师", "intermediate", "2005-11")),
+            promotion: None,
+            id_tail: 156,
+            address: "某市某区示例路 156 号",
+        },
+        after: SeedAfter::RetirementCategory("female_55"),
+    },
+    // 原 55 岁退休的女职工，1972 年 4 月出生：现行法定退休日期 2027-11-22（55 岁 7 个月）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2013024",
+            name: "秦十八",
+            department: "风控部",
+            post: "部门经理",
+            grade: "R7",
+            category: "middle",
+            joined: "2013-04-08",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1972-04-22",
+            work_start: "1996-07",
+            system_start: "2013-04",
+            native_place: "江苏常州",
+            political_status: "party_member",
+            education: ("master", "master", "示例大学", "法学"),
+            qualification: Some(("certificate", "法律职业资格证书", "intermediate", "2003-09")),
+            promotion: Some(("2020-10-01", "主管")),
+            id_tail: 160,
+            address: "某市某区示例路 160 号",
+        },
+        after: SeedAfter::RetirementCategory("female_55"),
+    },
+    // 原 55 岁退休的女职工，1973 年 8 月出生：现行法定退休日期 2029-07-01（55 岁 11 个月），
+    // 计划弹性提前到改革前的法定退休日期 2028-08-01（最早能到这里）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2009020",
+            name: "尤十九",
+            department: "行政部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "2009-12-01",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1973-08-01",
+            work_start: "1995-07",
+            system_start: "2009-12",
+            native_place: "江苏扬州",
+            political_status: "masses",
+            education: ("college", "", "示例职业学院", "行政管理"),
+            qualification: None,
+            promotion: None,
+            id_tail: 162,
+            address: "某市某区示例路 162 号",
+        },
+        after: SeedAfter::RetirementPlan(
+            "female_55",
+            "2028-08-01",
+            "2026-12-08",
+            "本人提出按改革前的年龄弹性提前，已和本人确认",
+        ),
+    },
+    // 原 55 岁退休的女职工，1978 年 5 月出生：现行法定退休日期 2035-07-23（57 岁 2 个月）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2017019",
+            name: "施二十",
+            department: "投资部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2017-06-12",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1978-05-23",
+            work_start: "2000-07",
+            system_start: "2017-06",
+            native_place: "江苏泰州",
+            political_status: "masses",
+            education: ("bachelor", "bachelor", "示例学院", "投资学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 164,
+            address: "某市某区示例路 164 号",
+        },
+        after: SeedAfter::RetirementCategory("female_55"),
+    },
+    // 原 50 岁退休的女职工，1976 年 7 月出生：现行法定退休日期 2027-05-09（50 岁 10 个月），离得最近
+    ExtraSeed {
+        seed: Seed {
+            no: "E2015014",
+            name: "孔二十一",
+            department: "行政部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2015-03-02",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1976-07-09",
+            work_start: "1998-07",
+            system_start: "2015-03",
+            native_place: "江苏南京",
+            political_status: "masses",
+            education: ("college", "", "示例职业学院", "文秘"),
+            qualification: None,
+            promotion: None,
+            id_tail: 166,
+            address: "某市某区示例路 166 号",
+        },
+        after: SeedAfter::RetirementCategory("female_50"),
+    },
+    // 原 50 岁退休的女职工，1976 年 12 月出生：现行法定退休日期 2027-12-18（51 周岁）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2018022",
+            name: "严二十二",
+            department: "财务部",
+            post: "助理",
+            grade: "R2",
+            category: "staff",
+            joined: "2018-08-06",
+            contract: SeedContract::Fixed("2028-08-05"),
+            gender: "female",
+            birth: "1976-12-18",
+            work_start: "1996-07",
+            system_start: "2018-08",
+            native_place: "江苏无锡",
+            political_status: "masses",
+            education: ("college", "", "示例职业学院", "会计电算化"),
+            qualification: None,
+            promotion: None,
+            id_tail: 168,
+            address: "某市某区示例路 168 号",
+        },
+        after: SeedAfter::RetirementCategory("female_50"),
+    },
+    // 原 50 岁退休的女职工，1976 年 3 月出生：现行法定退休日期 2026-11-21，已经过了、人还在岗（到了年龄还没办）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2014026",
+            name: "华二十三",
+            department: "人力资源部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2014-09-15",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1976-03-21",
+            work_start: "1998-07",
+            system_start: "2014-09",
+            native_place: "江苏南通",
+            political_status: "party_member",
+            education: ("college", "", "示例职业学院", "人力资源管理"),
+            qualification: None,
+            promotion: None,
+            id_tail: 170,
+            address: "某市某区示例路 170 号",
+        },
+        after: SeedAfter::RetirementCategory("female_50"),
+    },
+    // 原 50 岁退休的女职工，1980 年 10 月出生：现行法定退休日期 2033-09-08（52 岁 11 个月）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2020027",
+            name: "金二十四",
+            department: "风控部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2020-06-01",
+            contract: SeedContract::Fixed("2027-05-31"),
+            gender: "female",
+            birth: "1980-10-08",
+            work_start: "2002-07",
+            system_start: "2020-06",
+            native_place: "江苏徐州",
+            political_status: "league_member",
+            education: ("bachelor", "bachelor", "示例学院", "审计学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 172,
+            address: "某市某区示例路 172 号",
+        },
+        after: SeedAfter::RetirementCategory("female_50"),
+    },
+    // 办了内退的男职工，1970 年 6 月出生，2024 年 6 月起内退：现行法定退休日期 2031-11-15（61 岁 5 个月）
+    ExtraSeed {
+        seed: Seed {
+            no: "E1996002",
+            name: "陶二十六",
+            department: "投资部",
+            post: "主管",
+            grade: "R5",
+            category: "staff",
+            joined: "1996-07-01",
+            contract: SeedContract::OpenEnded,
+            gender: "male",
+            birth: "1970-06-15",
+            work_start: "1992-07",
+            system_start: "1996-07",
+            native_place: "江苏南京",
+            political_status: "party_member",
+            education: ("bachelor", "bachelor", "示例大学", "经济学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 174,
+            address: "某市某区示例路 174 号",
+        },
+        after: SeedAfter::EarlyRetired("2024-06-01", None),
+    },
+    // 办了内退的女职工，1977 年 6 月出生，2025 年 7 月起内退：按原 50 岁一类算，现行法定退休日期 2028-09-11（51 岁 3 个月）
+    ExtraSeed {
+        seed: Seed {
+            no: "E2002018",
+            name: "姜二十七",
+            department: "行政部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2002-11-04",
+            contract: SeedContract::OpenEnded,
+            gender: "female",
+            birth: "1977-06-11",
+            work_start: "1999-07",
+            system_start: "2002-11",
+            native_place: "江苏盐城",
+            political_status: "masses",
+            education: ("college", "", "示例职业学院", "行政管理"),
+            qualification: None,
+            promotion: None,
+            id_tail: 176,
+            address: "某市某区示例路 176 号",
+        },
+        after: SeedAfter::EarlyRetired("2025-07-01", Some("female_50")),
+    },
+];
 
 const SEEDS: &[Seed] = &[
     Seed {
@@ -314,6 +795,123 @@ const SEEDS: &[Seed] = &[
         id_tail: 137,
         address: "某市某区示例路 137 号",
     },
+    // ---- 2026-12-21 补的：1970–1980 年出生、没什么特殊经历的人（全部编造） ----
+    // 男职工，1970 年 1 月出生：现行法定退休日期 2031-05-08（61 岁 4 个月）
+    Seed {
+        no: "E2005005",
+        name: "冯十一",
+        department: "风控部",
+        post: "部门经理",
+        grade: "R7",
+        category: "middle",
+        joined: "2005-03-01",
+        contract: SeedContract::OpenEnded,
+        gender: "male",
+        birth: "1970-01-08",
+        work_start: "1992-07",
+        system_start: "2005-03",
+        native_place: "江苏南京",
+        political_status: "party_member",
+        education: ("bachelor", "bachelor", "示例大学", "金融学"),
+        qualification: Some(("title", "高级经济师", "senior", "2015-12")),
+        promotion: Some(("2013-04-01", "主管")),
+        id_tail: 151,
+        address: "某市某区示例路 151 号",
+    },
+    // 男职工，1974 年 10 月出生：现行法定退休日期 2037-04-05（62 岁 6 个月）
+    Seed {
+        no: "E2012021",
+        name: "蒋十四",
+        department: "总经办",
+        post: "部门经理",
+        grade: "R9",
+        category: "executive",
+        joined: "2012-05-14",
+        contract: SeedContract::OpenEnded,
+        gender: "male",
+        birth: "1974-10-05",
+        work_start: "1996-07",
+        system_start: "2012-05",
+        native_place: "江苏苏州",
+        political_status: "party_member",
+        education: ("master", "master", "示例大学", "工商管理"),
+        qualification: Some(("title", "高级会计师", "senior", "2018-11")),
+        promotion: Some(("2019-01-01", "主管")),
+        id_tail: 153,
+        address: "某市某区示例路 153 号",
+    },
+    // 男职工，1976 年 8 月出生：现行法定退休日期 2039-07-30（62 岁 11 个月，差一个月到封顶的 63 岁）
+    Seed {
+        no: "E2016018",
+        name: "韩十五",
+        department: "人力资源部",
+        post: "专员",
+        grade: "R4",
+        category: "staff",
+        joined: "2016-11-07",
+        contract: SeedContract::OpenEnded,
+        gender: "male",
+        birth: "1976-08-30",
+        work_start: "1998-07",
+        system_start: "2016-11",
+        native_place: "江苏徐州",
+        political_status: "masses",
+        education: ("college", "", "示例职业学院", "人力资源管理"),
+        qualification: None,
+        promotion: None,
+        id_tail: 155,
+        address: "某市某区示例路 155 号",
+    },
+    // 男职工，1980 年 2 月出生：延迟到封顶，63 周岁，现行法定退休日期 2043-02-14
+    Seed {
+        no: "E2019033",
+        name: "杨十六",
+        department: "行政部",
+        post: "部门经理",
+        grade: "R7",
+        category: "middle",
+        joined: "2019-10-21",
+        contract: SeedContract::Fixed("2028-10-20"),
+        gender: "male",
+        birth: "1980-02-14",
+        work_start: "2002-07",
+        system_start: "2019-10",
+        native_place: "江苏盐城",
+        political_status: "party_member",
+        education: ("bachelor", "bachelor", "示例学院", "行政管理"),
+        qualification: None,
+        promotion: Some(("2023-07-01", "主管")),
+        id_tail: 157,
+        address: "某市某区示例路 157 号",
+    },
+    // 女职工，1979 年 2 月出生，没有设置退休年龄类别：系统按退休最早的一类（原 50 岁）估算，
+    // 2031-03-06（52 岁 1 个月），并提醒核对
+    Seed {
+        no: "E2011031",
+        name: "魏二十五",
+        department: "投资部",
+        post: "主管",
+        grade: "R5",
+        category: "staff",
+        joined: "2011-03-15",
+        contract: SeedContract::OpenEnded,
+        gender: "female",
+        birth: "1979-02-06",
+        work_start: "2001-07",
+        system_start: "2011-03",
+        native_place: "江苏淮安",
+        political_status: "masses",
+        education: ("bachelor", "bachelor", "示例大学", "经济学"),
+        qualification: Some((
+            "certificate",
+            "企业人力资源管理师",
+            "intermediate",
+            "2016-10",
+        )),
+        promotion: None,
+        id_tail: 158,
+        address: "某市某区示例路 158 号",
+    },
 ];
 
 /// 示例数据的部门（编码, 名称）。
@@ -338,15 +936,53 @@ const POSITIONS: &[(&str, &str)] = &[
 pub const COMPANY_NAME: &str = "示例公司";
 pub const COMPANY_SHORT_NAME: &str = "示例";
 
-/// 示例员工的人数。
+/// 全部示例员工：普通的人，加上入职后另有经历的人。
+fn everyone() -> impl Iterator<Item = (&'static Seed, Option<&'static SeedAfter>)> {
+    SEEDS
+        .iter()
+        .map(|seed| (seed, None))
+        .chain(EXTRAS.iter().map(|extra| (&extra.seed, Some(&extra.after))))
+}
+
+/// 一个示例员工按入职后的经历该有的在岗状态。
+fn status_of(after: Option<&SeedAfter>) -> &'static str {
+    match after {
+        Some(SeedAfter::Retired(_)) => codes::status::RETIRED,
+        Some(SeedAfter::Left(_)) => codes::status::LEFT,
+        Some(SeedAfter::EarlyRetired(..)) => codes::status::EARLY_RETIRED,
+        _ => codes::status::ON_DUTY,
+    }
+}
+
+/// 档案上明确设置的退休年龄类别；没设置时是 `None`（女职工这时由系统按退休最早的一类估算）。
+fn category_of(after: Option<&SeedAfter>) -> Option<&'static str> {
+    match after {
+        Some(SeedAfter::RetirementPlan(category, ..))
+        | Some(SeedAfter::RetirementCategory(category)) => Some(*category),
+        Some(SeedAfter::EarlyRetired(_, category)) => *category,
+        _ => None,
+    }
+}
+
+/// 示例员工里状态是"在岗"的人数：不算退休、离职、内退和已作废的。
 pub fn employee_count() -> usize {
-    SEEDS.len()
+    everyone()
+        .filter(|(_, after)| status_of(*after) == codes::status::ON_DUTY)
+        .count()
+}
+
+/// 示例员工里没作废的人数：员工档案列表不加任何条件时列出的行数。
+pub fn listed_count() -> usize {
+    everyone()
+        .filter(|(_, after)| !matches!(after, Some(SeedAfter::Voided)))
+        .count()
 }
 
 /// 按工号找到一个示例员工的姓名（测试断言用）。
 pub fn name_of(no: &str) -> Option<&'static str> {
     SEEDS
         .iter()
+        .chain(EXTRAS.iter().map(|extra| &extra.seed))
         .find(|seed| seed.no == no)
         .map(|seed| seed.name)
 }
@@ -368,90 +1004,316 @@ fn day(text: &str) -> Date {
     hr_domain::dates::parse_day(text, "company_entry_date").expect("示例数据的日期有效")
 }
 
+/// 给示例员工补的一条变动履历。
+struct ChangeSeed {
+    kind: &'static str,
+    date: Date,
+    before: ChangeFields,
+    after: ChangeFields,
+    before_ref: ChangeRef,
+    after_ref: ChangeRef,
+}
+
+/// 给示例员工补一条离职记录。
+fn add_departure(
+    tx: &rusqlite::Transaction<'_>,
+    employee_id: EmployeeId,
+    leave_date: Date,
+    reason: &str,
+    at: &str,
+    by: &str,
+) -> Result<(), StorageError> {
+    let mut record = Departure {
+        id: RecordId(0),
+        employee_id,
+        leave_date,
+        reason: reason.to_string(),
+        severance_note: String::new(),
+        severance_amount_cents: None,
+        voided: false,
+    };
+    repo::records::insert_departure(tx, &mut record, at, by)
+}
+
+/// 给示例员工补一条变动履历（带编号快照，演示版里可以撤销）。返回记录的编号。
+fn add_change(
+    tx: &rusqlite::Transaction<'_>,
+    employee_id: EmployeeId,
+    seed: ChangeSeed,
+    at: &str,
+    by: &str,
+) -> Result<RecordId, StorageError> {
+    let mut change = EmploymentChange {
+        id: RecordId(0),
+        employee_id,
+        change_type: seed.kind.to_string(),
+        effective_date: seed.date,
+        before: seed.before,
+        after: seed.after,
+        before_ref: Some(seed.before_ref),
+        after_ref: Some(seed.after_ref),
+        reason: String::new(),
+        operator: by.to_string(),
+        created_at: String::new(),
+        voided: false,
+        voided_at: String::new(),
+        voided_by: String::new(),
+        void_reason: String::new(),
+    };
+    repo::records::insert_change(tx, &mut change, at)?;
+    Ok(change.id)
+}
+
 /// 往一个空库里写入全部示例数据：先预置字典，再建单位、部门、职务、职级，最后登记员工和各自的明细。
 pub fn populate(storage: &mut Storage, at: &str, by: &str) -> Result<(), StorageError> {
-    crate::seed::apply(storage, at, by)?;
+    fill(storage, at, by, false).map(|_| ())
+}
+
+/// 给已有的库补示例数据（[`populate`] 的"只加缺的"）：只加工号还不在库里的示例员工，库里已有的人、
+/// 照片、设置一律不动；示例要用的退休参数只在还没设置时填上。单位、部门、职务、职级用库里现成的
+/// （编码 `HQ` 的单位），每一样都得在职，缺了哪一样就什么都不写；库里还没有单位的空库则连组织结构一起建。
+/// **调用方负责先备份。**
+pub fn top_up(storage: &mut Storage, at: &str, by: &str) -> Result<TopUp, StorageError> {
+    fill(storage, at, by, true)
+}
+
+/// 补示例数据的结果：补了谁、填了哪些参数（给调用方打印、记日志用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopUp {
+    /// 补进去的示例员工的姓名，按示例的顺序。
+    pub added: Vec<&'static str>,
+    /// 库里原来没有、这次填上的示例参数。
+    pub filled_parameters: Vec<&'static str>,
+}
+
+/// 示例数据要用的退休参数：法定退休年龄表按现行政策填好（系统默认是空的，由使用者点
+/// 「按现行政策填入」后确认），提前 365、180、90 天提醒。
+fn sample_retirement_parameters() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "retirement.age_table",
+            retirement_rules_json(&retirement::current_policy_rules()),
+        ),
+        ("reminder.retirement_days", "365,180,90".to_string()),
+    ]
+}
+
+/// 示例员工要挂的单位、部门、职务、职级的编号：新库是刚插入的，补已有的库时按名称取库里现成的。
+struct Org {
+    unit_id: UnitId,
+    /// （名称, 编号）。
+    departments: Vec<(String, DepartmentId)>,
+    positions: Vec<(String, PositionId)>,
+    /// （编码, 编号）。
+    grades: Vec<(String, JobGradeId)>,
+}
+
+impl Org {
+    /// 在空库里建示例的单位、部门、职务、职级。
+    fn create(tx: &rusqlite::Transaction<'_>, at: &str, by: &str) -> Result<Org, StorageError> {
+        let mut company = Unit {
+            id: UnitId(0),
+            code: "HQ".to_string(),
+            name: COMPANY_NAME.to_string(),
+            short_name: COMPANY_SHORT_NAME.to_string(),
+            sort_order: 0,
+            status: ItemStatus::Active,
+        };
+        repo::org::insert_unit(tx, &mut company, at, by)?;
+        let unit_id = company.id;
+
+        let mut departments = Vec::new();
+        for (order, (code, name)) in DEPARTMENTS.iter().enumerate() {
+            let mut department = Department {
+                id: DepartmentId(0),
+                unit_id,
+                parent_id: None,
+                code: (*code).to_string(),
+                name: (*name).to_string(),
+                sort_order: order as u32,
+                status: ItemStatus::Active,
+            };
+            repo::org::insert_department(tx, &mut department, at, by)?;
+            departments.push(((*name).to_string(), department.id));
+        }
+
+        let mut positions = Vec::new();
+        for (order, (code, name)) in POSITIONS.iter().enumerate() {
+            let mut position = Position {
+                id: PositionId(0),
+                code: (*code).to_string(),
+                name: (*name).to_string(),
+                sort_order: order as u32,
+                status: ItemStatus::Active,
+            };
+            repo::org::insert_position(tx, &mut position, at, by)?;
+            positions.push(((*name).to_string(), position.id));
+        }
+
+        // 职级 R1 到 R11；R7 是管理通道，其余是通用职级
+        let mut grades = Vec::new();
+        for level in 1..=11 {
+            let mut grade = JobGrade {
+                id: JobGradeId(0),
+                code: format!("R{level}"),
+                name: format!("R{level}"),
+                track: (level == 7).then(|| codes::job_track::MANAGEMENT.to_string()),
+                sort_order: level,
+                status: ItemStatus::Active,
+            };
+            repo::org::insert_job_grade(tx, &mut grade, at, by)?;
+            grades.push((grade.code.clone(), grade.id));
+        }
+        Ok(Org {
+            unit_id,
+            departments,
+            positions,
+            grades,
+        })
+    }
+
+    /// 用库里现成的：演示版、测试用的库本来就是示例数据建的，名称都对得上。
+    /// 示例要用的每一样都得是在职的，缺了就报错（这时一个事务里什么都还没写）。
+    fn from_library(
+        tx: &rusqlite::Transaction<'_>,
+        at: &str,
+        by: &str,
+    ) -> Result<Org, StorageError> {
+        let units = repo::org::units(tx)?;
+        // 还没有单位的空库：组织结构整个建一遍。已经有别的单位的库和示例数据对不上，不补
+        let Some(unit) = units
+            .iter()
+            .find(|unit| unit.code == "HQ" && unit.status == ItemStatus::Active)
+        else {
+            return if units.is_empty() {
+                Org::create(tx, at, by)
+            } else {
+                Err(StorageError::Invalid(
+                    "库里已经有别的单位，和示例数据对不上，补不了".to_string(),
+                ))
+            };
+        };
+        let unit_id = unit.id;
+        let departments = repo::org::departments(tx, Some(unit_id))?
+            .into_iter()
+            .filter(|department| department.status == ItemStatus::Active)
+            .map(|department| (department.name, department.id))
+            .collect::<Vec<_>>();
+        let positions = repo::org::positions(tx)?
+            .into_iter()
+            .filter(|position| position.status == ItemStatus::Active)
+            .map(|position| (position.name, position.id))
+            .collect::<Vec<_>>();
+        let grades = repo::org::job_grades(tx)?
+            .into_iter()
+            .filter(|grade| grade.status == ItemStatus::Active)
+            .map(|grade| (grade.code, grade.id))
+            .collect::<Vec<_>>();
+        let org = Org {
+            unit_id,
+            departments,
+            positions,
+            grades,
+        };
+        for (_, name) in DEPARTMENTS {
+            org.ensure(&org.departments, name, "部门")?;
+        }
+        for (_, name) in POSITIONS {
+            org.ensure(&org.positions, name, "职务")?;
+        }
+        for level in 1..=11 {
+            org.ensure(&org.grades, &format!("R{level}"), "职级")?;
+        }
+        Ok(org)
+    }
+
+    fn ensure<T>(&self, items: &[(String, T)], key: &str, what: &str) -> Result<(), StorageError> {
+        if items.iter().any(|(found, _)| found == key) {
+            return Ok(());
+        }
+        Err(StorageError::Invalid(format!(
+            "库里没有在职的{what}「{key}」，补不了示例数据"
+        )))
+    }
+
+    fn lookup<T: Copy>(&self, items: &[(String, T)], key: &str, what: &str) -> T {
+        items
+            .iter()
+            .find(|(found, _)| found == key)
+            .map(|(_, id)| *id)
+            .unwrap_or_else(|| panic!("示例数据的{what}都在：{key}"))
+    }
+
+    fn department(&self, name: &str) -> DepartmentId {
+        self.lookup(&self.departments, name, "部门")
+    }
+
+    fn position(&self, name: &str) -> PositionId {
+        self.lookup(&self.positions, name, "职务")
+    }
+
+    fn grade(&self, code: &str) -> JobGradeId {
+        self.lookup(&self.grades, code, "职级")
+    }
+}
+
+/// `only_missing` 为假时往空库里写全部示例数据；为真时只补库里没有的（见 [`top_up`]）。
+fn fill(
+    storage: &mut Storage,
+    at: &str,
+    by: &str,
+    only_missing: bool,
+) -> Result<TopUp, StorageError> {
+    if !only_missing {
+        crate::seed::apply(storage, at, by)?;
+    }
     let tx = storage.transaction()?;
 
-    let mut company = Unit {
-        id: UnitId(0),
-        code: "HQ".to_string(),
-        name: COMPANY_NAME.to_string(),
-        short_name: COMPANY_SHORT_NAME.to_string(),
-        sort_order: 0,
-        status: ItemStatus::Active,
+    let org = if only_missing {
+        Org::from_library(&tx, at, by)?
+    } else {
+        Org::create(&tx, at, by)?
     };
-    repo::org::insert_unit(&tx, &mut company, at, by)?;
-    let unit_id = company.id;
-
-    let mut department_ids = Vec::new();
-    for (order, (code, name)) in DEPARTMENTS.iter().enumerate() {
-        let mut department = Department {
-            id: hr_domain::model::DepartmentId(0),
-            unit_id,
-            parent_id: None,
-            code: (*code).to_string(),
-            name: (*name).to_string(),
-            sort_order: order as u32,
-            status: ItemStatus::Active,
-        };
-        repo::org::insert_department(&tx, &mut department, at, by)?;
-        department_ids.push(department.id);
-    }
-    let department_id = |name: &str| {
-        department_ids[DEPARTMENTS
-            .iter()
-            .position(|(_, found)| *found == name)
-            .expect("示例数据的部门都在清单里")]
+    // 补已有的库时，工号已经被占用（包括已作废的）的示例员工不再登记
+    let taken: Vec<String> = if only_missing {
+        repo::employee::employees(
+            &tx,
+            &EmployeeQuery {
+                include_voided: true,
+                ..EmployeeQuery::default()
+            },
+        )?
+        .into_iter()
+        .map(|employee| employee.input.employee_no)
+        .collect()
+    } else {
+        Vec::new()
     };
 
-    let mut position_ids = Vec::new();
-    for (order, (code, name)) in POSITIONS.iter().enumerate() {
-        let mut position = Position {
-            id: hr_domain::model::PositionId(0),
-            code: (*code).to_string(),
-            name: (*name).to_string(),
-            sort_order: order as u32,
-            status: ItemStatus::Active,
-        };
-        repo::org::insert_position(&tx, &mut position, at, by)?;
-        position_ids.push(position.id);
-    }
-    let position_id = |name: &str| {
-        position_ids[POSITIONS
-            .iter()
-            .position(|(_, found)| *found == name)
-            .expect("示例数据的职务都在清单里")]
-    };
-
-    // 职级 R1 到 R11；R7 是管理通道，其余是通用职级
-    let mut grade_ids = Vec::new();
-    for level in 1..=11 {
-        let mut grade = JobGrade {
-            id: hr_domain::model::JobGradeId(0),
-            code: format!("R{level}"),
-            name: format!("R{level}"),
-            track: (level == 7).then(|| codes::job_track::MANAGEMENT.to_string()),
-            sort_order: level,
-            status: ItemStatus::Active,
-        };
-        repo::org::insert_job_grade(&tx, &mut grade, at, by)?;
-        grade_ids.push(grade.id);
-    }
-    let grade_id = |code: &str| {
-        grade_ids[code
-            .trim_start_matches('R')
-            .parse::<usize>()
-            .expect("示例数据的职级是 R 加数字")
-            - 1]
-    };
-
-    for seed in SEEDS {
+    let mut added = Vec::new();
+    for (seed, after) in everyone() {
+        if taken.iter().any(|no| no == seed.no) {
+            continue;
+        }
         let joined = day(seed.joined);
         let joined_year = joined.year();
+        // 复职的人：进入本公司时间是复职的日期，部门是复职后的部门；最初入职的日期单独记着
+        let rehired = match after {
+            Some(SeedAfter::Rehired(_, again, department)) => Some((day(again), *department)),
+            _ => None,
+        };
+        let company_entry_date = rehired.map_or(joined, |(again, _)| again);
+        let status = status_of(after);
+        // 办了弹性提前的人：退休年龄类别和计划退休日期记在档案上
+        let plan = match after {
+            Some(SeedAfter::RetirementPlan(category, planned, confirmed, note)) => {
+                Some((*category, day(planned), day(confirmed), *note))
+            }
+            _ => None,
+        };
         let mut employee = Employee::new(EmployeeInput {
             employee_no: seed.no.to_string(),
-            unit_id: Some(unit_id),
+            unit_id: Some(org.unit_id),
             name: seed.name.to_string(),
             gender: Some(seed.gender.to_string()),
             ethnicity: Some("ethnic_01".to_string()),
@@ -462,20 +1324,29 @@ pub fn populate(storage: &mut Storage, at: &str, by: &str) -> Result<(), Storage
             political_status: Some(seed.political_status.to_string()),
             work_start_date: YearMonth::parse(seed.work_start),
             group_entry_date: YearMonth::parse(seed.system_start),
-            company_entry_date: Some(joined),
-            department_id: Some(department_id(seed.department)),
-            position_id: Some(position_id(seed.post)),
-            job_grade_id: Some(grade_id(seed.grade)),
+            first_entry_date: Some(joined),
+            company_entry_date: Some(company_entry_date),
+            department_id: Some(rehired.map_or_else(
+                || org.department(seed.department),
+                |(_, department)| org.department(department),
+            )),
+            position_id: Some(org.position(seed.post)),
+            job_grade_id: Some(org.grade(seed.grade)),
             category_code: Some(seed.category.to_string()),
-            employment_status: codes::status::ON_DUTY.to_string(),
+            employment_status: status.to_string(),
             address: seed.address.to_string(),
             emergency_contact_name: "李某某".to_string(),
             emergency_contact_relationship: Some("spouse".to_string()),
             emergency_contact_phone: format!("138{:08}", seed.id_tail),
             remark: String::new(),
+            retirement_category: category_of(after).map(str::to_string),
+            planned_retire_date: plan.map(|(_, planned, _, _)| planned),
+            retire_plan_confirmed_on: plan.map(|(_, _, confirmed, _)| confirmed),
+            retire_plan_note: plan.map_or_else(String::new, |(_, _, _, note)| note.to_string()),
         });
         repo::employee::insert_employee(&tx, &mut employee, at, by)?;
         let id = employee.id;
+        added.push(seed.name);
 
         // 合同：固定期限写到到期日为止，无固定期限没有终止日，没登记的就不建
         let end_date = match seed.contract {
@@ -493,7 +1364,7 @@ pub fn populate(storage: &mut Storage, at: &str, by: &str) -> Result<(), Storage
                 } else {
                     codes::contract_type::OPEN_ENDED.to_string()
                 },
-                start_date: joined,
+                start_date: company_entry_date,
                 end_date,
                 voided: false,
             };
@@ -557,9 +1428,15 @@ pub fn populate(storage: &mut Storage, at: &str, by: &str) -> Result<(), Storage
                 employment_status: Some("在岗".to_string()),
                 ..ChangeFields::default()
             },
+            before_ref: None,
+            after_ref: None,
             reason: String::new(),
             operator: by.to_string(),
             created_at: String::new(),
+            voided: false,
+            voided_at: String::new(),
+            voided_by: String::new(),
+            void_reason: String::new(),
         };
         repo::records::insert_change(&tx, &mut onboard, at)?;
         if let Some((date, from_post)) = seed.promotion {
@@ -576,26 +1453,227 @@ pub fn populate(storage: &mut Storage, at: &str, by: &str) -> Result<(), Storage
                     position: Some(seed.post.to_string()),
                     ..ChangeFields::default()
                 },
+                before_ref: None,
+                after_ref: None,
                 reason: "工作需要".to_string(),
                 operator: by.to_string(),
                 created_at: String::new(),
+                voided: false,
+                voided_at: String::new(),
+                voided_by: String::new(),
+                void_reason: String::new(),
             };
             repo::records::insert_change(&tx, &mut change, at)?;
         }
+
+        // 入职之后的经历（退休、离职、复职、已作废）。这几条履历带编号快照，演示版里可以撤销。
+        let position_ref = employee.input.position_id.map(|found| found.0);
+        let grade_ref = employee.input.job_grade_id.map(|found| found.0);
+        let category_ref = employee.input.category_code.clone();
+        let snapshot = |status: &str, department: Option<DepartmentId>, entry: Date| ChangeRef {
+            department_id: department.map(|found| found.0),
+            position_id: position_ref,
+            job_grade_id: grade_ref,
+            category_code: category_ref.clone(),
+            employment_status: status.to_string(),
+            company_entry_date: Some(hr_domain::dates::format_day(entry)),
+        };
+        let first_department = org.department(seed.department);
+        let fields = |status: &str, department: Option<DepartmentId>| ChangeFields {
+            department: department.map(|_| seed.department.to_string()),
+            employment_status: Some(status.to_string()),
+            company_entry_date: Some(hr_domain::dates::format_day(joined)),
+            ..ChangeFields::default()
+        };
+        match after {
+            None => {}
+            Some(SeedAfter::Voided) => {
+                repo::employee::void_employee(&tx, id, at, by)?;
+            }
+            Some(SeedAfter::Retired(date)) => {
+                // 退休前有一次办错的待岗，当天发现、撤销了
+                let wrong = day("2025-11-03");
+                let standby = add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::STANDBY,
+                        date: wrong,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("待岗", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(codes::status::STANDBY, Some(first_department), joined),
+                    },
+                    at,
+                    by,
+                )?;
+                repo::records::void_change(
+                    &tx,
+                    standby,
+                    "办错了：把别人办成了待岗，当天发现",
+                    at,
+                    by,
+                )?;
+                let date = day(date);
+                add_departure(&tx, id, date, codes::departure_reason::RETIRE, at, by)?;
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::RETIRE,
+                        date,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("退休", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(codes::status::RETIRED, Some(first_department), joined),
+                    },
+                    at,
+                    by,
+                )?;
+            }
+            Some(SeedAfter::Left(date)) => {
+                let date = day(date);
+                add_departure(&tx, id, date, "resign", at, by)?;
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::LEAVE,
+                        date,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("离职", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(codes::status::LEFT, Some(first_department), joined),
+                    },
+                    at,
+                    by,
+                )?;
+            }
+            Some(SeedAfter::Rehired(left, again, _)) => {
+                let (left, again) = (day(left), day(again));
+                let now_department = employee.input.department_id;
+                add_departure(&tx, id, left, "resign", at, by)?;
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::LEAVE,
+                        date: left,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("离职", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(codes::status::LEFT, Some(first_department), joined),
+                    },
+                    at,
+                    by,
+                )?;
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::REHIRE,
+                        date: again,
+                        before: ChangeFields {
+                            company_entry_date: Some(hr_domain::dates::format_day(joined)),
+                            ..fields("离职", Some(first_department))
+                        },
+                        after: ChangeFields {
+                            company_entry_date: Some(hr_domain::dates::format_day(again)),
+                            ..fields("在岗", now_department)
+                        },
+                        before_ref: snapshot(codes::status::LEFT, Some(first_department), joined),
+                        after_ref: snapshot(codes::status::ON_DUTY, now_department, again),
+                    },
+                    at,
+                    by,
+                )?;
+            }
+            // 退休计划、退休年龄类别记在档案上，不产生履历
+            Some(SeedAfter::RetirementPlan(..)) | Some(SeedAfter::RetirementCategory(_)) => {}
+            Some(SeedAfter::EarlyRetired(since, _)) => {
+                // 内退：状态是内退，留一条带编号快照的履历（演示版里可以撤销）和一条内退记录。
+                // 内退生活费不填：税前税后的口径使用者还没定
+                let since = day(since);
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::EARLY_RETIRE,
+                        date: since,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("内退", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(
+                            codes::status::EARLY_RETIRED,
+                            Some(first_department),
+                            joined,
+                        ),
+                    },
+                    at,
+                    by,
+                )?;
+                let mut early = EarlyRetirement {
+                    id: RecordId(0),
+                    employee_id: id,
+                    start_date: since,
+                    allowance_before_tax_cents: None,
+                    allowance_after_tax_cents: None,
+                    voided: false,
+                };
+                repo::records::insert_early_retirement(&tx, &mut early, at, by)?;
+            }
+        }
     }
 
-    repo::system::set_parameter(&tx, "company.name", COMPANY_NAME, None, "示例数据", at, by)?;
-    repo::system::set_parameter(
-        &tx,
-        "company.short_name",
-        COMPANY_SHORT_NAME,
-        None,
-        "示例数据",
-        at,
-        by,
-    )?;
+    let mut filled_parameters = Vec::new();
+    if only_missing {
+        // 补已有的库：示例要用的参数只在还没设置时填上；已经有的（包括使用者改过、清空的）不动
+        for (key, value) in sample_retirement_parameters() {
+            if repo::system::parameter(&tx, key)?.is_none() {
+                repo::system::set_parameter(&tx, key, &value, None, "示例数据", at, by)?;
+                filled_parameters.push(key);
+            }
+        }
+    } else {
+        repo::system::set_parameter(&tx, "company.name", COMPANY_NAME, None, "示例数据", at, by)?;
+        repo::system::set_parameter(
+            &tx,
+            "company.short_name",
+            COMPANY_SHORT_NAME,
+            None,
+            "示例数据",
+            at,
+            by,
+        )?;
+        for (key, value) in sample_retirement_parameters() {
+            repo::system::set_parameter(&tx, key, &value, None, "示例数据", at, by)?;
+        }
+    }
     tx.commit()?;
-    Ok(())
+    Ok(TopUp {
+        added,
+        filled_parameters,
+    })
 }
 
 // ---- 编造的导入测试文件 -------------------------------------------------

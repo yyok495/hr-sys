@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use hr_domain::civil::Date;
+use hr_domain::dates::YearMonth;
 use hr_domain::mask::MaskRules;
 use hr_domain::model::codes;
 use hr_domain::model::{
@@ -40,7 +41,9 @@ pub struct Startup {
 }
 
 impl Startup {
-    /// 启动后应该让使用者知道的事，一条一句：数据换到了备用位置、启动备份没做成、结构升级了。
+    /// 启动后应该让使用者知道的事，一条一句：数据换到了备用位置、结构升级了（升级前做了备份）。
+    ///
+    /// 平时启动不再自动备份（备份改成了退出时先问、同意再做），所以这里没有"已自动备份"的通知。
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         if self.location.fell_back {
@@ -48,9 +51,6 @@ impl Startup {
                 "程序旁边的位置写不进去，数据改放在：{}",
                 self.location.dir.display()
             ));
-        }
-        if let Some(backup) = &self.report.backup {
-            notices.push(format!("启动时已自动备份数据：{}", backup.display()));
         }
         if !self.report.migrated.is_empty() {
             notices.push(format!(
@@ -62,6 +62,9 @@ impl Startup {
                     .collect::<Vec<_>>()
                     .join("、")
             ));
+            if let Some(backup) = &self.report.backup {
+                notices.push(format!("更新之前的数据已自动备份：{}", backup.display()));
+            }
         }
         notices.extend(self.report.warnings.iter().cloned());
         notices
@@ -96,6 +99,10 @@ pub(crate) struct Context {
     pub qualification_days: Vec<i64>,
     pub retirement_days: Vec<i64>,
     pub retirement_rules: Vec<RetirementRule>,
+    /// 延迟退休政策的起始年月。
+    pub policy_start: YearMonth,
+    /// 内退名册"距离退休时间"按改革前的法定年龄算。
+    pub retirement_age_original: bool,
     pub transitions: TransitionTable,
     pub company: String,
     pub company_short: String,
@@ -328,6 +335,10 @@ impl Context {
         let qualification_days = params::parse_integer_list(&value("reminder.qualification_days"))?;
         let retirement_days = params::parse_integer_list(&value("reminder.retirement_days"))?;
         let retirement_rules = params::parse_retirement_rules(&value("retirement.age_table"));
+        // 写错的值在校验时就被拦下了，走到这里的一定是默认值或合法值；万一是脏数据按默认值算
+        let policy_start = hr_domain::dates::YearMonth::parse(&value("retirement.policy_start"))
+            .unwrap_or(hr_domain::retirement::CURRENT_POLICY_START);
+        let retirement_age_original = value("roster.retirement_age_basis") == "original";
         let transitions = params::parse_transitions(&value("status_flow.transitions"));
         let company = value("company.name");
         let company_short = value("company.short_name");
@@ -340,6 +351,8 @@ impl Context {
             qualification_days,
             retirement_days,
             retirement_rules,
+            policy_start,
+            retirement_age_original,
             transitions,
             company,
             company_short,
@@ -398,6 +411,8 @@ impl HrService {
         let operator = operator.into();
         let (mut storage, report) = Storage::open(&options)?;
         crate::seed::apply(&mut storage, &at, &operator)?;
+        // 程序后来新增的预置取值（新状态、新变动类型）按编码补齐；库里已有的不动
+        crate::seed::top_up(&mut storage, &at, &operator)?;
         // 上个月的月末人数还没有快照时补一份；补不成不影响使用
         let _ = crate::system::snapshot_last_month(&mut storage, &at, hr_domain::clock::today());
         Ok((
@@ -421,6 +436,39 @@ impl HrService {
         crate::sample::populate(&mut storage, "2026-12-01 09:00:00", "示例用户")?;
         drop(storage);
         Ok((service, report))
+    }
+
+    /// 给已有的数据补示例数据里还没有的人（演示版、测试用的库要加人时用）：先把现在的数据备份一份
+    /// （放在备份目录，`before-import-` 开头，导入、恢复之前做的那一种），再按工号把缺的示例员工
+    /// 补进去，最后在操作日志里记一笔。库里已有的人、照片、设置一律不动，见 [`crate::sample::top_up`]。
+    /// 返回补了谁、填了哪些参数，和备份文件的位置。
+    pub fn top_up_sample(&self) -> Result<(crate::sample::TopUp, PathBuf), AppError> {
+        let backup_dir = self.backup_directory()?;
+        let (result, backup) = {
+            let mut storage = self.lock_storage()?;
+            let at = hr_domain::clock::now_text();
+            let backup =
+                storage.backup_as(&backup_dir, hr_storage::backup::PREFIX_BEFORE_IMPORT, &at)?;
+            let result = crate::sample::top_up(&mut storage, &at, &self.operator)?;
+            (result, backup)
+        };
+        if !result.added.is_empty() {
+            self.transaction(|tx| {
+                self.audit(
+                    tx,
+                    codes::audit::IMPORT,
+                    codes::entity::EMPLOYEE,
+                    "",
+                    format!(
+                        "补入示例员工 {} 人：{}",
+                        result.added.len(),
+                        result.added.join("、")
+                    ),
+                    "",
+                )
+            })?;
+        }
+        Ok((result, backup))
     }
 
     /// 启动程序时打开数据：数据目录按 `hr-storage` 的规则决定（环境变量 → 程序旁的 `data`
@@ -539,6 +587,7 @@ pub fn describe_change(before: &ChangeFields, after: &ChangeFields) -> String {
         ("job_grade", "职级"),
         ("category", "类别"),
         ("employment_status", "状态"),
+        ("company_entry_date", "进入本公司时间"),
     ];
     let mut parts = Vec::new();
     for (key, label) in labels {
@@ -560,6 +609,7 @@ fn field_of<'a>(fields: &'a ChangeFields, key: &str) -> Option<&'a str> {
         "job_grade" => fields.job_grade.as_deref(),
         "category" => fields.category.as_deref(),
         "employment_status" => fields.employment_status.as_deref(),
+        "company_entry_date" => fields.company_entry_date.as_deref(),
         _ => None,
     }
 }
@@ -572,10 +622,12 @@ pub struct EmployeeFilter {
     pub category: Option<String>,
     /// 姓名、工号或身份证号的关键字，按"包含"匹配，不区分大小写。
     pub keyword: String,
+    /// 把已经作废的档案也列出来（撤销作废要从这里找到它）。默认不列。
+    pub include_voided: bool,
 }
 
 impl EmployeeFilter {
-    /// 是否没有任何条件。
+    /// 是否没有任何条件（"显示已作废"是放宽范围，不算条件）。
     pub fn is_empty(&self) -> bool {
         self.department.is_none()
             && self.status.is_none()
@@ -583,9 +635,9 @@ impl EmployeeFilter {
             && self.keyword.trim().is_empty()
     }
 
-    /// 这一行是否满足筛选条件。
+    /// 这一行是否满足部门、状态、类别三项。关键字不在这一步筛：行数据里只有掩码的身份证号，
+    /// 关键字（含身份证号）在取数时按 [`keyword_hits`] 匹配过了。
     pub fn matches(&self, row: &crate::model::EmployeeRow) -> bool {
-        let keyword = self.keyword.trim().to_lowercase();
         self.department
             .as_deref()
             .is_none_or(|value| value == row.department)
@@ -597,10 +649,16 @@ impl EmployeeFilter {
                 .category
                 .as_deref()
                 .is_none_or(|value| value == row.category)
-            && (keyword.is_empty()
-                || row.name.to_lowercase().contains(&keyword)
-                || row.employee_no.to_lowercase().contains(&keyword))
     }
+}
+
+/// 关键字是否命中这个人的姓名、工号或身份证号（按"包含"匹配，不区分大小写）。空关键字都算命中。
+pub(crate) fn keyword_hits(keyword: &str, name: &str, employee_no: &str, id_number: &str) -> bool {
+    let keyword = keyword.trim().to_lowercase();
+    keyword.is_empty()
+        || name.to_lowercase().contains(&keyword)
+        || employee_no.to_lowercase().contains(&keyword)
+        || id_number.to_lowercase().contains(&keyword)
 }
 
 /// 员工的从表在一次详情查询里一次取齐。
@@ -608,24 +666,36 @@ pub(crate) struct Records {
     pub contracts: Vec<Contract>,
     pub education: Vec<Education>,
     pub qualifications: Vec<Qualification>,
+    /// 全部变动履历（含已撤销的），按生效日期排列。
     pub changes: Vec<EmploymentChange>,
     pub assessments: Vec<hr_domain::model::Assessment>,
+    /// 现行一段的离职记录（日期最新的一条）。
     pub departure: Option<hr_domain::model::Departure>,
+    /// 复职前各段的离职记录，日期新的在前。
+    pub past_departures: Vec<hr_domain::model::Departure>,
+    /// 现行一段的内退记录。
     pub early_retirement: Option<EarlyRetirement>,
 }
 
 impl Records {
+    /// `departed`：这个人现在是离职、退休状态。是的话日期最新的一条离职记录是"现行一段"的；
+    /// 复职回在岗的人没有现行的离职记录，历次离职都算历史。
     pub(crate) fn load(
         conn: &rusqlite::Connection,
         id: hr_domain::model::EmployeeId,
+        departed: bool,
     ) -> Result<Self, AppError> {
+        let mut live = repo::records::live_departures(conn, id)?;
+        let departure = departed.then(|| live.pop()).flatten();
+        live.reverse();
         Ok(Self {
             contracts: repo::records::contracts(conn, id, false)?,
             education: repo::records::educations(conn, id, false)?,
             qualifications: repo::records::qualifications(conn, id, false)?,
             changes: repo::records::changes(conn, id)?,
             assessments: repo::records::assessments(conn, id, false)?,
-            departure: repo::records::departure(conn, id, false)?,
+            departure,
+            past_departures: live,
             early_retirement: repo::records::early_retirement(conn, id, false)?,
         })
     }

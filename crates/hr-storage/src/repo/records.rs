@@ -1,9 +1,13 @@
 //! 员工的从表：劳动合同、教育背景、职称与资格、年度考核、变动履历、离职、内退。
+//!
+//! 离职、内退记录可以有多段（复职后再次离职、内退会有第二条）：日期最新的一条是现行的，
+//! 有效的记录里同一个日期只能有一条。变动履历只增不改，办错了用"撤销"打标记。
 
+use hr_domain::civil::Date;
 use hr_domain::dates;
 use hr_domain::model::{
-    Assessment, ChangeFields, Contract, Departure, EarlyRetirement, Education, EmployeeId,
-    EmploymentChange, Qualification, RecordId,
+    Assessment, ChangeFields, ChangeRef, Contract, Departure, EarlyRetirement, Education,
+    EmployeeId, EmploymentChange, Qualification, RecordId,
 };
 use rusqlite::{Connection, Row, params};
 
@@ -431,7 +435,8 @@ pub fn void_assessment(
 
 // ---------- 变动履历 ----------
 
-const CHANGE_COLUMNS: &str = "id, employee_id, change_type, effective_date, before_json, after_json, reason, operator, created_at";
+const CHANGE_COLUMNS: &str = "id, employee_id, change_type, effective_date, before_json, after_json, reason, operator, created_at,
+       voided, voided_at, voided_by, void_reason, before_ref, after_ref";
 
 fn change_row(row: &Row<'_>) -> rusqlite::Result<EmploymentChange> {
     Ok(EmploymentChange {
@@ -444,6 +449,12 @@ fn change_row(row: &Row<'_>) -> rusqlite::Result<EmploymentChange> {
         reason: row.get("reason")?,
         operator: row.get("operator")?,
         created_at: row.get("created_at")?,
+        voided: flag(row.get("voided")?),
+        voided_at: row.get("voided_at")?,
+        voided_by: row.get("voided_by")?,
+        void_reason: row.get("void_reason")?,
+        before_ref: read_ref(row, "before_ref")?,
+        after_ref: read_ref(row, "after_ref")?,
     })
 }
 
@@ -458,7 +469,31 @@ fn read_fields(row: &Row<'_>, column: &str) -> rusqlite::Result<ChangeFields> {
     })
 }
 
-/// 某人的变动履历，按生效日期排列。
+/// 变动前后的编号快照；空文本（升级前登记的履历）是 `None`。
+fn read_ref(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<ChangeRef>> {
+    let text: String = row.get(column)?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    from_json(&text, "变动履历的编号快照")
+        .map(Some)
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(
+                usize::MAX,
+                rusqlite::types::Type::Text,
+                Box::new(err),
+            )
+        })
+}
+
+fn ref_text(snapshot: &Option<ChangeRef>) -> Result<String, StorageError> {
+    match snapshot {
+        Some(snapshot) => to_json(snapshot, "变动履历的编号快照"),
+        None => Ok(String::new()),
+    }
+}
+
+/// 某人的变动履历（含已撤销的），按生效日期排列。
 pub fn changes(
     conn: &Connection,
     employee_id: EmployeeId,
@@ -474,7 +509,17 @@ pub fn changes(
     )
 }
 
-/// 记一条变动履历，编号回填到 `change.id`。履历只增不改。
+/// 按编号取一条变动履历；不存在时是 `None`。
+pub fn change(conn: &Connection, id: RecordId) -> Result<Option<EmploymentChange>, StorageError> {
+    query_one(
+        conn,
+        &format!("SELECT {CHANGE_COLUMNS} FROM employment_change WHERE id = ?1"),
+        [id.0],
+        change_row,
+    )
+}
+
+/// 记一条变动履历，编号回填到 `change.id`。内容登记之后不再改写，只有"撤销"会打标记。
 pub fn insert_change(
     conn: &Connection,
     change: &mut EmploymentChange,
@@ -482,8 +527,8 @@ pub fn insert_change(
 ) -> Result<(), StorageError> {
     conn.execute(
         "INSERT INTO employment_change (employee_id, change_type, effective_date, before_json, after_json,
-                                        reason, operator, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                        reason, operator, created_at, before_ref, after_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             change.employee_id.0,
             change.change_type,
@@ -492,11 +537,49 @@ pub fn insert_change(
             to_json(&change.after, "变动履历")?,
             change.reason,
             change.operator,
-            at
+            at,
+            ref_text(&change.before_ref)?,
+            ref_text(&change.after_ref)?,
         ],
     )?;
     change.id = RecordId(conn.last_insert_rowid());
     Ok(())
+}
+
+/// 撤销一条变动履历：只打标记、记下谁在什么时候为什么撤销，内容本身留着。
+pub fn void_change(
+    conn: &Connection,
+    id: RecordId,
+    reason: &str,
+    at: &str,
+    by: &str,
+) -> Result<(), StorageError> {
+    let updated = conn.execute(
+        "UPDATE employment_change SET voided = 1, voided_at = ?2, voided_by = ?3, void_reason = ?4
+         WHERE id = ?1 AND voided = 0",
+        params![id.0, at, by, reason],
+    )?;
+    ensure_affected(updated, "变动履历")
+}
+
+/// 某人历次复职的生效日期（没撤销的"复职"履历），按日期排列。算某个月月末在不在职时用。
+pub fn rehire_dates(conn: &Connection, employee_id: EmployeeId) -> Result<Vec<Date>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT effective_date FROM employment_change
+          WHERE employee_id = ?1 AND change_type = ?2 AND voided = 0
+          ORDER BY effective_date, id",
+    )?;
+    let rows = stmt.query_map(
+        params![employee_id.0, hr_domain::model::codes::change_type::REHIRE],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    let mut dates = Vec::new();
+    for row in rows {
+        if let Some(date) = day(row?) {
+            dates.push(date);
+        }
+    }
+    Ok(dates)
 }
 
 // ---------- 离职 ----------
@@ -516,7 +599,8 @@ fn departure_row(row: &Row<'_>) -> rusqlite::Result<Departure> {
     })
 }
 
-/// 某人的离职记录；没登记过时是 `None`。
+/// 某人现行的离职记录：有效的里面日期最新的一条；没有有效的而要看作废的时，取最近登记的那条作废记录
+/// （编号最大）。复职后再次离职会有第二条，这里给的是最新一段的离职。
 pub fn departure(
     conn: &Connection,
     employee_id: EmployeeId,
@@ -531,14 +615,51 @@ pub fn departure(
         conn,
         &format!(
             "SELECT {DEPARTURE_COLUMNS} FROM departure WHERE employee_id = ?1{voided_clause}
-             ORDER BY voided, id DESC LIMIT 1"
+             ORDER BY voided,
+                      CASE WHEN voided = 0 THEN leave_date ELSE '' END DESC,
+                      id DESC
+             LIMIT 1"
         ),
         [employee_id.0],
         departure_row,
     )
 }
 
-/// 新增一条离职记录，编号回填到 `record.id`。
+/// 某人全部有效的离职记录，按离职日期排列（复职过的人会有多条）。
+pub fn live_departures(
+    conn: &Connection,
+    employee_id: EmployeeId,
+) -> Result<Vec<Departure>, StorageError> {
+    query(
+        conn,
+        &format!(
+            "SELECT {DEPARTURE_COLUMNS} FROM departure
+              WHERE employee_id = ?1 AND voided = 0
+              ORDER BY leave_date, id"
+        ),
+        [employee_id.0],
+        departure_row,
+    )
+}
+
+/// 某人有效的离职记录里有没有离职日期正好是 `leave_date` 的一条。
+pub fn live_departure_on(
+    conn: &Connection,
+    employee_id: EmployeeId,
+    leave_date: Date,
+) -> Result<Option<Departure>, StorageError> {
+    query_one(
+        conn,
+        &format!(
+            "SELECT {DEPARTURE_COLUMNS} FROM departure
+              WHERE employee_id = ?1 AND voided = 0 AND leave_date = ?2"
+        ),
+        params![employee_id.0, dates::format_day(leave_date)],
+        departure_row,
+    )
+}
+
+/// 新增一条离职记录，编号回填到 `record.id`。同一个人同一个离职日期只能有一条有效的。
 pub fn insert_departure(
     conn: &Connection,
     record: &mut Departure,
@@ -615,7 +736,8 @@ fn early_row(row: &Row<'_>) -> rusqlite::Result<EarlyRetirement> {
     })
 }
 
-/// 某人的内退记录；没登记过时是 `None`。
+/// 某人现行的内退记录：有效的里面开始日期最新的一条；没有有效的而要看作废的时，取最近登记的那条作废记录
+/// （编号最大）。
 pub fn early_retirement(
     conn: &Connection,
     employee_id: EmployeeId,
@@ -630,14 +752,34 @@ pub fn early_retirement(
         conn,
         &format!(
             "SELECT {EARLY_COLUMNS} FROM early_retirement WHERE employee_id = ?1{voided_clause}
-             ORDER BY voided, id DESC LIMIT 1"
+             ORDER BY voided,
+                      CASE WHEN voided = 0 THEN start_date ELSE '' END DESC,
+                      id DESC
+             LIMIT 1"
         ),
         [employee_id.0],
         early_row,
     )
 }
 
-/// 新增内退记录，编号回填到 `record.id`。
+/// 某人有效的内退记录里开始日期正好是 `start_date` 的那一条。
+pub fn live_early_retirement_on(
+    conn: &Connection,
+    employee_id: EmployeeId,
+    start_date: Date,
+) -> Result<Option<EarlyRetirement>, StorageError> {
+    query_one(
+        conn,
+        &format!(
+            "SELECT {EARLY_COLUMNS} FROM early_retirement
+              WHERE employee_id = ?1 AND voided = 0 AND start_date = ?2"
+        ),
+        params![employee_id.0, dates::format_day(start_date)],
+        early_row,
+    )
+}
+
+/// 新增内退记录，编号回填到 `record.id`。同一个人同一个开始日期只能有一条有效的。
 pub fn insert_early_retirement(
     conn: &Connection,
     record: &mut EarlyRetirement,

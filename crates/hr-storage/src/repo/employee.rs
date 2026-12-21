@@ -16,7 +16,8 @@ const COLUMNS: &str =
        id_number, political_status, work_start_date, group_entry_date, company_entry_date,
        department_id, position_id, job_grade_id, category_code, employment_status, address,
        emergency_contact_name, emergency_contact_relationship, emergency_contact_phone, remark,
-       voided, created_at, updated_at, updated_by";
+       first_entry_date, retirement_category, planned_retire_date, retire_plan_confirmed_on,
+       retire_plan_note, voided, created_at, updated_at, updated_by";
 
 /// 员工列表的筛选条件。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,6 +61,11 @@ fn employee_row(row: &Row<'_>) -> rusqlite::Result<Employee> {
             emergency_contact_relationship: row.get("emergency_contact_relationship")?,
             emergency_contact_phone: row.get("emergency_contact_phone")?,
             remark: row.get("remark")?,
+            first_entry_date: day(row.get("first_entry_date")?),
+            retirement_category: row.get("retirement_category")?,
+            planned_retire_date: day(row.get("planned_retire_date")?),
+            retire_plan_confirmed_on: day(row.get("retire_plan_confirmed_on")?),
+            retire_plan_note: row.get("retire_plan_note")?,
         },
         voided: flag(row.get("voided")?),
         created_at: row.get("created_at")?,
@@ -174,9 +180,11 @@ pub fn insert_employee(
                                company_entry_date, department_id, position_id, job_grade_id, category_code,
                                employment_status, address, emergency_contact_name,
                                emergency_contact_relationship, emergency_contact_phone, remark,
+                               first_entry_date, retirement_category, planned_retire_date,
+                               retire_plan_confirmed_on, retire_plan_note,
                                voided, created_at, updated_at, created_by, updated_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                 ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25, ?26, ?26)",
+                 ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?30, ?31, ?31)",
         params![
             employee.input.employee_no,
             employee.input.unit_id.map(|id| id.0),
@@ -201,6 +209,11 @@ pub fn insert_employee(
             employee.input.emergency_contact_relationship,
             employee.input.emergency_contact_phone,
             employee.input.remark,
+            day_text(employee.input.first_entry_date),
+            employee.input.retirement_category,
+            day_text(employee.input.planned_retire_date),
+            day_text(employee.input.retire_plan_confirmed_on),
+            employee.input.retire_plan_note,
             employee.voided,
             at,
             by
@@ -224,8 +237,10 @@ pub fn update_employee(
                 company_entry_date = ?14, department_id = ?15, position_id = ?16,
                 job_grade_id = ?17, category_code = ?18, employment_status = ?19, address = ?20,
                 emergency_contact_name = ?21, emergency_contact_relationship = ?22,
-                emergency_contact_phone = ?23, remark = ?24, voided = ?25,
-                updated_at = ?26, updated_by = ?27
+                emergency_contact_phone = ?23, remark = ?24, first_entry_date = ?25,
+                retirement_category = ?26, planned_retire_date = ?27,
+                retire_plan_confirmed_on = ?28, retire_plan_note = ?29, voided = ?30,
+                updated_at = ?31, updated_by = ?32
          WHERE id = ?1",
         params![
             employee.id.0,
@@ -252,6 +267,11 @@ pub fn update_employee(
             employee.input.emergency_contact_relationship,
             employee.input.emergency_contact_phone,
             employee.input.remark,
+            day_text(employee.input.first_entry_date),
+            employee.input.retirement_category,
+            day_text(employee.input.planned_retire_date),
+            day_text(employee.input.retire_plan_confirmed_on),
+            employee.input.retire_plan_note,
             employee.voided,
             at,
             by
@@ -272,4 +292,110 @@ pub fn void_employee(
         params![id.0, at, by],
     )?;
     ensure_affected(updated, "员工")
+}
+
+/// 撤销作废：档案重新出现在各处列表中。名下的合同、履历等记录一直都在，不用另外恢复。
+/// 工号、身份证号能不能要回来由调用方先查（没有作废的人已经占用了就不能撤销）。
+pub fn unvoid_employee(
+    conn: &Connection,
+    id: EmployeeId,
+    at: &str,
+    by: &str,
+) -> Result<(), StorageError> {
+    let updated = conn.execute(
+        "UPDATE employee SET voided = 0, updated_at = ?2, updated_by = ?3 WHERE id = ?1 AND voided = 1",
+        params![id.0, at, by],
+    )?;
+    ensure_affected(updated, "员工")
+}
+
+/// 一名员工的现行照片：压缩后的原图和列表用的缩略图，都是图片文件字节。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmployeePhoto {
+    pub employee_id: EmployeeId,
+    /// 展示用的图（JPEG 字节）。
+    pub photo: Vec<u8>,
+    /// 列表小图（JPEG 字节）。
+    pub thumb: Vec<u8>,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+fn photo_row(row: &Row<'_>) -> rusqlite::Result<EmployeePhoto> {
+    Ok(EmployeePhoto {
+        employee_id: EmployeeId(row.get("employee_id")?),
+        photo: row.get("photo")?,
+        thumb: row.get("thumb")?,
+        updated_at: row.get("updated_at")?,
+        updated_by: row.get("updated_by")?,
+    })
+}
+
+/// 取一名员工的现行照片；还没设过照片时是 `None`。
+pub fn employee_photo(
+    conn: &Connection,
+    id: EmployeeId,
+) -> Result<Option<EmployeePhoto>, StorageError> {
+    query_one(
+        conn,
+        "SELECT employee_id, photo, thumb, updated_at, updated_by
+         FROM employee_photo WHERE employee_id = ?1",
+        params![id.0],
+        photo_row,
+    )
+}
+
+/// 一批员工的列表小图：`(员工编号, 缩略图字节)`。给列表页一次取齐用。
+pub fn employee_thumbs(
+    conn: &Connection,
+    ids: &[EmployeeId],
+) -> Result<Vec<(EmployeeId, Vec<u8>)>, StorageError> {
+    let mut rows = Vec::new();
+    if ids.is_empty() {
+        return Ok(rows);
+    }
+    // 每个员工最多一张现行照片（主键即员工编号），按 id 挨个查，条数就是列表长度
+    let mut stmt = conn.prepare(
+        "SELECT employee_id, thumb FROM employee_photo
+         WHERE employee_id = ?1",
+    )?;
+    for id in ids {
+        let found: Vec<(EmployeeId, Vec<u8>)> = stmt
+            .query_map(params![id.0], |row| {
+                Ok((
+                    EmployeeId(row.get::<_, i64>("employee_id")?),
+                    row.get::<_, Vec<u8>>("thumb")?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        rows.extend(found);
+    }
+    Ok(rows)
+}
+
+/// 存一名员工的现行照片。已经有的直接覆盖（换新不留旧照片，使用者 2026-12-20 决定）。
+pub fn set_employee_photo(
+    conn: &Connection,
+    photo: &EmployeePhoto,
+    at: &str,
+    by: &str,
+) -> Result<(), StorageError> {
+    let updated = conn.execute(
+        "INSERT INTO employee_photo (employee_id, photo, thumb, updated_at, updated_by)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (employee_id)
+         DO UPDATE SET photo = excluded.photo, thumb = excluded.thumb,
+                       updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        params![photo.employee_id.0, photo.photo, photo.thumb, at, by],
+    )?;
+    ensure_affected(updated, "员工照片")
+}
+
+/// 删掉一名员工的现行照片（换成了空）。本来就没有时不算错。
+pub fn clear_employee_photo(conn: &Connection, id: EmployeeId) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM employee_photo WHERE employee_id = ?1",
+        params![id.0],
+    )?;
+    Ok(())
 }

@@ -96,6 +96,7 @@ impl EmployeesPage {
         self.open_employee_form = None;
         self.open_record_form = None;
         self.open_reason = Some(form.clone());
+        self.open_retirement = None;
         let page = cx.entity();
         let form_to_confirm = form.clone();
         form_dialog(
@@ -123,6 +124,7 @@ impl EmployeesPage {
         self.open_employee_form = None;
         self.open_record_form = Some(form.clone());
         self.open_reason = None;
+        self.open_retirement = None;
         let page = cx.entity();
         let form_to_save = form.clone();
         form_dialog(
@@ -189,6 +191,7 @@ impl EmployeesPage {
             Ok(()) => {
                 window.close_dialog(cx);
                 self.open_reason = None;
+                self.open_retirement = None;
                 self.after_change(window, cx);
                 support::success(format!("已作废这条{}", kind.label()), window, cx);
             }

@@ -2,42 +2,46 @@
 //!
 //! 数据全部来自服务层；这里只负责把筛选条件交给服务层、把结果摆到界面上。
 //! 取数失败时列表保持上一次的内容并在卡片里说明原因，不悄悄显示成"没有数据"。
-//! 登记、修改、作废和查看完整身份证号在 `actions`，各页签记录的增改在 `record_actions`。
+//! 登记、修改、作废和查看完整身份证号在 `actions`，各页签记录的增改在 `record_actions`，
+//! 登记表单里的"识别入职表"在 `ocr`。
 
 mod actions;
 mod form;
+mod ocr;
 mod panes;
 mod record_actions;
 mod records;
+mod retirement_plan;
 
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IndexPath, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, TestSupportExt, Window, div, px,
+    AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
+    ParentElement, Render, Stateful, Styled, TestSupportExt, Window, div, px,
 };
 
 use hr_app::{ContractExpiry, EmployeeDetail, EmployeeFilter, EmployeeId, EmployeeRow, HrService};
 
+use crate::grid::{self, TagKind};
 use crate::metrics::{
     CONTROL_HEIGHT, DETAIL_WIDTH, HEADER_ROW_HEIGHT, ROW_HEIGHT, quiet_danger_button,
-    standard_button,
+    standard_button, standard_input,
 };
 use crate::support::{DataHub, Navigator, ReasonForm};
 use crate::table_fit::{self, ColumnWidths, FitsColumns, MIN_COLUMN_WIDTH};
@@ -45,12 +49,14 @@ use crate::widgets;
 use form::EmployeeForm;
 use records::RecordForm;
 pub use records::RecordKind;
+pub use retirement_plan::RetirementPlanForm;
 
 /// 列表里各列：键、标题、基准宽度、是否右对齐。
 ///
 /// 基准宽度就是各列的最小宽度，这组数在 1366 宽的窗口下正好放得下列表卡片；
 /// 窗口更宽时多出来的宽度按基准宽度的比例分给各列（见 `table_fit`），也可以拖动列边界调整。
-const COLUMNS: [(&str, &str, f32, bool); 8] = [
+const COLUMNS: [(&str, &str, f32, bool); 9] = [
+    ("photo", "照片", 56., false),
     ("employee_no", "工号", 92., false),
     ("name", "姓名", 80., false),
     ("department", "部门", 96., false),
@@ -124,6 +130,8 @@ impl DetailTab {
 /// 某一格显示的文字。
 fn cell_text(row: &EmployeeRow, col_ix: usize) -> String {
     match COLUMNS[col_ix].0 {
+        // 照片列没有文字；排序点在这一列时按工号排（和默认顺序一致）
+        "photo" => row.employee_no.clone(),
         "employee_no" => row.employee_no.clone(),
         "name" => row.name.clone(),
         "department" => row.department.clone(),
@@ -138,14 +146,20 @@ fn cell_text(row: &EmployeeRow, col_ix: usize) -> String {
 /// 员工列表的表格委托：负责列定义、排序和画单元格。
 struct EmployeeDelegate {
     rows: Vec<EmployeeRow>,
+    /// 各行的列表小图（JPEG 字节），下标与 `rows` 对齐；没有照片的是 `None`。
+    thumbs: Vec<Option<std::sync::Arc<gpui_kit::Image>>>,
     /// 各列宽度，跟着表格的实际宽度伸缩。
     widths: ColumnWidths,
 }
 
 impl EmployeeDelegate {
-    fn new(rows: Vec<EmployeeRow>) -> Self {
+    fn new(rows: Vec<EmployeeRow>, thumbs: Vec<Option<std::sync::Arc<gpui_kit::Image>>>) -> Self {
         let widths = ColumnWidths::new(COLUMNS.iter().map(|(_, _, width, _)| px(*width)));
-        Self { rows, widths }
+        Self {
+            rows,
+            thumbs,
+            widths,
+        }
     }
 }
 
@@ -162,6 +176,16 @@ impl TableDelegate for EmployeeDelegate {
 
     fn rows_count(&self, _: &App) -> usize {
         self.rows.len()
+    }
+
+    // 斑马纹只画在数据行上，见 grid::zebra_row
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        grid::zebra_row(row_ix, cx)
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -209,6 +233,21 @@ impl TableDelegate for EmployeeDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let row = self.rows.get(row_ix);
+        // 照片列：32px 的圆形小图，没有照片显示"—"。已作废的档案在这一格画红色标签——
+        // 姓名那一列只有 80px，标签放在姓名后面会被挤成一条看不清（真实窗口截图看到的）
+        if COLUMNS[col_ix].0 == "photo" {
+            let cell = div().h_flex();
+            if row.is_some_and(|row| row.voided) {
+                return cell.child(grid::status_tag(TagKind::Danger, "作废", cx));
+            }
+            return match self.thumbs.get(row_ix).and_then(Clone::clone) {
+                Some(image) => cell.child(gpui_kit::StyledImage::object_fit(
+                    gpui_kit::img(image).size(px(32.)).rounded_full(),
+                    gpui_kit::ObjectFit::Cover,
+                )),
+                None => cell.child(div().child("—").text_color(cx.theme().muted_foreground)),
+            };
+        }
         let text = row.map_or_else(String::new, |row| cell_text(row, col_ix));
         let cell = div().child(text);
         let theme = cx.theme();
@@ -242,6 +281,8 @@ pub struct EmployeesPage {
     status: Entity<SelectState<Vec<String>>>,
     category: Entity<SelectState<Vec<String>>>,
     keyword: Entity<InputState>,
+    /// 勾选了"显示已作废的档案"：列表里连已作废的一起列出（撤销作废要从这里找到它）。
+    show_voided: bool,
     active_tab: DetailTab,
     /// 跳转出口：请外壳切页面（"办理状态变动"）。
     nav: Navigator,
@@ -249,6 +290,8 @@ pub struct EmployeesPage {
     open_employee_form: Option<Entity<EmployeeForm>>,
     open_record_form: Option<Entity<RecordForm>>,
     open_reason: Option<Entity<ReasonForm>>,
+    /// 此刻打开着的"设置退休计划"对话框内容。
+    open_retirement: Option<Entity<RetirementPlanForm>>,
     /// 刚申请查看的完整身份证号；换人或点"隐藏"之后不再显示。
     revealed_id: Option<(EmployeeId, String)>,
 }
@@ -268,7 +311,7 @@ impl EmployeesPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let table = cx.new(|cx| {
-            TableState::new(EmployeeDelegate::new(Vec::new()), window, cx)
+            TableState::new(EmployeeDelegate::new(Vec::new(), Vec::new()), window, cx)
                 .row_selectable(true)
                 .cell_selectable(false)
                 .col_selectable(false)
@@ -280,7 +323,8 @@ impl EmployeesPage {
         let department = cx.new(|cx| SelectState::new(empty(), first(), window, cx));
         let status = cx.new(|cx| SelectState::new(empty(), first(), window, cx));
         let category = cx.new(|cx| SelectState::new(empty(), first(), window, cx));
-        let keyword = cx.new(|cx| InputState::new(window, cx).placeholder("姓名 / 工号"));
+        let keyword =
+            cx.new(|cx| InputState::new(window, cx).placeholder("姓名 / 工号 / 身份证号"));
 
         // 选中行 → 右侧详情跟着换人
         cx.subscribe_in(&table, window, |this, _, event: &TableEvent, _, cx| {
@@ -322,11 +366,13 @@ impl EmployeesPage {
             status,
             category,
             keyword,
+            show_voided: false,
             active_tab: DetailTab::Basic,
             nav: Navigator::default(),
             open_employee_form: None,
             open_record_form: None,
             open_reason: None,
+            open_retirement: None,
             revealed_id: None,
         };
         page.reload(window, cx);
@@ -349,11 +395,39 @@ impl EmployeesPage {
         self.selected
     }
 
+    /// 选中员工的现行照片（JPEG 字节）；没有照片、取数失败时是 `None`。
+    /// 详情页渲染时按选中人现查：本地 SQLite 单表按主键取一行，比给它单独维护缓存可靠。
+    fn selected_photo(&self) -> Option<Vec<u8>> {
+        self.selected
+            .and_then(|id| self.service.employee_photo(id).ok())
+            .flatten()
+            .map(|photo| photo.photo)
+    }
+
     /// 直接选中一名员工（全局搜索跳转、界面测试用）。换了人，上一个人申请查看的身份证号不再显示。
     pub fn select(&mut self, id: EmployeeId, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.revealed_id = None;
         cx.notify();
+    }
+
+    /// 勾选或取消"显示已作废的档案"（界面上是列表底部的那一个勾选框；界面测试也用它）。
+    pub fn show_voided(&mut self, show: bool, cx: &mut Context<Self>) {
+        let was_listed = self
+            .selected
+            .is_some_and(|id| self.rows.iter().any(|row| row.id == id));
+        self.show_voided = show;
+        self.apply_filters(cx);
+        // 取消勾选时正选着一份已作废的档案：它不在列表里了，详情跟着关掉
+        if !show
+            && was_listed
+            && self
+                .selected
+                .is_some_and(|id| !self.rows.iter().any(|row| row.id == id))
+        {
+            self.selected = None;
+            self.revealed_id = None;
+        }
     }
 
     /// 跳到一名员工并打开指定的页签（提醒、合同等页面跳转过来）。
@@ -434,6 +508,7 @@ impl EmployeesPage {
             status: option(&self.status, cx),
             category: option(&self.category, cx),
             keyword: self.keyword.read(cx).value().to_string(),
+            include_voided: self.show_voided,
         };
         match self.service.employees(&self.filter) {
             Ok(rows) => {
@@ -449,9 +524,32 @@ impl EmployeesPage {
     }
 
     fn set_rows(&mut self, rows: Vec<EmployeeRow>, cx: &mut Context<Self>) {
+        // 列表小图按行取齐：一行一张（有照片的人），没照片的位置是 None。
+        // 一次查询拿全，不要渲染时逐行查库
+        let ids: Vec<EmployeeId> = rows.iter().map(|row| row.id).collect();
+        let thumbs: Vec<Option<std::sync::Arc<gpui_kit::Image>>> =
+            match self.service.employee_thumbs(&ids) {
+                Ok(found) => {
+                    use std::collections::HashMap;
+                    let by_id: HashMap<EmployeeId, Vec<u8>> = found.into_iter().collect();
+                    rows.iter()
+                        .map(|row| {
+                            by_id.get(&row.id).map(|bytes| {
+                                std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                                    gpui_kit::ImageFormat::Jpeg,
+                                    bytes.clone(),
+                                ))
+                            })
+                        })
+                        .collect()
+                }
+                // 小图取不到不挡列表：这一列显示"—"
+                Err(_) => std::iter::repeat_n(None, rows.len()).collect(),
+            };
         self.rows = rows.clone();
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows = rows;
+            table.delegate_mut().thumbs = thumbs;
             table.refresh(cx);
         });
     }
@@ -490,10 +588,21 @@ impl EmployeesPage {
     fn render_list_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let subtitle = format!("共 {} 人 · 在职 {} 人", self.total, self.on_duty);
-        let hint = if self.filter.is_empty() {
+        // 勾了"显示已作废"时行数会比总人数多：说明里写明多出来的是已作废的
+        let voided_shown = self.rows.iter().filter(|row| row.voided).count();
+        let hint = if self.filter.is_empty() && !self.show_voided {
             format!("显示 {} 人 · 单击一行查看详情，点表头排序", self.rows.len())
         } else {
-            format!("符合条件 {} 人（共 {} 人）", self.rows.len(), self.total)
+            let voided = if voided_shown > 0 {
+                format!("，含已作废 {} 人", voided_shown)
+            } else {
+                String::new()
+            };
+            format!(
+                "符合条件 {} 人（共 {} 人{voided}）",
+                self.rows.len(),
+                self.total
+            )
         };
 
         // 规范约定：新增在右上
@@ -545,11 +654,9 @@ impl EmployeesPage {
                     ))
                     .child(widgets::field(
                         "关键字",
-                        div().w(KEYWORD_WIDTH).child(
-                            Input::new(&self.keyword)
-                                .id("employee-keyword")
-                                .h(CONTROL_HEIGHT),
-                        ),
+                        div()
+                            .w(KEYWORD_WIDTH)
+                            .child(standard_input(&self.keyword).id("employee-keyword")),
                         cx,
                     )),
             )
@@ -557,7 +664,6 @@ impl EmployeesPage {
                 // 列宽跟着表格的实际宽度伸缩，窗口变宽时各列铺满卡片
                 table_fit::host(&self.table, &cx.entity()).child(
                     DataTable::new(&self.table)
-                        .stripe(true)
                         .bordered(false)
                         .with_size(ROW_HEIGHT)
                         .header_row_height(HEADER_ROW_HEIGHT),
@@ -577,7 +683,26 @@ impl EmployeesPage {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(div().child(hint))
-                    .child(div().child("工龄、合同到期按「系统管理 › 系统参数」里的规则计算")),
+                    .child(
+                        // 作废可以撤销（使用者 2026-12-21 定）：勾上它，已作废的档案连同行上的标记一起列出来，
+                        // 选中后详情底部只有"撤销作废"。筛选行在 1366 宽的窗口里已经放不下，所以放在这里。
+                        div()
+                            .id("employee-voided-toggle")
+                            .test_support()
+                            .h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Checkbox::new("employee-show-voided")
+                                    .label("显示已作废的档案")
+                                    .checked(self.show_voided)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.show_voided = *checked;
+                                        this.apply_filters(cx);
+                                    })),
+                            )
+                            .child(div().child("工龄、合同到期按系统参数里的规则计算")),
+                    ),
             )
             .into_any_element()
     }
@@ -607,7 +732,8 @@ impl EmployeesPage {
                     .gap_3()
                     .p_4()
                     .pb_3()
-                    .child(Avatar::new().name(row.name.clone()).with_size(px(44.)))
+                    // 有照片显示照片，加载失败自动回落到姓氏（组件库 Avatar 的行为）
+                    .child(self.render_detail_avatar(row.name.clone()))
                     .child(
                         div()
                             .v_flex()
@@ -626,7 +752,29 @@ impl EmployeesPage {
                                             .font_semibold()
                                             .child(row.name.clone()),
                                     )
-                                    .child(status_tag(&row.status)),
+                                    .child(
+                                        // 在岗用柔和的成功色，其余状态中性：一列里大半是在岗，
+                                        // 实心色块满屏都是，反而看不出谁不在岗
+                                        grid::status_tag(
+                                            if row.status == "在岗" {
+                                                TagKind::Success
+                                            } else {
+                                                TagKind::Neutral
+                                            },
+                                            row.status.clone(),
+                                            cx,
+                                        ),
+                                    )
+                                    .child(div().id("employee-detail-voided").test_support().when(
+                                        row.voided,
+                                        |tag| {
+                                            tag.child(grid::status_tag(
+                                                TagKind::Danger,
+                                                "已作废",
+                                                cx,
+                                            ))
+                                        },
+                                    )),
                             )
                             .child(meta_line(
                                 format!("{} · {} · {}", row.employee_no, row.department, row.post),
@@ -639,17 +787,22 @@ impl EmployeesPage {
                     ),
             )
             .child(
-                TabBar::new("employee-detail-tabs")
-                    .underline()
-                    .children(
-                        DetailTab::ALL
-                            .into_iter()
-                            .map(|tab| Tab::new().label(tab.label())),
-                    )
-                    .selected_index(self.active_tab as usize)
-                    .on_click(cx.listener(|this, index: &usize, _, cx| {
-                        this.set_tab(DetailTab::ALL[*index], cx);
-                    })),
+                // 页签和下面的内容左缘对齐，不然第一个页签贴着卡片的左边线，和"身份信息"等小标题也对不齐
+                // （使用者 2026-12-19 指出）。组件库的页签条自带 -1px 的左右内边距，所以这里比内容
+                // 的边距（16px）多留 2px，页签文字正好落在内容左缘上
+                div().px(px(18.)).child(
+                    TabBar::new("employee-detail-tabs")
+                        .underline()
+                        .children(
+                            DetailTab::ALL
+                                .into_iter()
+                                .map(|tab| Tab::new().label(tab.label())),
+                        )
+                        .selected_index(self.active_tab as usize)
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            this.set_tab(DetailTab::ALL[*index], cx);
+                        })),
+                ),
             )
             .child(
                 div()
@@ -675,42 +828,102 @@ impl EmployeesPage {
     }
 
     /// 详情面板底部的一行操作（规范约定：保存类操作在右下）。没有"删除"：不要的档案只能作废。
+    ///
+    /// 三个按钮分主次：最常用的"修改"是主按钮，放在最右；"办理状态变动"是次要操作；
+    /// "作废"单独放在左边、离主操作远一点，鼠标停上去才变红。作废可以撤销（使用者 2026-12-21 定）。
+    ///
+    /// 已作废的档案只能看：这一行只剩"撤销作废…"。
     fn render_detail_footer(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        // 已离职、未正式入职的人不能再改档案（服务层也会拦），按钮变灰并说明原因
+        if detail.row.voided {
+            return div()
+                .id("employee-detail-actions")
+                .test_support()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .flex_shrink_0()
+                .gap_2()
+                .p_4()
+                .pt_3()
+                .border_t_1()
+                .border_color(theme.border)
+                // 说明占剩下的宽度、放不下时折行；按钮不让它挤走（分栏只有 360px 宽）
+                .child(div().flex_1().min_w_0().child(muted_note(
+                    "这份档案已作废，只能查看。撤销之后原样恢复，工号不变。",
+                    &theme,
+                )))
+                .child(
+                    div().flex_shrink_0().child(
+                        standard_button("employee-unvoid")
+                            .primary()
+                            .label("撤销作废…")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_unvoid(window, cx)),
+                            ),
+                    ),
+                )
+                .into_any_element();
+        }
+        // 已离职、退休、未正式入职的人不能再改档案（服务层也会拦），按钮变灰并说明原因
         let editable = hr_domain::status_flow::adjustment_allowed(&detail.row.status_code);
         div()
             .id("employee-detail-actions")
             .test_support()
             .h_flex()
             .items_center()
-            .justify_end()
-            .gap_2()
+            .justify_between()
             .flex_shrink_0()
             .p_4()
             .pt_3()
             .border_t_1()
             .border_color(theme.border)
             .child(
-                standard_button("employee-status-change")
-                    .label("办理状态变动")
-                    .on_click(cx.listener(|this, _, window, cx| this.go_status_change(window, cx))),
-            )
-            .child(
-                standard_button("employee-edit")
-                    .label("修改")
-                    .disabled(!editable)
-                    .when(!editable, |button| {
-                        button.tooltip("已离职或未正式入职的人员不能再修改档案")
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.open_edit(window, cx))),
-            )
-            .child(
                 quiet_danger_button("employee-void", cx)
                     .label("作废…")
                     .on_click(cx.listener(|this, _, window, cx| this.open_void(window, cx))),
             )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        standard_button("employee-status-change")
+                            .label("办理状态变动")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.go_status_change(window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
+                        standard_button("employee-edit")
+                            .primary()
+                            .label("修改")
+                            .disabled(!editable)
+                            .when(!editable, |button| {
+                                button.tooltip("已离职、退休或未正式入职的人员不能再修改档案")
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_edit(window, cx)),
+                            ),
+                    ),
+            )
             .into_any_element()
+    }
+
+    /// 详情页头的头像：有照片显示照片（44px 圆形，加载失败回落姓氏），没照片显示姓氏圆标。
+    fn render_detail_avatar(&self, name: String) -> Avatar {
+        let avatar = Avatar::new().name(name).with_size(px(44.));
+        match self.selected_photo() {
+            // gpui 的图片元素认文件字节；JPEG 是库里压缩后的格式
+            Some(bytes) => avatar.src(std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Jpeg,
+                bytes,
+            ))),
+            None => avatar,
+        }
     }
 
     fn render_no_selection(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -761,16 +974,6 @@ impl EmployeesPage {
             ))
             .into_any_element()
     }
-}
-
-/// 状态标签：在岗用成功色，其余用中性色。
-fn status_tag(status: &str) -> Tag {
-    let tag = if status == "在岗" {
-        Tag::success()
-    } else {
-        Tag::secondary()
-    };
-    tag.child(status.to_string())
 }
 
 /// 空的文字显示成"无"。

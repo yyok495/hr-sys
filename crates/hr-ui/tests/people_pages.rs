@@ -113,8 +113,8 @@ fn the_contract_list_puts_urgent_contracts_first_and_opens_the_person(cx: &mut T
     let everyone = cx.update(|cx| page.read(cx).shown().len());
     assert!(everyone >= shown.len(), "{everyone} 对比 {}", shown.len());
 
-    // 点第一行：跳到员工档案，选中的就是这个人
-    let first = shown[0].id;
+    // 点第一行：跳到员工档案，选中的就是这个人（把不算在职的人也列出来之后，第一行可能换成人）
+    let first = cx.update(|cx| page.read(cx).shown()[0].id);
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         page.update(cx, |page, cx| page.open(0, window, cx));
@@ -153,8 +153,8 @@ fn a_status_change_lists_its_impact_is_confirmed_and_written_to_the_history(
         let targets = page.read(cx).target_names();
         assert_eq!(
             targets,
-            ["内退", "待岗", "离职"],
-            "在岗的人可以变更为这几项"
+            ["内退", "待岗", "离职", "退休"],
+            "在岗的人可以变更为这几项（退休是独立的一个状态）"
         );
         let history = page.read(cx).history();
         assert!(
@@ -230,12 +230,13 @@ fn a_status_change_lists_its_impact_is_confirmed_and_written_to_the_history(
             .any(|entry| entry.action == "status_change" && entry.summary.contains("离职"))
     });
     assert!(logged, "状态变动应记进操作日志");
-    // 已离职的人不能再调整：按钮对应的对话框里说明原因
+    // 已离职的人不能再调整：按钮对应的对话框里说明原因；状态变动里只剩"复职"
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            page.read(cx).target_names().is_empty(),
-            "离职的人没有可以再办理的状态变动"
+        assert_eq!(
+            page.read(cx).target_names(),
+            ["在岗"],
+            "离职的人可以复职（变回在岗），别的都不能办"
         );
         page.update(cx, |page, cx| page.open_adjust(window, cx));
     });
@@ -261,6 +262,218 @@ fn a_status_change_lists_its_impact_is_confirmed_and_written_to_the_history(
             "{problem:?}"
         );
     });
+}
+
+/// 办理退休：目标选"退休"时不用选离职原因，"办理后"写明离职原因固定为"退休"；确认后状态是"退休"
+/// （和离职分开的状态），离职信息照常登记，上报仍归离职人员花名册；之后按钮变成"办理复职"。
+#[gpui_kit::test]
+fn retiring_someone_records_the_departure_with_a_fixed_reason(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(PREFIX, cx);
+    let id = cx.update(|cx| employee_named(&shell, cx, "郑一一"));
+    let page = cx.update(|cx| status_page(&shell, cx));
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| shell.navigate(Page::StatusChanges, cx));
+        page.update(cx, |page, cx| page.pick(id, window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        page.update(cx, |page, cx| page.open_status(window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        page.update(cx, |page, cx| page.fill("to", "retired", window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let impact = page.read(cx).impact(cx);
+        assert!(impact[0].contains("由「在岗」变为「退休」"), "{impact:?}");
+        assert!(
+            impact
+                .iter()
+                .any(|line| line.contains("离职原因固定为「退休」")),
+            "办退休要说明离职原因固定为退休：{impact:?}"
+        );
+        assert!(
+            window.try_find("change-leave-reason").is_none(),
+            "退休不用选离职原因"
+        );
+        page.update(cx, |page, cx| {
+            page.fill("effective_date", "2026-12-31", window, cx)
+        });
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("change-confirm", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        assert!(!window.has_active_dialog(cx), "办理之后对话框关掉");
+    });
+    let after = cx.update(|cx| {
+        shell
+            .read(cx)
+            .service()
+            .employee_detail(id)
+            .expect("读档案")
+            .expect("退休的人仍在库里")
+    });
+    assert_eq!(after.row.status, "退休");
+    let departure = after.departure.expect("退休照常登记离职信息");
+    assert_eq!(departure.reason, "退休");
+    assert_eq!(departure.leave_on, "2026-12-31");
+    assert!(after.changes[0].title == "退休" && after.changes[0].can_undo);
+    // 上报的离职人员花名册里有这个人
+    let on_left_roster = cx.update(|cx| {
+        let service = shell.read(cx).service();
+        let cutoff = hr_domain::dates::parse_day("2026-12-31", "date").expect("日期");
+        let roster = service
+            .roster(hr_domain::model::RosterKind::Left, cutoff, true)
+            .expect("离职名册");
+        let column = roster
+            .columns
+            .iter()
+            .position(|column| column.key == "name")
+            .expect("名册有姓名列");
+        roster.rows.iter().any(|row| {
+            matches!(&row[column], hr_domain::roster::RosterCell::Text(name) if *name == after.row.name)
+        })
+    });
+    assert!(on_left_roster, "退休的人仍归离职人员花名册");
+    // 退休之后：可以撤销最新的一条，也可以复职
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(page.read(cx).target_names(), ["在岗"], "退休的人可以复职");
+    });
+}
+
+/// 复职：离职的人办理状态变动就是复职。对话框里多出"本次入职日期"和复职后的部门、职务、职级、类别，
+/// "办理后"写明工号不变、本公司工龄从这次重新算；本次入职日期不能早于上次离职的日期；
+/// 确认后状态回"在岗"，工号没变，进入本公司时间改成这次，最初那次单独留着，履历里是"复职"。
+#[gpui_kit::test]
+fn someone_who_left_can_be_rehired_with_the_same_number(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(PREFIX, cx);
+    let id = cx.update(|cx| employee_named(&shell, cx, "许六六"));
+    let page = cx.update(|cx| status_page(&shell, cx));
+    let (before, other_department, other_name) = cx.update(|cx| {
+        let service = shell.read(cx).service();
+        let before = service
+            .employee_detail(id)
+            .expect("读档案")
+            .expect("示例里离职的人");
+        assert_eq!(before.row.status, "离职");
+        let other = service
+            .departments()
+            .expect("部门")
+            .into_iter()
+            .find(|department| {
+                department.status == hr_app::ItemStatus::Active
+                    && department.name != before.row.department
+            })
+            .expect("有别的部门可以换");
+        (before, other.id.0.to_string(), other.name)
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| shell.navigate(Page::StatusChanges, cx));
+        page.update(cx, |page, cx| page.pick(id, window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(page.read(cx).target_names(), ["在岗"], "离职的人只能复职");
+        page.update(cx, |page, cx| page.open_status(window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        let impact = page.read(cx).impact(cx);
+        assert!(impact[0].contains("由「离职」变为「在岗」"), "{impact:?}");
+        assert!(
+            impact
+                .iter()
+                .any(|line| line.contains(&format!("工号不变（{}）", before.row.employee_no))),
+            "复职要说明工号不变：{impact:?}"
+        );
+        assert!(
+            impact.iter().any(|line| line.contains("本次入职日期")),
+            "生效日期在复职时叫本次入职日期：{impact:?}"
+        );
+        assert!(
+            impact
+                .iter()
+                .any(|line| line.contains("本公司工龄从这次入职重新算")),
+            "复职要说明工龄从这次重新算：{impact:?}"
+        );
+        // 复职后的四项可以改；这里换一个部门
+        window.find("change-department");
+        page.update(cx, |page, cx| {
+            page.fill("department", &other_department, window, cx);
+            // 本次入职日期不能早于上次离职的日期
+            page.fill("effective_date", "2026-03-31", window, cx)
+        });
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            page.read(cx)
+                .impact(cx)
+                .iter()
+                .any(|line| line.contains(&format!(
+                    "部门由「{}」变为「{other_name}」",
+                    before.row.department
+                ))),
+            "换了的部门写进办理后的说明"
+        );
+        window.click("change-confirm", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "入职日期早于离职日期不应办理");
+        let problem = page.read(cx).problem_of("effective_date", cx);
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|text| text.contains("不能早于")),
+            "{problem:?}"
+        );
+        page.update(cx, |page, cx| {
+            page.fill("effective_date", "2026-12-01", window, cx)
+        });
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("change-confirm", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        assert!(!window.has_active_dialog(cx), "办理之后对话框关掉");
+    });
+    let after = cx.update(|cx| {
+        shell
+            .read(cx)
+            .service()
+            .employee_detail(id)
+            .expect("读档案")
+            .expect("复职的人仍在库里")
+    });
+    assert_eq!(after.row.status, "在岗");
+    assert_eq!(after.row.employee_no, before.row.employee_no, "沿用原工号");
+    assert_eq!(
+        after.row.joined_company_on, "2026-12-01",
+        "进入本公司时间改成这次入职"
+    );
+    assert_eq!(
+        after.first_joined_company_on.as_deref(),
+        Some(before.row.joined_company_on.as_str()),
+        "最初那次进入本公司的日期单独留着"
+    );
+    assert_eq!(after.row.department, other_name, "复职后的部门生效");
+    assert!(after.departure.is_none(), "复职后没有现行的离职信息");
+    assert_eq!(after.past_departures.len(), 1, "上次离职成了历史");
+    assert!(
+        after.changes[0].title == "复职" && after.changes[0].can_undo,
+        "{:?}",
+        after.changes[0]
+    );
 }
 
 /// 调整部门、职务、职级、类别：状态不变，只登记改了的项，写进展历。
@@ -307,8 +520,19 @@ fn an_adjustment_changes_only_what_was_picked_and_leaves_a_history(cx: &mut Test
         window.render_frame(cx);
         let impact = page.read(cx).impact(cx);
         assert!(
-            impact[0].contains(&format!("类别：{} →", before.row.category)),
+            impact[0].contains(&format!("类别由「{}」变为「", before.row.category)),
             "说明里写明类别从什么变成什么：{impact:?}"
+        );
+        // 最后一条固定是"办完怎么撤"的提示，并且画成带图标加粗的那一行
+        assert!(
+            impact
+                .last()
+                .is_some_and(|line| line.starts_with("办完不会自动撤销")),
+            "最后一条要先说清办完怎么撤：{impact:?}"
+        );
+        assert!(
+            window.try_find("change-warning").is_some(),
+            "警示要和别的说明不一样，一眼看得到"
         );
         page.update(cx, |page, cx| {
             page.fill("effective_date", "2026-12-31", window, cx)
@@ -385,7 +609,7 @@ fn reminders_are_listed_by_urgency_and_open_the_person(cx: &mut TestAppContext) 
     });
 }
 
-/// 首页的到期提醒横幅：有提醒时出现，点"查看提醒"进入列表；关掉之后不再出现。
+/// 首页的到期提醒横幅：有提醒时出现，点"查看提醒"进入列表；离开首页就收起，提醒的条数变了才再出现。
 #[gpui_kit::test]
 fn the_home_page_shows_a_reminder_banner_until_it_is_dismissed(cx: &mut TestAppContext) {
     let (window, shell) = open_shell(PREFIX, cx);
@@ -407,7 +631,34 @@ fn the_home_page_shows_a_reminder_banner_until_it_is_dismissed(cx: &mut TestAppC
     });
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(shell.read(cx).reminder_banner_shown(), "回到首页横幅还在");
+        assert!(
+            !shell.read(cx).reminder_banner_shown(),
+            "离开首页之后横幅收起，回来不再占一行"
+        );
+        assert!(
+            window.try_find("reminder-banner-row").is_none(),
+            "画面上也不应再有横幅"
+        );
+    });
+
+    // 提醒的条数变了（把合同提前提醒的天数放宽）：横幅重新出现，提示新的事情
+    let service = cx.update(|cx| std::sync::Arc::clone(shell.read(cx).service()));
+    service
+        .set_parameter("reminder.contract_days", "150", None, "测试")
+        .expect("改合同提前提醒的天数");
+    cx.update(|cx| {
+        shell
+            .read(cx)
+            .hub()
+            .clone()
+            .update(cx, |hub, cx| hub.touch(cx))
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).reminder_banner_shown(),
+            "提醒的条数变了，横幅重新出现"
+        );
         // 提示条自带的关闭按钮（标题栏上也有一个叫 close 的，要限定在横幅里找）
         window.within("reminder-banner-row").click("close", cx);
     });
@@ -416,6 +667,45 @@ fn the_home_page_shows_a_reminder_banner_until_it_is_dismissed(cx: &mut TestAppC
         assert!(
             !shell.read(cx).reminder_banner_shown(),
             "关掉之后这次不再出现"
+        );
+    });
+}
+
+/// 状态变动页：选了人之后有一行摘要（头像、姓名、在岗状态），和下面的现状表放在同一块里；
+/// 有变动记录时履历按时间线列出。
+#[gpui_kit::test]
+fn the_status_page_summarizes_the_picked_person(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(PREFIX, cx);
+    let page = cx.update(|cx| status_page(&shell, cx));
+    let id = cx.update(|cx| employee_named(&shell, cx, "郑一一"));
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| shell.navigate(Page::StatusChanges, cx));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("status-change-summary").is_none(),
+            "没选人时没有摘要"
+        );
+        page.update(cx, |page, cx| page.pick(id, window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let summary = window.find("status-change-summary").bounds();
+        let person = window.find("status-change-person").bounds();
+        assert!(
+            summary.top() >= person.top() && summary.bottom() <= person.bottom(),
+            "摘要应在选中人的那一块里：{summary:?} {person:?}"
+        );
+        let changes = page
+            .read(cx)
+            .detail()
+            .map_or(0, |detail| detail.changes.len());
+        let wanted = if changes > 0 { "有" } else { "没有" };
+        assert_eq!(
+            window.try_find("status-change-history").is_some(),
+            changes > 0,
+            "{changes} 条变动记录时履历区应{wanted}时间线"
         );
     });
 }

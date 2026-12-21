@@ -1,5 +1,8 @@
 //! 备份与恢复页：手动备份、查看全部备份、用一份备份恢复数据。
 //!
+//! 备份的时机（使用者 2026-12-19 确定）：退出程序时先问、同意了才备份；导入、合并、恢复之前
+//! 自动备份；升级数据结构之前自动备份。这里可以随时手动再备一份。
+//!
 //! 备份文件里有员工的身份证号、金额等敏感数据，页面提醒妥善存放。恢复会用备份覆盖现在的
 //! 全部数据，所以先二次确认并写明影响范围；恢复之前程序自动把现在的数据另存一份
 //! （服务层负责），那一份没做成就不恢复。
@@ -12,14 +15,14 @@ use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, Disableable, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, IntoElement, ParentElement, PathPromptOptions, Render,
-    Styled, Window, div, px,
+    AnyElement, App, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
 
 use hr_app::{BackupInfo, HrService, backup};
 
+use crate::backups::time_of;
 use crate::grid::{self, GridCell, GridColumn, GridTable};
-use crate::metrics::standard_button;
+use crate::metrics::{quiet_danger_button, standard_button};
 use crate::support::{self, DataHub, confirm};
 use crate::table_fit;
 use crate::widgets;
@@ -31,32 +34,12 @@ const COLUMNS: [GridColumn; 4] = [
     GridColumn::right("size", "大小", 100.),
 ];
 
-/// 备份文件名里的时间：`manual-20261219-090507-2.db` → `2026-12-19 09:05:07`。
-fn time_of(name: &str) -> String {
-    let digits: String = name
-        .chars()
-        .filter(|ch| ch.is_ascii_digit())
-        .take(14)
-        .collect();
-    match digits.len() {
-        14 => format!(
-            "{}-{}-{} {}:{}:{}",
-            &digits[0..4],
-            &digits[4..6],
-            &digits[6..8],
-            &digits[8..10],
-            &digits[10..12],
-            &digits[12..14]
-        ),
-        8 => format!("{}-{}-{}", &digits[0..4], &digits[4..6], &digits[6..8]),
-        _ => name.to_string(),
-    }
-}
-
 /// 这份备份是什么时候、因为什么做的。
 fn kind_label(name: &str) -> &'static str {
     if name.starts_with(backup::PREFIX_MANUAL) {
         "手动备份"
+    } else if name.starts_with(backup::PREFIX_EXIT) {
+        "退出时备份"
     } else if name.starts_with(backup::PREFIX_BEFORE_RESTORE) {
         "恢复前自动备份"
     } else if name.starts_with(backup::PREFIX_BEFORE_IMPORT) {
@@ -65,8 +48,11 @@ fn kind_label(name: &str) -> &'static str {
         "合并前自动备份"
     } else if name.starts_with(backup::PREFIX_PRE_MIGRATE) {
         "升级数据结构前自动备份"
+    } else if name.starts_with(backup::PREFIX_AUTO) {
+        // 旧版本每次启动都会留一份，老的数据目录里还有
+        "启动时自动备份（旧版本）"
     } else {
-        "启动时自动备份"
+        "自动备份"
     }
 }
 
@@ -195,12 +181,7 @@ impl BackupPage {
 
     /// 另存一份到别的位置（例如 U 盘）。系统弹出选择文件夹的对话框，选好后备份在后台做。
     pub fn backup_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择存放备份的文件夹（例如 U 盘）".into()),
-        });
+        let receiver = cx.prompt_for_paths(crate::support::pick_folder());
         let service = Arc::clone(&self.service);
         cx.spawn_in(window, async move |this, cx| {
             // 取消选择、或者打不开选择框时什么都不做
@@ -255,6 +236,8 @@ impl BackupPage {
         confirm(
             "用备份恢复数据？",
             vec![
+                // 第一条是最要紧的话：对话框把它放在最上面，配警示图标、加粗
+                "恢复之后，现在的全部数据会被备份里的内容替换，这一步撤不回来。".to_string(),
                 format!("将用「{name}」（{}）覆盖现在的全部数据。", time_of(&name)),
                 "恢复之前，程序会先把现在的数据自动另存一份；需要时可以用它再恢复回来。"
                     .to_string(),
@@ -374,7 +357,8 @@ impl BackupPage {
                             "{}（在「系统参数」里修改；手动备份不会被自动清理）",
                             self.keep
                         ),
-                    )),
+                    ))
+                    .child(line("备份时机", "退出程序时先询问、同意后备份；导入、合并、恢复和升级数据结构之前自动备份。")),
             )
             .into_any_element()
     }
@@ -388,8 +372,9 @@ impl BackupPage {
                 "备份列表",
                 Some(format!("共 {} 份，新的在前", self.backups.len()).into()),
                 div().h_flex().items_center().gap_2().child(
-                    standard_button("backup-restore")
-                        .danger()
+                    // 恢复会覆盖现在的全部数据，是不可逆的操作：红字、透明底（平时不抢眼），
+                    // 真正点下去还有一次写明影响范围的确认
+                    quiet_danger_button("backup-restore", cx)
                         .label("用选中的备份恢复…")
                         .disabled(self.selected.is_none())
                         .on_click(cx.listener(|this, _, window, cx| this.restore(window, cx))),
@@ -401,7 +386,7 @@ impl BackupPage {
             })
             .when(self.backups.is_empty() && self.load_error.is_none(), |card| {
                 card.child(div().flex_1().child(widgets::nothing_here(
-                    "还没有备份。点右上角的「立即备份」做一份；程序每次启动、导入、合并、恢复之前也会自动备份。",
+                    "还没有备份。点右上角的「立即备份」做一份；以后退出程序时会询问要不要备份，导入、合并、恢复之前也会自动备份。",
                     cx,
                 )))
             })
@@ -429,7 +414,7 @@ impl Render for BackupPage {
             .gap_4()
             .child(widgets::page_header(
                 "备份与恢复",
-                "程序启动、导入、合并、恢复之前都会自动备份数据；这里可以手动再备一份，或者用一份备份把数据恢复回去。",
+                "退出程序时会询问要不要备份；导入、合并、恢复之前自动备份。这里可以手动再备一份，或者用一份备份把数据恢复回去。",
                 cx,
             ))
             .child(self.render_locations(cx))

@@ -34,6 +34,7 @@ pub struct RosterRules {
 
 impl RosterRules {
     /// 默认口径（使用者 2026-12-19 确认）：在职名册含在岗和待岗，内退人员单独成表、不计入在职人数。
+    /// 退休是独立状态（使用者 2026-12-21 定），仍归入离职人员花名册，上报的表格不变。
     pub fn default_rules() -> Self {
         let rule = |code: &str, counts_as_active, roster| {
             (
@@ -51,6 +52,7 @@ impl RosterRules {
                 rule(status::EARLY_RETIRED, false, RosterKind::EarlyRetired),
                 rule(status::NOT_JOINED, false, RosterKind::NotJoined),
                 rule(status::LEFT, false, RosterKind::Left),
+                rule(status::RETIRED, false, RosterKind::Left),
             ],
         }
     }
@@ -120,36 +122,82 @@ impl RosterRules {
     }
 }
 
-/// 法定退休年龄表的一条：某个性别的退休年龄。由使用者按现行政策录入，系统不预置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 法定退休年龄表的一条：某一个退休年龄类别。由使用者按现行政策录入，系统不预置。
+///
+/// 2026-12-21 起一行除了性别和岁数，还可以带渐进式延迟的规则和一个编码、名称（见 [`crate::retirement`]）。
+/// 升级前录入的表只有性别和岁数：缺的几项按"不延迟、没有编码和名称"读出来，照样能用。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetirementRule {
+    /// 类别的编码（如 `male`、`female_55`），员工的"退休年龄类别"指它；旧格式的表没有编码，见 [`Self::key`]。
+    #[serde(default)]
+    pub code: String,
+    /// 类别的名称，如"男职工""女职工（原法定 55 岁）"；旧格式的表没有名称，见 [`Self::label`]。
+    #[serde(default)]
+    pub name: String,
     /// 性别编码（数据字典「性别」）。
     pub gender: String,
+    /// 改革前的法定退休年龄：岁。
     pub years: i32,
-    /// 退休年龄里不足一年的月数。
+    /// 改革前的法定退休年龄里不足一年的月数。
     #[serde(default)]
     pub months: i32,
+    /// 渐进式延迟：每几个月出生的人，法定退休年龄推迟 1 个月；0 表示不延迟（旧格式的表都是 0）。
+    #[serde(default)]
+    pub delay_step: i32,
+    /// 最多推迟多少个月；0 表示不延迟。
+    #[serde(default)]
+    pub max_delay: i32,
 }
 
-/// 按退休年龄表推算退休日期：出生日期加上退休年龄；出生日在月末（如 31 日）而退休当月没那么多天时，
-/// 取当月最后一天。
+impl RetirementRule {
+    /// 这一行的标识：有编码用编码，旧格式的行按"性别-岁-月"现算一个（同一张表里不重复即可）。
+    pub fn key(&self) -> String {
+        if !self.code.trim().is_empty() {
+            return self.code.trim().to_string();
+        }
+        let months = if self.months > 0 {
+            format!("-{}m", self.months)
+        } else {
+            String::new()
+        };
+        format!("{}-{}{}", self.gender, self.years, months)
+    }
+
+    /// 这一行的名称：没有名称时按性别和岁数现写一个（"female 55 岁"）。
+    pub fn label(&self) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().to_string();
+        }
+        let gender = match self.gender.as_str() {
+            "male" => "男",
+            "female" => "女",
+            other => other,
+        };
+        if self.months > 0 {
+            format!(
+                "{gender} {years} 岁 {months} 个月",
+                years = self.years,
+                months = self.months
+            )
+        } else {
+            format!("{gender} {years} 岁", years = self.years)
+        }
+    }
+
+    /// 改革前的法定退休年龄，折成月数。
+    pub fn original_months(&self) -> i32 {
+        self.years * 12 + self.months
+    }
+}
+
+/// 按退休年龄表里的第一行同性别规则，算改革前的法定退休日期（不含渐进式延迟）。
+/// 出生日期加上退休年龄；出生日在月末（如 31 日）而退休当月没那么多天时，取当月最后一天。
+///
+/// 现行的法定退休日期（含延迟）按人算，见 [`crate::retirement`]；这里只给还没有类别和延迟规则的场合用
+/// （单元测试和一些只要"原法定"日期的地方）。
 pub fn retirement_date(birth: Date, gender: &str, rules: &[RetirementRule]) -> Option<Date> {
     let rule = rules.iter().find(|rule| rule.gender == gender)?;
-    let index = YearMonth::of(birth).index() + rule.years * 12 + rule.months;
-    let first = YearMonth::from_index(index)?.first_day()?;
-    let day = i32::from(birth.day()).min(i32::from(first.days_in_month()));
-    dates::add_days(first, day - 1)
-}
-
-/// 距离退休还有多少个整月（不足一个月不算）；已经过了退休日期的是负数。
-pub fn months_until_retirement(
-    birth: Date,
-    gender: &str,
-    rules: &[RetirementRule],
-    as_of: Date,
-) -> Option<i32> {
-    let retire = retirement_date(birth, gender, rules)?;
-    Some(YearMonth::of(as_of).months_until(YearMonth::of(retire)))
+    crate::retirement::original_date(birth, rule)
 }
 
 /// 名册要用到的字典信息，由调用方按库里的字典提供。
@@ -186,6 +234,10 @@ pub struct RosterOptions<'a> {
     /// 是否导出敏感列的完整值（导出完整值要单独勾选、二次确认并记日志）。
     pub reveal_sensitive: bool,
     pub retirement_rules: &'a [RetirementRule],
+    /// 延迟退休政策的起始年月（算法定退休日期用）。
+    pub policy_start: YearMonth,
+    /// 内退名册"距离退休时间"按改革前的法定年龄算；默认按改革后的（含延迟）。
+    pub retirement_age_original: bool,
 }
 
 impl Default for RosterOptions<'_> {
@@ -196,6 +248,8 @@ impl Default for RosterOptions<'_> {
             mask: MaskRules::default(),
             reveal_sensitive: false,
             retirement_rules: &[],
+            policy_start: crate::retirement::CURRENT_POLICY_START,
+            retirement_age_original: false,
         }
     }
 }
@@ -646,13 +700,23 @@ pub fn build_row(
         }
         RosterKind::EarlyRetired => {
             let early = person.early_retirement.filter(|record| !record.voided);
+            // 距离退休还有多少个月：按这个人的退休年龄类别（没设置时按性别估算的那一行）算，
+            // 改革前还是改革后的法定年龄由参数决定；表头沿用现有表格的写法
             let months = input.birth_date.and_then(|birth| {
-                months_until_retirement(
+                let (rule, _) = crate::retirement::resolve_rule(
+                    input.retirement_category.as_deref(),
                     birth,
-                    input.gender.as_deref().unwrap_or_default(),
+                    input.gender.as_deref(),
                     options.retirement_rules,
-                    options.cutoff,
-                )
+                    options.policy_start,
+                )?;
+                let dates = crate::retirement::dates(birth, rule, options.policy_start)?;
+                let retire_on = if options.retirement_age_original {
+                    dates.original_on
+                } else {
+                    dates.statutory_on
+                };
+                Some(YearMonth::of(options.cutoff).months_until(YearMonth::of(retire_on)))
             });
             vec![
                 Integer(i64::from(seq)),
@@ -776,6 +840,7 @@ mod tests {
             gender: gender.to_string(),
             years,
             months,
+            ..RetirementRule::default()
         }
     }
 
@@ -1029,23 +1094,53 @@ mod tests {
     }
 
     #[test]
-    fn months_to_retirement_count_whole_months() {
-        let rules = [retirement("male", 60, 3)];
-        // 1970-06-15 出生，2030-09-15 退休；截止到 2026-12-18 是 45 个月
-        assert_eq!(
-            months_until_retirement(date(1970, 6, 15), "male", &rules, date(2026, 12, 18)),
-            Some(45)
-        );
-        // 1960-06-15 出生，2020-09-15 退休；截止到 2026-12-18 已过 75 个月，是负数
-        assert_eq!(
-            months_until_retirement(date(1960, 6, 15), "male", &rules, date(2026, 12, 18)),
-            Some(-75)
-        );
-        assert_eq!(
-            months_until_retirement(date(1970, 6, 15), "male", &[], date(2026, 12, 18)),
-            None,
-            "没录退休年龄表就不算"
-        );
+    fn early_retired_months_follow_the_policy_and_the_person_s_category() {
+        // 1988-04-12 出生的男职工，内退；截止到 2026-12-18
+        let mut data = input(status::EARLY_RETIRED);
+        let employee = Employee::new(data.clone());
+        let person = RosterPerson {
+            employee: &employee,
+            unit_name: "示例单位",
+            department_name: "财务部",
+            position_name: "部门经理",
+            job_grade: None,
+            track_name: None,
+            contracts: &[],
+            education: &[],
+            qualifications: &[],
+            departure: None,
+            early_retirement: None,
+            assessments: &[],
+        };
+        let policy = crate::retirement::current_policy_rules();
+        let options = |original: bool| RosterOptions {
+            cutoff: date(2026, 12, 18),
+            retirement_rules: &policy,
+            retirement_age_original: original,
+            ..RosterOptions::default()
+        };
+        let months = |person: &RosterPerson, options: &RosterOptions| {
+            texts(&build_row(
+                RosterKind::EarlyRetired,
+                person,
+                &FakeContext,
+                options,
+                1,
+            ))[6]
+                .clone()
+        };
+        // 默认按改革后的法定年龄：63 岁，2051-04-12 退休，292 个月
+        assert_eq!(months(&person, &options(false)), "292");
+        // 参数选了"改革前"：60 岁，2048-04-12 退休，256 个月
+        assert_eq!(months(&person, &options(true)), "256");
+        // 明确设置了类别"原 50 岁的女职工"：按那一行算（55 岁，2043-04-12，196 个月），不看性别
+        data.retirement_category = Some("female_50".to_string());
+        let employee = Employee::new(data);
+        let person = RosterPerson {
+            employee: &employee,
+            ..person
+        };
+        assert_eq!(months(&person, &options(false)), "196");
     }
 
     #[test]

@@ -134,9 +134,11 @@ impl RecordKind {
         }
     }
 
-    /// 作废之后会怎样：二次确认对话框里逐条列出。
+    /// 作废之后会怎样：二次确认对话框里逐条列出。第一条是最要紧的话（见 `support::impact_block`）。
     pub(super) fn void_impact(self, what: &str) -> Vec<String> {
         vec![
+            "作废撤不回来：确属误作废时，只能重新补录这条记录，或者从作废之前的备份恢复。"
+                .to_string(),
             format!(
                 "作废后，这条记录（{what}）不再显示在这名员工的档案里，相关统计和提醒随之变化。"
             ),
@@ -374,8 +376,11 @@ impl RecordForm {
 
         // 任何一项一改，上一次的问题提示就该消失
         for state in text_states(&fields, cx) {
-            cx.subscribe_in(&state, window, |this, _, _: &InputEvent, _, cx| {
-                this.clear_problems(cx);
+            cx.subscribe_in(&state, window, |this, _, event: &InputEvent, _, cx| {
+                // 只认内容改动：光标移进、移出不清提示（见 support::content_changed）
+                if crate::support::content_changed(event) {
+                    this.clear_problems(cx);
+                }
             })
             .detach();
         }

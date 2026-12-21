@@ -7,6 +7,13 @@
 //! - 表格更窄时保持基准宽度，由表格自己横向滚动；
 //! - 使用者拖动列边界之后，被拖的那一列保持拖出来的宽度，它的基准宽度跟着更新，
 //!   其余各列按比例让出或补上宽度——之后窗口再变宽变窄，仍按新的基准宽度分配。
+//!
+//! 另外让表格在卡片底部按整行收口：表格容器的高度不是行高的整数倍时，最后一行会被切掉
+//! 一截（员工档案页在 1366 × 768 下露出 19px 的半个字），看上去像被下面的说明文字压住了。
+//! 做法是排版后量出容器的高度，把不足一行的那一小段算出来，作为容器的下内边距留白。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::table::{TableDelegate, TableState};
@@ -14,8 +21,32 @@ use gpui_kit::{
     App, Div, ElementId, Entity, InteractiveElement, Pixels, Stateful, Styled, div, px,
 };
 
+use crate::metrics::{HEADER_ROW_HEIGHT, ROW_HEIGHT};
+
 /// 一列最窄多少，免得被拖得看不见。
 pub(crate) const MIN_COLUMN_WIDTH: f32 = 48.;
+
+/// 各列铺满表格时留出的余量（像素）。
+///
+/// 各列宽度加起来正好等于表格宽度时，表格引擎仍然会判定"可以横向滚动"一点点，底部出现一条
+/// 拉满的横向滚动条（行数少的表尤其显眼，2026-12-19 在组织页的单位表、到期提醒表上看到）。
+/// 这一点溢出来自引擎内部的累加，具体来源没有查清，只量到了大小：留 0.5px 时单位表好了、
+/// 到期提醒表还在；留 2px 之后两处都不再出现。铺满时少分这 2px 肉眼看不出来：行底色和
+/// 表头都是整行铺的，只是最右一列的文字离右边缘多 2px。以后再有表出现这种滚动条，先加大这里。
+const FILL_SLACK: f32 = 2.;
+
+thread_local! {
+    /// 每张表最近一次排版时，容器底部不足一行的那一小段（表格实体编号 → 像素）。
+    /// 画元素时读它来写下内边距；排版后再按量到的高度更新。
+    static BOTTOM_TRIM: RefCell<HashMap<u64, f32>> = RefCell::new(HashMap::new());
+}
+
+/// 容器高 `height` 时，按"表头 + 整数行"收口后底部多出来的一小段。
+fn bottom_trim(height: f32) -> f32 {
+    let body = (height - f32::from(HEADER_ROW_HEIGHT)).max(0.);
+    let row = f32::from(ROW_HEIGHT);
+    (body - (body / row).floor() * row).max(0.)
+}
 
 /// 表格最后一列后面的占位元素，交给 [`TableDelegate::render_last_empty_col`]。
 ///
@@ -75,15 +106,13 @@ impl ColumnWidths {
         let dragged_width = f32::from(dragged[ix]);
         let old_base = self.base[ix];
         let total_base: f32 = self.base.iter().sum();
-        let extra = self
-            .table_width
-            .map_or(0., |width| (f32::from(width) - total_base).max(0.));
+        let fill = self.fill_width().unwrap_or_default();
+        let extra = (fill - total_base).max(0.);
 
         // 表格没有被撑满时，列宽就是基准宽度；
         // 被撑满时，新宽度里有一部分是分到的多余宽度，要换算回去才能让这一列保持拖出来的宽度。
         let new_base = if extra > 0. {
-            let table_width = f32::from(self.table_width.unwrap_or_default());
-            let rest = table_width - dragged_width;
+            let rest = fill - dragged_width;
             if rest > 1. {
                 dragged_width * (total_base - old_base) / rest
             } else {
@@ -98,15 +127,20 @@ impl ColumnWidths {
         self.layout()
     }
 
+    /// 最近一次排版时各列可以铺满的宽度：表格的实际宽度去掉 [`FILL_SLACK`]；还没排过版时是 `None`。
+    fn fill_width(&self) -> Option<f32> {
+        self.table_width
+            .map(|width| (f32::from(width) - FILL_SLACK).max(0.))
+    }
+
     /// 按基准宽度和表格宽度算出各列宽度，返回和上一次相比是否有变化。
     fn layout(&mut self) -> bool {
-        let Some(table_width) = self.table_width else {
+        let Some(table_width) = self.fill_width() else {
             return false;
         };
         let Some(last) = self.base.len().checked_sub(1) else {
             return false;
         };
-        let table_width = f32::from(table_width);
         let total_base: f32 = self.base.iter().sum();
         let extra = (table_width - total_base).max(0.);
         let mut used = 0f32;
@@ -115,7 +149,7 @@ impl ColumnWidths {
             .iter()
             .enumerate()
             .map(|(ix, base)| {
-                // 最后一列补掉舍入误差，各列加起来正好等于表格宽度
+                // 最后一列补掉舍入误差，各列加起来正好等于可以铺满的宽度
                 let width = if ix == last {
                     (table_width - used).max(*base)
                 } else {
@@ -191,6 +225,10 @@ pub(crate) fn host<D: FitsColumns, P: 'static>(
 ) -> Stateful<Div> {
     let table = table.clone();
     let page = page.clone();
+    let table_id = table.entity_id().as_u64();
+    let trim = BOTTOM_TRIM
+        .with(|trims| trims.borrow().get(&table_id).copied())
+        .unwrap_or(0.);
     div()
         // 组件库把表格根节点的编号写死成 "table"（见 DataTable::render），同屏放两张表
         // 就会撞号：无障碍激活时（中文输入法这类客户端接入就会）调试版直接崩溃，
@@ -203,9 +241,23 @@ pub(crate) fn host<D: FitsColumns, P: 'static>(
         .flex_1()
         .min_h_0()
         .h_full()
+        // 底部留出不足一行的那一小段，表格在整行处收口；留白透出卡片的底色
+        .pb(px(trim))
         .on_prepaint(move |bounds, window, cx| {
+            // 容器的高度不含下内边距的影响（高度由外层定），每帧按实量重算
+            let trim = bottom_trim(f32::from(bounds.size.height));
+            let trim_changed = BOTTOM_TRIM.with(|trims| {
+                let mut trims = trims.borrow_mut();
+                let old = trims.get(&table_id).copied();
+                if old.is_none_or(|old| (old - trim).abs() > 0.5) {
+                    trims.insert(table_id, trim);
+                    true
+                } else {
+                    false
+                }
+            });
             let changed = after_layout(&table, bounds.size.width, cx);
-            if changed {
+            if changed || trim_changed {
                 window.on_next_frame(move |_, cx| page.update(cx, |_, cx| cx.notify()));
             }
         })
@@ -214,6 +266,17 @@ pub(crate) fn host<D: FitsColumns, P: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 容器高"表头 + 7 行 + 半行"时，底部留白正好是那半行；正好是整行时什么都不留。
+    #[test]
+    fn bottom_trim_is_the_part_of_a_row_that_does_not_fit() {
+        let header = f32::from(HEADER_ROW_HEIGHT);
+        let row = f32::from(ROW_HEIGHT);
+        assert_eq!(bottom_trim(header + 7. * row + 19.), 19.);
+        assert_eq!(bottom_trim(header + 8. * row), 0.);
+        // 连表头都放不下时不留白（这种情况表格自己会滚动）
+        assert_eq!(bottom_trim(20.), 0.);
+    }
 
     /// 三列，基准宽度 100 / 200 / 60，合计 360。
     fn widths() -> ColumnWidths {
@@ -246,20 +309,27 @@ mod tests {
         let mut widths = widths();
         assert!(widths.fit(px(540.)));
         let widths = current(&widths);
-        assert!((f32::from(widths[0]) - 150.).abs() < 0.01, "{widths:?}");
-        assert!((f32::from(widths[1]) - 300.).abs() < 0.01, "{widths:?}");
-        assert!((f32::from(widths[2]) - 90.).abs() < 0.01, "{widths:?}");
+        // 多出来的宽度按 100 : 200 : 60 分给三列（铺满时留出 FILL_SLACK，见下）
+        let fill = 540. - FILL_SLACK;
+        for (width, base) in widths.iter().zip([100., 200., 60.]) {
+            assert!(
+                (f32::from(*width) - base * fill / 360.).abs() < 0.05,
+                "{widths:?}"
+            );
+        }
     }
 
     #[test]
     fn filled_widths_add_up_to_the_table_width() {
         let mut widths = widths();
-        for table_width in [360., 361., 500., 777.5, 2000.] {
+        for table_width in [362., 500., 777.5, 2000.] {
             widths.fit(px(table_width));
             let filled = current(&widths);
+            // 铺满时留一丝余量（见 FILL_SLACK），各列合计比表格宽度少不到半像素
+            let expected = table_width - FILL_SLACK;
             assert!(
-                (total(&widths) - table_width).abs() < 0.5,
-                "表格宽 {table_width} 时各列合计应为 {table_width}，实际 {filled:?}"
+                (total(&widths) - expected).abs() < 0.5,
+                "表格宽 {table_width} 时各列合计应为 {expected}，实际 {filled:?}"
             );
             for (width, base) in filled.iter().zip([100., 200., 60.]) {
                 assert!(f32::from(*width) + 0.01 >= base, "{filled:?}");
@@ -286,22 +356,29 @@ mod tests {
     fn dragged_column_keeps_its_width_and_the_others_give_way() {
         let mut widths = widths();
         assert!(widths.fit(px(540.)));
-        // 使用者把第 1 列从 150 拖到 250，第 2 列被挤到 200
+        // 使用者把第 1 列拖到 250，其余两列让出地方
         assert!(widths.resize_finished(&[px(250.), px(200.), px(90.)]));
         let filled = current(&widths);
-        assert!((f32::from(filled[0]) - 250.).abs() < 0.01, "{filled:?}");
-        assert!((total(&widths) - 540.).abs() < 0.5, "{filled:?}");
-        // 其余两列按原来的比例分担让出来的 50：300 : 90
-        let given_1 = 300. - f32::from(filled[1]);
-        let given_2 = 90. - f32::from(filled[2]);
-        assert!(given_1 > 0. && given_2 > 0., "{filled:?}");
-        assert!((given_1 / given_2 - 300. / 90.).abs() < 0.05, "{filled:?}");
+        assert!((f32::from(filled[0]) - 250.).abs() < 0.05, "{filled:?}");
+        assert!(
+            (total(&widths) - (540. - FILL_SLACK)).abs() < 0.1,
+            "{filled:?}"
+        );
+        // 其余两列按原来的比例（200 : 60）分剩下的宽度
+        let rest = f32::from(filled[1]) + f32::from(filled[2]);
+        assert!(
+            (f32::from(filled[1]) / rest - 200. / 260.).abs() < 0.001,
+            "{filled:?}"
+        );
 
         // 之后窗口再变宽，第 1 列仍然按新的基准宽度参与分配
         assert!(widths.fit(px(1040.)));
         let filled = current(&widths);
         assert!(f32::from(filled[0]) > 250., "{filled:?}");
-        assert!((total(&widths) - 1040.).abs() < 0.5, "{filled:?}");
+        assert!(
+            (total(&widths) - (1040. - FILL_SLACK)).abs() < 0.1,
+            "{filled:?}"
+        );
     }
 
     #[test]
@@ -313,16 +390,23 @@ mod tests {
         // 之后表格变宽，第 1 列按新的基准宽度 140 参与分配
         assert!(widths.fit(px(600.)));
         let filled = current(&widths);
-        assert!((f32::from(filled[0]) - 210.).abs() < 0.01, "{filled:?}");
-        assert!((f32::from(filled[1]) - 300.).abs() < 0.01, "{filled:?}");
-        assert!((f32::from(filled[2]) - 90.).abs() < 0.01, "{filled:?}");
+        let fill = 600. - FILL_SLACK;
+        for (width, base) in filled.iter().zip([140., 200., 60.]) {
+            assert!(
+                (f32::from(*width) - base * fill / 400.).abs() < 0.05,
+                "{filled:?}"
+            );
+        }
     }
 
     #[test]
     fn a_report_without_any_change_is_ignored() {
         let mut widths = widths();
         assert!(widths.fit(px(540.)));
-        assert!(!widths.resize_finished(&[px(150.), px(300.), px(90.)]));
+        // 表格报上来的就是现在各列的宽度：什么都不用改
+        let unchanged = current(&widths);
+        assert!(!widths.resize_finished(&unchanged));
+        assert_eq!(current(&widths), unchanged);
     }
 
     #[test]
@@ -336,7 +420,7 @@ mod tests {
             current(&widths)
         );
         assert!(
-            (total(&widths) - 540.).abs() < 0.5,
+            (total(&widths) - (540. - FILL_SLACK)).abs() < 0.1,
             "{:?}",
             current(&widths)
         );

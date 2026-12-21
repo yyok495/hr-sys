@@ -25,7 +25,7 @@ fn main() {
             hr_ui::init(cx);
 
             // 数据目录：环境变量指定的位置优先，否则程序旁边的 data，再否则 %LOCALAPPDATA%\HR_SYS。
-            // 打开时会自动备份、更新结构、首次启动预置字典。
+            // 打开时按需更新结构（更新之前自动备份）、首次启动预置字典；备份在退出程序时先问、同意再做。
             let (service, notes) = match hr_app::HrService::open_default() {
                 Ok((service, startup)) => (service, startup.notices()),
                 // 没有可用的数据位置，或者数据库打不开：开一个窗口说明原因，不带着问题往下走

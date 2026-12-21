@@ -119,7 +119,7 @@ pub struct ContractsPage {
     load_error: Option<String>,
     /// 到期情况筛选；"全部"是不限。
     state: Entity<SelectState<Vec<String>>>,
-    /// 是否连不算在职的人（已离职、内退、未正式入职）一起列出来。
+    /// 是否连不算在职的人（已离职、退休、内退、未正式入职）一起列出来。
     include_inactive: bool,
     table: Entity<TableState<GridTable>>,
 }
@@ -325,7 +325,7 @@ impl ContractsPage {
             ))
             .child(
                 Checkbox::new("contracts-include-inactive")
-                    .label("包含已离职、内退、未正式入职的人员")
+                    .label("包含已离职、退休、内退、未正式入职的人员")
                     .checked(self.include_inactive)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_inactive = *checked;

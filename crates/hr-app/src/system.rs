@@ -254,6 +254,34 @@ impl HrService {
         Ok(target)
     }
 
+    /// 退出程序时做的备份：使用者在退出的询问里选了"备份并退出"才做（使用者 2026-12-19 的要求，
+    /// 取代了以前每次启动自动备份）。放到备份目录，和迁移前、恢复前的备份一起按保留份数轮转；
+    /// 手动备份不参与轮转。
+    pub fn backup_on_exit(&self) -> Result<PathBuf, AppError> {
+        let target = {
+            let storage = self.lock_storage()?;
+            let ctx = Context::load(storage.connection())?;
+            let keep: u32 = ctx.value("backup.keep").trim().parse().unwrap_or(10);
+            storage.backup_rotating(
+                &backup_dir(&ctx, &self.data_dir),
+                backup::PREFIX_EXIT,
+                &hr_domain::clock::now_text(),
+                keep,
+            )?
+        };
+        self.transaction(|tx| {
+            self.audit(
+                tx,
+                codes::audit::BACKUP,
+                ENTITY_BACKUP,
+                "",
+                format!("退出时备份：{}", target.display()),
+                "",
+            )
+        })?;
+        Ok(target)
+    }
+
     /// 用一个备份文件覆盖当前的数据，返回恢复前自动做的那份备份的位置。
     ///
     /// 恢复是不可逆的：先把现在的数据备份一份，这一步没做成就不恢复。备份是更新版本的程序
@@ -341,19 +369,22 @@ fn headcount_rows(
     let mut counts: BTreeMap<CountKey, i64> = BTreeMap::new();
     for employee in repo::employee::employees(conn, &repo::employee::EmployeeQuery::default())? {
         let input = &employee.input;
-        // 月末之后才进本公司的，那个月末还没有这个人
-        if input
-            .company_entry_date
-            .is_some_and(|entry| entry > month_end)
-        {
-            continue;
-        }
-        // 月末之前（含当天）已经离开的，那个月末已经没有这个人
-        let left_before = match repo::records::departure(conn, employee.id, false)? {
-            Some(departure) => departure.leave_date <= month_end,
-            None => false,
-        };
-        if left_before {
+        // 那个月月末在不在职：最初入职要在月末之前；月末之前离开过的话，要看月末之前有没有复职回来
+        // （判断办法是领域层的 `employment::employed_on`，复职的人"进入本公司时间"是最近一次入职，
+        //   所以这里用最初入职日期）
+        let leaves: Vec<hr_domain::civil::Date> =
+            repo::records::live_departures(conn, employee.id)?
+                .into_iter()
+                .map(|departure| departure.leave_date)
+                .collect();
+        let rehires = repo::records::rehire_dates(conn, employee.id)?;
+        let employed = hr_domain::employment::employed_on(
+            month_end,
+            input.first_entry_date.or(input.company_entry_date),
+            &leaves,
+            &rehires,
+        );
+        if !employed {
             continue;
         }
         *counts

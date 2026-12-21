@@ -1,7 +1,9 @@
 //! 在岗状态之间的流转：哪些变动允许办、办的时候登记成哪一种变动。
 //!
-//! 流转表存在系统参数里，使用者可以改；默认的那张是使用者 2026-12-19 确认的：
-//! 未入职→在岗；在岗→内退、待岗、离职（含退休）；待岗→在岗（复岗）、离职；内退→离职（退休）。
+//! 流转表存在系统参数里，使用者可以改。默认的那张有两处来源：2026-12-19 使用者确认的部分
+//! （未入职→在岗；在岗→内退、待岗、离职；待岗→在岗（复岗）、离职；内退→离职），
+//! 以及 2026-12-20 终端用户评审后使用者 2026-12-21 定的两项：退休是独立状态（在岗、待岗、内退→退休），
+//! 离职和退休的人可以复职（离职、退休→在岗）。
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,30 @@ fn transition(from: &str, to: &str, change_types: &[&str]) -> Transition {
 
 /// 默认的流转表。
 pub fn default_transitions() -> Vec<Transition> {
+    use codes::change_type as change;
+    use codes::status;
+    vec![
+        transition(status::NOT_JOINED, status::ON_DUTY, &[change::ONBOARD]),
+        transition(
+            status::ON_DUTY,
+            status::EARLY_RETIRED,
+            &[change::EARLY_RETIRE],
+        ),
+        transition(status::ON_DUTY, status::STANDBY, &[change::STANDBY]),
+        transition(status::ON_DUTY, status::LEFT, &[change::LEAVE]),
+        transition(status::ON_DUTY, status::RETIRED, &[change::RETIRE]),
+        transition(status::STANDBY, status::ON_DUTY, &[change::RESUME]),
+        transition(status::STANDBY, status::LEFT, &[change::LEAVE]),
+        transition(status::STANDBY, status::RETIRED, &[change::RETIRE]),
+        transition(status::EARLY_RETIRED, status::LEFT, &[change::LEAVE]),
+        transition(status::EARLY_RETIRED, status::RETIRED, &[change::RETIRE]),
+        transition(status::LEFT, status::ON_DUTY, &[change::REHIRE]),
+        transition(status::RETIRED, status::ON_DUTY, &[change::REHIRE]),
+    ]
+}
+
+/// 升级前的默认流转表（退休还并入"离职"的那一版）。迁移脚本用它判断库里的流转表是不是没改过。
+pub fn previous_transitions() -> Vec<Transition> {
     use codes::change_type as change;
     use codes::status;
     vec![
@@ -121,9 +147,22 @@ impl TransitionTable {
     }
 }
 
-/// 状态不变、只调整部门 / 职务 / 职级 / 类别：在职类的状态都可以，已离职和未入职的不行。
+/// 离职、退休：办理这两种状态时要顺带登记离职信息（离职原因、经济补偿）。
+pub fn is_departure(status: &str) -> bool {
+    matches!(status, codes::status::LEFT | codes::status::RETIRED)
+}
+
+/// 从离职、退休回到在岗：这是复职，要登记本次入职日期。
+pub fn is_rehire(from: &str, to: &str) -> bool {
+    to == codes::status::ON_DUTY && is_departure(from)
+}
+
+/// 状态不变、只调整部门 / 职务 / 职级 / 类别：在职类的状态都可以，已离职、退休和未入职的不行。
 pub fn adjustment_allowed(status: &str) -> bool {
-    !matches!(status, codes::status::LEFT | codes::status::NOT_JOINED)
+    !matches!(
+        status,
+        codes::status::LEFT | codes::status::RETIRED | codes::status::NOT_JOINED
+    )
 }
 
 /// 预置取值的名称，提示文字里用。使用者改过名称的，界面层会按字典重新翻译。
@@ -134,6 +173,7 @@ pub fn status_label(code: &str) -> &'static str {
         codes::status::STANDBY => "待岗",
         codes::status::NOT_JOINED => "未入职",
         codes::status::LEFT => "离职",
+        codes::status::RETIRED => "退休",
         _ => "未知状态",
     }
 }
@@ -152,6 +192,7 @@ pub fn change_type_label(code: &str) -> &'static str {
         codes::change_type::RESUME => "复岗",
         codes::change_type::LEAVE => "离职",
         codes::change_type::RETIRE => "退休",
+        codes::change_type::REHIRE => "复职",
         _ => "未知变动",
     }
 }
@@ -177,9 +218,14 @@ mod tests {
             (status::ON_DUTY, status::EARLY_RETIRED),
             (status::ON_DUTY, status::STANDBY),
             (status::ON_DUTY, status::LEFT),
+            (status::ON_DUTY, status::RETIRED),
             (status::STANDBY, status::ON_DUTY),
             (status::STANDBY, status::LEFT),
+            (status::STANDBY, status::RETIRED),
             (status::EARLY_RETIRED, status::LEFT),
+            (status::EARLY_RETIRED, status::RETIRED),
+            (status::LEFT, status::ON_DUTY),
+            (status::RETIRED, status::ON_DUTY),
         ];
         assert_eq!(table.transitions().len(), allowed.len());
         for (from, to) in allowed {
@@ -188,13 +234,29 @@ mod tests {
     }
 
     #[test]
+    fn the_previous_table_is_the_one_confirmed_before_retirement_became_its_own_status() {
+        // 迁移脚本靠它判断库里的流转表有没有被使用者改过
+        let old = previous_transitions();
+        assert_eq!(old.len(), 7);
+        assert_ne!(old, default_transitions());
+        assert_eq!(
+            old.iter()
+                .find(|row| row.from == status::EARLY_RETIRED && row.to == status::LEFT)
+                .map(|row| row.change_types.clone()),
+            Some(vec![change::RETIRE.to_string(), change::LEAVE.to_string()])
+        );
+    }
+
+    #[test]
     fn transitions_outside_the_table_are_rejected_with_a_readable_message() {
         let table = TransitionTable::default_table();
-        // 内退不能复岗；未入职不能直接离职；离职是终点
+        // 内退不能直接回在岗；未入职不能直接离职、退休；退休、离职之间不能互转；待岗不能内退
         for (from, to) in [
             (status::EARLY_RETIRED, status::ON_DUTY),
             (status::NOT_JOINED, status::LEFT),
-            (status::LEFT, status::ON_DUTY),
+            (status::NOT_JOINED, status::RETIRED),
+            (status::LEFT, status::RETIRED),
+            (status::RETIRED, status::LEFT),
             (status::STANDBY, status::EARLY_RETIRED),
         ] {
             let error = table.check(from, to, None).expect_err("不应允许");
@@ -210,9 +272,10 @@ mod tests {
     #[test]
     fn the_change_type_must_fit_the_transition() {
         let table = TransitionTable::default_table();
+        // 退休、离职各有自己的目标状态，变动类型不能再互换
         assert!(
             table
-                .check(status::ON_DUTY, status::LEFT, Some(change::RETIRE))
+                .check(status::ON_DUTY, status::RETIRED, Some(change::RETIRE))
                 .is_ok()
         );
         assert!(
@@ -220,19 +283,52 @@ mod tests {
                 .check(status::ON_DUTY, status::LEFT, Some(change::LEAVE))
                 .is_ok()
         );
-        let error = table
+        // 退休、离职各有自己的目标状态，变动类型不能再互换
+        let misplaced = table
+            .check(status::ON_DUTY, status::RETIRED, Some(change::LEAVE))
+            .expect_err("办到退休不能登记成离职");
+        assert!(
+            misplaced.message.contains("不能登记为「离职」"),
+            "{}",
+            misplaced.message
+        );
+        assert!(
+            misplaced.message.contains("可以登记的是：退休"),
+            "{}",
+            misplaced.message
+        );
+        let swapped = table
+            .check(status::ON_DUTY, status::LEFT, Some(change::RETIRE))
+            .expect_err("办到离职不能登记成退休");
+        assert!(
+            swapped.message.contains("可以登记的是：离职"),
+            "{}",
+            swapped.message
+        );
+        let onboard = table
             .check(status::ON_DUTY, status::LEFT, Some(change::ONBOARD))
             .expect_err("离职不能登记成入职");
-        assert!(error.message.contains("入职"), "{}", error.message);
-        assert!(error.message.contains("离职、退休"), "{}", error.message);
+        assert!(onboard.message.contains("入职"), "{}", onboard.message);
+        assert!(onboard.message.contains("离职"), "{}", onboard.message);
+        // 复职只能登记成"复职"
+        let error = table
+            .check(status::LEFT, status::ON_DUTY, Some(change::ONBOARD))
+            .expect_err("复职不是入职");
+        assert!(error.message.contains("复职"), "{}", error.message);
+        assert!(is_rehire(status::LEFT, status::ON_DUTY));
+        assert!(is_rehire(status::RETIRED, status::ON_DUTY));
+        assert!(!is_rehire(status::STANDBY, status::ON_DUTY));
+        assert!(is_departure(status::LEFT) && is_departure(status::RETIRED));
+        assert!(!is_departure(status::EARLY_RETIRED));
     }
 
     #[test]
-    fn adjustments_are_allowed_unless_the_person_has_left_or_not_joined() {
+    fn adjustments_are_allowed_unless_the_person_has_left_retired_or_not_joined() {
         assert!(adjustment_allowed(status::ON_DUTY));
         assert!(adjustment_allowed(status::STANDBY));
         assert!(adjustment_allowed(status::EARLY_RETIRED));
         assert!(!adjustment_allowed(status::LEFT));
+        assert!(!adjustment_allowed(status::RETIRED));
         assert!(!adjustment_allowed(status::NOT_JOINED));
     }
 
@@ -252,6 +348,14 @@ mod tests {
                 status::ON_DUTY
             ),
             Some(change::RESUME.to_string())
+        );
+        assert_eq!(
+            preferred_change_type(
+                &TransitionTable::default_table(),
+                status::LEFT,
+                status::ON_DUTY
+            ),
+            Some(change::REHIRE.to_string())
         );
         let json = serde_json::to_string(&default_transitions()).expect("流转表能转成 JSON");
         let back: Vec<Transition> = serde_json::from_str(&json).expect("也能读回来");

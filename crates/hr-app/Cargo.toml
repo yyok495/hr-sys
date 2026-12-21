@@ -21,6 +21,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # 用例里要把几步写入放进同一个事务（事务对象由 hr-storage 的连接开出）
 rusqlite = { workspace = true }
+# 员工照片的解码、压缩与缩略图（已在 gpui 依赖树内）；识别入职表时解码照片和扫描件
+image = { workspace = true }
+# 识别手填的入职信息表：paddle-ocr-rs 负责找出图上的文字块，ort 用来对身份证格子、日期做"只在数字里选"的识别
+paddle-ocr-rs = { workspace = true }
+ort = { workspace = true }
 
 [lints]
 workspace = true

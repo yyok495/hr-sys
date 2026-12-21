@@ -101,6 +101,9 @@ pub struct ImportPreview {
     pub error_rows: usize,
     /// 这次导入会自动新增的单位、部门、职务、职级和取值，例如 `部门「投资部」`。
     pub new_items: Vec<String>,
+    /// `new_items` 按类别数出来的数量：类别名称和数量，例如 `("部门", 3)`，顺序和清单一致。
+    /// 界面上先只显示这一行数量，整份清单收起来。
+    pub new_item_counts: Vec<(String, usize)>,
 }
 
 /// 一次导入的结果。
@@ -119,6 +122,7 @@ pub struct ImportResult {
 struct Checked {
     sheets: Vec<Vec<CheckedPerson>>,
     new_items: Vec<String>,
+    new_item_counts: Vec<(String, usize)>,
 }
 
 impl HrService {
@@ -298,9 +302,19 @@ fn check_plan(
         }
     }
     wanted.sort_by_key(validate::Addition::order);
+    // 按类别数一遍：同一类的计到一起，顺序跟着清单
+    let mut new_item_counts: Vec<(String, usize)> = Vec::new();
+    for addition in &wanted {
+        let kind = addition.kind_label(&ctx);
+        match new_item_counts.iter_mut().find(|(found, _)| *found == kind) {
+            Some((_, count)) => *count += 1,
+            None => new_item_counts.push((kind, 1)),
+        }
+    }
     Ok(Checked {
         sheets,
         new_items: wanted.iter().map(|addition| addition.label(&ctx)).collect(),
+        new_item_counts,
     })
 }
 
@@ -353,6 +367,7 @@ fn preview_of(checked: &Checked, normalized: &[Vec<normalize::ImportPerson>]) ->
             .count(),
         error_rows: rows.iter().filter(|row| !row.errors.is_empty()).count(),
         new_items: checked.new_items.clone(),
+        new_item_counts: checked.new_item_counts.clone(),
         rows,
     }
 }

@@ -9,8 +9,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::table::{TableEvent, TableState};
-use gpui_kit::{App, Context, Entity, PathPromptOptions, Window};
+use gpui_kit::{App, Context, Entity, Window};
 
 use hr_app::{
     AppError, HrService, ImportPlan, ImportPreview, ImportResult, OnExisting, PreviewRow,
@@ -45,6 +46,13 @@ const EXISTING_OPTIONS: [(&str, &str); 3] = [
     ("update", "更新已有档案（表里空着的项保留原值）"),
     ("skip", "跳过这一行，不动已有档案"),
 ];
+
+/// 有错误的行、又没勾"自动新增"时的一句提醒：空库里还没有部门、职务时，最常见的错误就是这个。
+const ADD_MISSING_HINT: &str =
+    "如果是因为部门、职务、职级、取值库里还没有，勾上「自动新增」就会重新校验。";
+
+/// 校验的错误和提醒里会用到、却不是名册某一列的字段在画面上的名称。
+const IMPORT_ONLY_LABELS: [(&str, &str); 1] = [("contract", "合同")];
 
 /// 第一步列出来的一个工作表：它对应哪张名册，文件里的每一列对应名册的哪一列。
 pub struct SheetChoice {
@@ -141,16 +149,17 @@ fn column_options(columns: &[RosterColumn]) -> Vec<(String, String)> {
 }
 
 /// 校验结果表里"错误与提醒"一格：错误红字，提醒次要色，都写明是哪一项、为什么。
-fn issue_cell(row: &PreviewRow) -> GridCell {
+/// `label` 把校验里用的字段名换成画面上的名称（见 [`DataImportPage::field_label`]）。
+fn issue_cell<'a>(row: &'a PreviewRow, label: &dyn Fn(&'a str) -> &'a str) -> GridCell {
     let mut parts: Vec<String> = row
         .errors
         .iter()
-        .map(|(field, reason)| format!("{field}：{reason}"))
+        .map(|(field, reason)| format!("{}：{reason}", label(field)))
         .collect();
     parts.extend(
         row.warnings
             .iter()
-            .map(|(field, reason)| format!("提醒 · {field}：{reason}")),
+            .map(|(field, reason)| format!("提醒 · {}：{reason}", label(field))),
     );
     if parts.is_empty() {
         GridCell::Empty
@@ -174,8 +183,8 @@ fn action_cell(row: &PreviewRow) -> GridCell {
     GridCell::Tag(kind, row.action.label().to_string())
 }
 
-/// 校验结果表的一行。
-fn preview_cells(row: &PreviewRow) -> Vec<GridCell> {
+/// 校验结果表的一行。`label` 是字段名到画面名称的换算。
+fn preview_cells<'a>(row: &'a PreviewRow, label: &dyn Fn(&'a str) -> &'a str) -> Vec<GridCell> {
     vec![
         GridCell::text(row.sheet.clone()),
         GridCell::number(row.row_no),
@@ -183,7 +192,7 @@ fn preview_cells(row: &PreviewRow) -> Vec<GridCell> {
         GridCell::Mono(row.employee_no.clone()),
         action_cell(row),
         // 转换结果太长，不占表格的宽度，放在右边选中行的说明栏里
-        issue_cell(row),
+        issue_cell(row, label),
     ]
 }
 
@@ -205,6 +214,9 @@ pub struct DataImportPage {
     preview: Option<ImportPreview>,
     /// 校验结果表只列有错误或提醒的行。
     only_problems: bool,
+    /// 第四步"自动新增"的整份清单是否展开。默认收起、只显示按类别的数量：全列出来要占半屏，
+    /// 下面的校验结果表就只剩两三行高（使用者 2026-12-19 指出）。
+    show_new_items: bool,
     /// 校验结果表里选中的行在 [`DataImportPage::shown`] 里的下标。
     selected: Option<usize>,
     /// 校验结果表此刻显示的行在预览结果里的下标。
@@ -212,6 +224,8 @@ pub struct DataImportPage {
     result: Option<ImportResult>,
     /// 正在后台读文件、校验或写入：按钮先不许点。
     busy: bool,
+    /// 校验进行当中校验选项又改了：等这一次做完，按新的选项再校验一次。
+    recheck: bool,
     /// 这一步的问题说明（例如有两列对应到了同一项），红字留在页面里而不是弹窗。
     problem: Option<String>,
     table: Entity<TableState<GridTable>>,
@@ -233,6 +247,15 @@ impl DataImportPage {
             .iter()
             .map(|(code, name)| (code.to_string(), name.to_string()))
             .collect();
+        let existing = Choice::new(&options, Some("reject"), window, cx);
+        // 下拉里换了"已经在库里的人怎么办"，上一次的校验结果就不算数了。不订阅的话，之后写入
+        // 按的是新的选项，和使用者看过的预览不是一回事
+        cx.subscribe_in(
+            existing.entity(),
+            window,
+            |this, _, _: &SelectEvent<Vec<String>>, window, cx| this.option_changed(window, cx),
+        )
+        .detach();
         Self {
             service,
             hub: hub.clone(),
@@ -242,13 +265,15 @@ impl DataImportPage {
             file_name: String::new(),
             sheets: Vec::new(),
             add_missing: false,
-            existing: Choice::new(&options, Some("reject"), window, cx),
+            existing,
             preview: None,
             only_problems: false,
+            show_new_items: false,
             selected: None,
             shown: Vec::new(),
             result: None,
             busy: false,
+            recheck: false,
             problem: None,
             table,
         }
@@ -275,14 +300,41 @@ impl DataImportPage {
 
     // --- 第一步：选文件 ---------------------------------------------------------
 
+    /// "打印空白入职表…"：把可打印的《员工入职信息表》另存到使用者的文件夹。
+    ///
+    /// 表格按"方便识别"的版式生成（一位一格的身份证号、勾选框），打印手填后拍照，
+    /// 走"照片识别登记"。
+    pub fn save_onboarding_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.service.data_dir().to_path_buf();
+        let receiver = cx.prompt_for_new_path(&dir, Some("员工入职信息表.xlsx"));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = receiver.await else {
+                return;
+            };
+            let _ =
+                this.update_in(
+                    cx,
+                    |_, window, cx| match hr_app::onboarding::write_onboarding_form(&path) {
+                        Ok(saved) => crate::support::success(
+                            format!("已生成 {}，用 Excel / WPS 打开即可打印", saved.display()),
+                            window,
+                            cx,
+                        ),
+                        Err(error) => crate::support::failure(error.to_string(), window, cx),
+                    },
+                );
+        })
+        .detach();
+    }
+
+    /// 生成空白入职表到指定位置（界面测试用，不弹"另存为"）。
+    pub fn save_onboarding_form_to(&self, path: PathBuf) -> Result<PathBuf, AppError> {
+        hr_app::onboarding::write_onboarding_form(&path)
+    }
+
     /// "选择文件…"：系统弹出选择文件的对话框，选好后在后台读文件。
     pub fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("选择要导入的花名册（.xls 或 .xlsx）".into()),
-        });
+        let receiver = cx.prompt_for_paths(crate::support::pick_files(false));
         cx.spawn_in(window, async move |this, cx| {
             // 取消选择、或者打不开选择框时什么都不做
             let Ok(Ok(Some(mut paths))) = receiver.await else {
@@ -531,9 +583,14 @@ impl DataImportPage {
     // --- 第四步：校验与预览 -----------------------------------------------------
 
     /// 是否自动新增库里没有的档案和取值（界面测试用）。
-    pub fn set_add_missing(&mut self, add_missing: bool, cx: &mut Context<Self>) {
+    pub fn set_add_missing(
+        &mut self,
+        add_missing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.add_missing = add_missing;
-        self.invalidate_preview(cx);
+        self.option_changed(window, cx);
     }
 
     /// 身份证号已经在库里的人怎么办（界面测试用）。
@@ -549,7 +606,8 @@ impl DataImportPage {
             OnExisting::Skip => "skip",
         };
         self.existing.select(code, window, cx);
-        self.invalidate_preview(cx);
+        // 在代码里改选中项不发下拉的事件，所以这里自己走一遍
+        self.option_changed(window, cx);
     }
 
     /// 校验结果表只列有错误或提醒的行（界面测试用）。
@@ -560,12 +618,15 @@ impl DataImportPage {
         cx.notify();
     }
 
-    /// 选项一改，上一次的校验结果就不算数了。
-    fn invalidate_preview(&mut self, cx: &mut Context<Self>) {
-        self.preview = None;
-        self.selected = None;
-        self.show_rows(cx);
-        cx.notify();
+    /// 两个校验选项改了。已经校验过的话马上按新的选项重新校验：留在屏幕上的旧结果和选项对不上，
+    /// 之后写入又是按当时的选项，不是按看过的预览。校验进行当中改的，做完再按新选项来一遍
+    /// （见 [`DataImportPage::recheck`]）；还没校验过就不用管。
+    fn option_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            self.recheck = true;
+        } else if self.preview.is_some() {
+            self.check(window, cx);
+        }
     }
 
     fn on_existing(&self, cx: &App) -> OnExisting {
@@ -594,6 +655,10 @@ impl DataImportPage {
 
     /// "开始校验"：标准化并逐行检查。不写库；读文件放在后台线程。
     pub fn check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 上一次还在算时不重复开始（按钮这时候也是灰的；改了选项的情况见 recheck）
+        if self.busy {
+            return;
+        }
         // 下拉里的选择先写回安排，再按安排去校验
         for sheet in &mut self.sheets {
             sheet.sync(cx);
@@ -621,24 +686,30 @@ impl DataImportPage {
     fn preview_done(
         &mut self,
         result: Result<ImportPreview, AppError>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.busy = false;
+        if self.recheck {
+            // 算的这一会儿选项改过：这一份结果不摆出来，直接按新选项再来一遍
+            self.recheck = false;
+            self.problem = None;
+            self.check(window, cx);
+            if !self.busy {
+                cx.notify();
+            }
+            return;
+        }
         match result {
             Ok(preview) => {
                 let errors = preview.error_rows;
+                self.show_new_items = false;
                 self.preview = Some(preview);
                 self.show_rows(cx);
                 if errors > 0 {
-                    // 空库里还没有部门、职务时最常见的错误就是这个，直接告诉使用者怎么办
-                    let hint = if self.add_missing {
-                        String::new()
-                    } else {
-                        "如果是因为部门、职务、职级、取值库里还没有，勾上「自动新增」再点「重新校验」。".to_string()
-                    };
                     self.problem = Some(format!(
-                        "有 {errors} 行有错误，不能导入。改正文件后点「重新读文件」，或者回到前面的步骤调整对应关系。{hint}"
+                        "有 {errors} 行有错误，不能导入。改正文件后点「改完文件后重新读」，或者回到前面的步骤调整对应关系。{}",
+                        self.add_missing_hint().unwrap_or_default()
                     ));
                 }
             }
@@ -661,10 +732,29 @@ impl DataImportPage {
                 continue;
             }
             shown.push(ix);
-            rows.push(preview_cells(row));
+            let sheet = row.sheet.as_str();
+            rows.push(preview_cells(row, &|field| self.field_label(sheet, field)));
         }
         self.shown = shown;
         grid::show_rows(&self.table, rows, cx);
+    }
+
+    /// 校验的错误和提醒里的字段在画面上的名称：先是名册里这一列的表头（使用者自己文件里的叫法，
+    /// 各家名册的叫法不一样），不是名册的列时用档案字段的名称。以前直接写校验里的字段名
+    /// （"department：…"），不搞开发的人看不懂是哪一项。
+    fn field_label<'a>(&'a self, sheet: &'a str, field: &'a str) -> &'a str {
+        let header = self
+            .sheets
+            .iter()
+            .find(|choice| choice.scanned.name == sheet)
+            .and_then(|choice| choice.columns.iter().find(|column| column.key == field))
+            .map(|column| column.header.as_str());
+        header
+            .or(IMPORT_ONLY_LABELS
+                .iter()
+                .find(|(key, _)| *key == field)
+                .map(|(_, label)| *label))
+            .unwrap_or_else(|| hr_domain::employee::field_label(field))
     }
 
     // --- 第五步：确认写入 -------------------------------------------------------
@@ -697,6 +787,9 @@ impl DataImportPage {
             return Vec::new();
         };
         let mut lines = vec![
+            // 第一条是最要紧的话：对话框把它放在最上面，配警示图标、加粗
+            "导入写入之后不能一键撤销：要回到导入之前，只能用写入前自动做的那份备份恢复。"
+                .to_string(),
             format!(
                 "将新增 {} 人、更新 {} 人、跳过 {} 行。",
                 preview.will_insert, preview.will_update, preview.will_skip
@@ -762,8 +855,10 @@ impl DataImportPage {
         self.file_name = String::new();
         self.sheets.clear();
         self.preview = None;
+        self.show_new_items = false;
         self.selected = None;
         self.result = None;
+        self.recheck = false;
         self.problem = None;
         self.show_rows(cx);
         cx.notify();
@@ -881,6 +976,41 @@ impl DataImportPage {
             .unwrap_or_default()
     }
 
+    /// "自动新增"的项按类别的数量，例如 `("部门", 3)`（界面测试用）。
+    pub fn new_item_counts(&self) -> Vec<(String, usize)> {
+        self.preview
+            .as_ref()
+            .map(|preview| preview.new_item_counts.clone())
+            .unwrap_or_default()
+    }
+
+    /// "自动新增"的整份清单此刻是否展开（界面测试用）。
+    pub fn shows_new_items(&self) -> bool {
+        self.show_new_items
+    }
+
+    /// 展开 / 收起"自动新增"的整份清单。
+    pub fn toggle_new_items(&mut self, cx: &mut Context<Self>) {
+        self.show_new_items = !self.show_new_items;
+        cx.notify();
+    }
+
+    /// 有错误的行、又没勾"自动新增"时的一句提醒（界面测试用）：空库里最常见的错误就是这个。
+    pub fn add_missing_hint(&self) -> Option<&'static str> {
+        (self
+            .preview
+            .as_ref()
+            .is_some_and(|preview| preview.error_rows > 0)
+            && !self.add_missing)
+            .then_some(ADD_MISSING_HINT)
+    }
+
+    /// "身份证号已经在库里的人怎么办"那个下拉（界面测试用）：从它的选择事件出发，验证改了选项
+    /// 会重新校验。
+    pub fn existing_control(&self) -> &Entity<SelectState<Vec<String>>> {
+        self.existing.entity()
+    }
+
     /// 校验结果表此刻显示的行数。
     pub fn shown_rows(&self) -> usize {
         self.shown.len()
@@ -893,16 +1023,12 @@ impl DataImportPage {
             "工作表「{}」第 {} 行 · {}",
             row.sheet, row.row_no, row.name
         )];
-        lines.extend(
-            row.errors
-                .iter()
-                .map(|(field, reason)| format!("错误 · {field}：{reason}")),
-        );
-        lines.extend(
-            row.warnings
-                .iter()
-                .map(|(field, reason)| format!("提醒 · {field}：{reason}")),
-        );
+        lines.extend(row.errors.iter().map(|(field, reason)| {
+            format!("错误 · {}：{reason}", self.field_label(&row.sheet, field))
+        }));
+        lines.extend(row.warnings.iter().map(|(field, reason)| {
+            format!("提醒 · {}：{reason}", self.field_label(&row.sheet, field))
+        }));
         lines.push(format!("转换结果：{}", row.outline));
         Some(lines)
     }

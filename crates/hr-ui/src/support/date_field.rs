@@ -16,7 +16,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::{POPUP_PRIORITY, Popup};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::form::{Field, field};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -26,7 +26,7 @@ use gpui_kit::{
 use hr_domain::civil;
 use hr_domain::dates::{ParsedDate, YearMonth, parse_date_text};
 
-use crate::metrics::CONTROL_HEIGHT;
+use crate::metrics::{CONTROL_HEIGHT, standard_input};
 
 /// 日历格子的宽度。七列加间隙，弹层总宽由此决定。
 const CELL_WIDTH: f32 = 30.;
@@ -122,10 +122,12 @@ pub fn date_control(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let input = Input::new(state.read(cx).input())
+    let input = standard_input(state.read(cx).input())
         .id(id)
-        .h(CONTROL_HEIGHT)
-        .when(has_error, |input| input.border_color(theme.danger));
+        .when(has_error, |input| {
+            // 出错的输入框拿到光标时也保持红框（见 support::text_field）
+            input.border_color(theme.danger).focus_bordered(false)
+        });
     let pick = Button::new(ElementId::from(format!("{id}-pick")))
         .ghost()
         .h(CONTROL_HEIGHT)
@@ -163,7 +165,13 @@ pub fn date_field(
         .label(label)
         .required(required)
         .child(date_control(id, state, error.is_some(), cx))
-        .when_some(error, |this, error| this.error(error.to_string()))
+        .when_some(error, |this, error| {
+            // 画的时候才取主题色（字段构造函数手里没有 cx）
+            let error = error.to_string();
+            this.description_fn(move |_, cx| {
+                crate::widgets::problem_line(crate::support::problem_id(id), &error, cx)
+            })
+        })
 }
 
 /// 月历弹层：翻月的头部、星期行和当月的日期格子。
@@ -357,10 +365,12 @@ pub fn month_control(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let input = Input::new(state.read(cx).input())
+    let input = standard_input(state.read(cx).input())
         .id(id)
-        .h(CONTROL_HEIGHT)
-        .when(has_error, |input| input.border_color(theme.danger));
+        .when(has_error, |input| {
+            // 出错的输入框拿到光标时也保持红框（见 support::text_field）
+            input.border_color(theme.danger).focus_bordered(false)
+        });
     let pick = Button::new(ElementId::from(format!("{id}-pick")))
         .ghost()
         .h(CONTROL_HEIGHT)
@@ -398,7 +408,13 @@ pub fn month_field(
         .label(label)
         .required(required)
         .child(month_control(id, state, error.is_some(), cx))
-        .when_some(error, |this, error| this.error(error.to_string()))
+        .when_some(error, |this, error| {
+            // 画的时候才取主题色（字段构造函数手里没有 cx）
+            let error = error.to_string();
+            this.description_fn(move |_, cx| {
+                crate::widgets::problem_line(crate::support::problem_id(id), &error, cx)
+            })
+        })
 }
 
 /// 年历弹层：翻年的头部和十二个月的格子，一行三个月。

@@ -5,6 +5,11 @@
 //!
 //! 所有页面共用一个服务层和一个数据变更登记处（[`DataHub`]）：哪个页面改了数据，
 //! 其余页面自动重新取数，页面之间不互相引用。
+//!
+//! 标题栏的外观与配色控件在 [`appearance`]，退出前的备份询问在 [`exit`]。
+
+mod appearance;
+mod exit;
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,24 +17,26 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem, SidebarToggleButton};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, Theme, TitleBar, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, SharedString,
-    StyleRefinement, Styled, TestSupportExt, Window, div, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, TestSupportExt, Window, div, px,
 };
 
 use hr_app::{EmployeeId, HrService};
 
-use crate::metrics::{self, standard_button, title_button};
+use crate::backups;
+use crate::metrics::{self, standard_input};
 use crate::nav::{NAV_GROUPS, NavGroup, Page};
 use crate::pages::{DetailTab, Pages};
 use crate::support::{self, DataHub, Go};
@@ -41,12 +48,12 @@ const APP_NAME: &str = "HR_SYS";
 const APP_TAGLINE: &str = "人事管理系统";
 /// 程序版本（状态栏）。
 const APP_VERSION: &str = "v0.1.0";
-/// 标题栏里三个外观按钮的元素编号：浅色、深色、跟随系统。
-const APPEARANCE_IDS: [&str; 3] = ["theme-light", "theme-dark", "theme-system"];
 /// 全局搜索框的元素编号。
 const SEARCH_ID: &str = "global-search";
 /// 到期提醒按钮的元素编号。
 const REMINDERS_ID: &str = "open-reminders";
+/// 状态栏里数据文件位置那一格的元素编号。
+const STATUS_PATH_ID: &str = "status-data-path";
 /// 内容区的元素编号。
 const PAGE_HOST_ID: &str = "page-host";
 /// 应用外壳的按键上下文：快捷键只在这个上下文里生效。
@@ -84,6 +91,13 @@ pub struct AppShell {
     startup_notes: Vec<String>,
     /// 首页的到期提醒横幅被关掉时的提醒条数。条数和它一样就不再出现；处理完事情条数变了会重新出现。
     reminder_banner_dismissed_at: Option<usize>,
+    /// 最近一份备份离现在多久（"今天 09:05""3 天前（……）"）；还没做过备份时是 `None`。
+    /// 退出时的询问和状态栏用它。别的页面做了备份之后跟着更新。
+    last_backup: Option<String>,
+    /// 退出的询问（备份并退出 / 直接退出 / 取消）正开着。
+    exit_prompt: bool,
+    /// 退出时的备份正在后台做。
+    exiting: bool,
 }
 
 /// 状态栏和提醒按钮上的数字。
@@ -107,8 +121,7 @@ impl AppShell {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let hub = cx.new(|_| DataHub::default());
-        let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder("搜索姓名、工号，回车跳到员工档案"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索姓名或工号"));
         let pages = Pages::new(Arc::clone(&service), &hub, window, cx);
         // 页面里的跳转（去状态变动、查看这个人）交给外壳来做；外壳自己还没建完，所以拿弱引用
         let shell = cx.weak_entity();
@@ -127,10 +140,20 @@ impl AppShell {
             },
         )
         .detach();
-        // 任何页面改了数据，状态栏的数字和提醒按钮上的条数跟着更新
+        // 任何页面改了数据，状态栏的数字、提醒按钮上的条数和"上次备份"跟着更新
         cx.observe(&hub, |this, _, cx| this.refresh_counts(cx))
             .detach();
-        // 上次选的外观（浅色、深色、跟随系统）存在界面设置里，启动时按它来；没存过就是浅色
+        // 上次选的配色（青绿 / 蓝色）和外观（浅色、深色、跟随系统）存在界面设置里，启动时按它们来；
+        // 没存过就是青绿、浅色。先定配色再定外观：换配色要重新装载一遍当前外观的主题
+        let accent = service
+            .setting(theme::ACCENT_SETTING)
+            .ok()
+            .flatten()
+            .and_then(|text| theme::decode(&text))
+            .unwrap_or(theme::Accent::Teal);
+        if let Err(error) = theme::set_accent(accent, window, cx) {
+            support::failure(format!("配色没有换上：{error}"), window, cx);
+        }
         let chosen = service
             .setting(theme::APPEARANCE_SETTING)
             .ok()
@@ -156,8 +179,19 @@ impl AppShell {
             counts: Counts::default(),
             startup_notes,
             reminder_banner_dismissed_at: None,
+            last_backup: None,
+            exit_prompt: false,
+            exiting: false,
         };
         shell.refresh_counts(cx);
+        // 关窗口（标题栏的 ×、Alt+F4、任务栏关闭）之前先问要不要备份。
+        // 返回 false 窗口不关；外壳已经不在了（正常不会发生）才照常关。
+        let asking = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            asking
+                .update(cx, |shell, cx| shell.ask_before_exit(window, cx))
+                .is_err()
+        });
         // 通知要等窗口的内容挂好之后才能弹
         if !shell.startup_notes.is_empty() {
             cx.defer_in(window, |this, window, cx| {
@@ -189,6 +223,31 @@ impl AppShell {
         theme::appearance(cx)
     }
 
+    /// 换一套配色（青绿 / 蓝色）。选择存进界面设置，下次启动还是它；外观选择不变。
+    pub fn set_accent(
+        &mut self,
+        choice: theme::Accent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = theme::set_accent(choice, window, cx) {
+            support::failure(format!("配色没有换上：{error}"), window, cx);
+            return;
+        }
+        if let Err(error) = self
+            .service
+            .set_setting(theme::ACCENT_SETTING, &theme::encode(choice))
+        {
+            support::failure(format!("配色的选择没有记住：{error}"), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 现在选的配色。
+    pub fn accent(&self, cx: &App) -> theme::Accent {
+        theme::accent(cx)
+    }
+
     fn show_startup_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for note in std::mem::take(&mut self.startup_notes) {
             window.push_notification(Notification::warning(note), cx);
@@ -201,7 +260,7 @@ impl AppShell {
             .update(cx, |search, cx| search.focus_handle(cx).focus(window, cx));
     }
 
-    /// 重新取状态栏和提醒按钮上的数字。
+    /// 重新取状态栏和提醒按钮上的数字，以及最近一份备份的时间。
     fn refresh_counts(&mut self, cx: &mut Context<Self>) {
         let counts = self
             .service
@@ -219,6 +278,12 @@ impl AppShell {
                 ..Counts::default()
             });
         self.counts = counts;
+        // 备份列表新的在前，第一份就是最近的；读不出来时当作没有备份，不影响别的数字
+        self.last_backup = self.service.backups().ok().and_then(|backups| {
+            backups
+                .first()
+                .and_then(|backup| backups::age_of(&backup.name, hr_domain::clock::today()))
+        });
         cx.notify();
     }
 
@@ -252,6 +317,11 @@ impl AppShell {
         self.service.operator()
     }
 
+    /// 状态栏和退出询问里"上次备份"的那句话（界面测试用）。
+    pub fn last_backup_text(&self) -> Option<&str> {
+        self.last_backup.as_deref()
+    }
+
     /// 切换页面。左侧菜单、面包屑、全局搜索都走这里。
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         // 跨组跳转时让目标组的菜单重建开合状态（默认展开），
@@ -260,6 +330,11 @@ impl AppShell {
             && let Some(ix) = page.group_index()
         {
             self.group_generation[ix] += 1;
+        }
+        // 首页的到期提醒横幅只留在首页：离开首页就收起，回来时提醒的条数变了才再出现
+        // （使用者 2026-12-19：到期提醒可以收起）
+        if self.page == Page::Employees && page != Page::Employees {
+            self.reminder_banner_dismissed_at = Some(self.counts.reminders);
         }
         self.pages.refresh(page, cx);
         self.page = page;
@@ -314,12 +389,6 @@ impl AppShell {
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let chosen = theme::appearance(cx);
-        let buttons: [AnyElement; 3] = [
-            self.appearance_button(theme::Appearance::Light, IconName::Sun, chosen, cx),
-            self.appearance_button(theme::Appearance::Dark, IconName::Moon, chosen, cx),
-            self.appearance_button(theme::Appearance::System, IconName::SunMoon, chosen, cx),
-        ];
         TitleBar::new()
             .child(app_mark(cx))
             .child(div().text_sm().font_semibold().child(APP_NAME.to_string()))
@@ -330,80 +399,29 @@ impl AppShell {
                     .child(APP_TAGLINE.to_string()),
             )
             .child(div().flex_1())
-            .child(
-                // 标题栏整条登记成了窗口拖动区，真实鼠标按在这条栏上会被系统当作
-                // "拖动标题栏"，点击到不了按钮（键盘 Tab 聚焦后回车不受影响）。
-                // 给这一小块加"遮挡"（occlude）：命中测试不再包含下层的拖动区，
-                // 这块区域就还是普通的客户区，鼠标点击正常落到按钮上。
-                div()
-                    .h_flex()
-                    .items_center()
-                    .gap_1()
-                    .occlude()
-                    .child(
-                        div()
-                            .mr_1()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("外观"),
-                    )
-                    .children(buttons),
-            )
-    }
-
-    /// 标题栏里的一个外观按钮；选中的那一个用强调色底，其余是透明的图标按钮。
-    fn appearance_button(
-        &self,
-        mode: theme::Appearance,
-        icon: IconName,
-        chosen: theme::Appearance,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let current = mode == chosen;
-        let tooltip: SharedString = if current {
-            format!("{}（当前）", mode.label()).into()
-        } else {
-            format!("换成{}", mode.label()).into()
-        };
-        let icon = Icon::new(icon).text_color(if current {
-            theme.accent_foreground
-        } else {
-            theme.muted_foreground
-        });
-        let button = title_button(APPEARANCE_IDS[appearance_index(mode)])
-            .icon(icon)
-            .tooltip(tooltip)
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.set_appearance(mode, window, cx)),
-            );
-        if current {
-            button
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.accent)
-                        .foreground(theme.accent_foreground)
-                        .hover(theme.accent.opacity(0.85))
-                        .active(theme.accent),
-                )
-                .into_any_element()
-        } else {
-            button.into_any_element()
-        }
+            .child(self.render_appearance_controls(cx))
     }
 
     /// 左侧菜单：一级是模块，点组名展开或收起；二级是页面。
     ///
-    /// 折叠成图标栏时放不下组名，改为直接平铺各页面，保证每个页面都点得到。
+    /// 折叠成图标栏时放不下组名，改为直接平铺各页面，保证每个页面都点得到；
+    /// 每个模块的第一项上面留一点间距，看得出图标是按模块分组的。
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let collapsed = self.sidebar_collapsed;
         let items: Vec<SidebarMenuItem> = if collapsed {
-            NAV_GROUPS
-                .iter()
-                .flat_map(|group| group.items.iter())
-                .map(|page| self.render_page_item(*page, &theme, cx))
-                .collect()
+            let mut items = Vec::new();
+            for (group_ix, group) in NAV_GROUPS.iter().enumerate() {
+                for (page_ix, page) in group.items.iter().enumerate() {
+                    let item = self.render_page_item(*page, &theme, cx);
+                    if page_ix == 0 && group_ix > 0 {
+                        items.push(item.mt_2());
+                    } else {
+                        items.push(item);
+                    }
+                }
+            }
+            items
         } else {
             NAV_GROUPS
                 .iter()
@@ -433,24 +451,48 @@ impl AppShell {
         // 所以每次跨组进入这里，编号里的代数都会变（见 `navigate`），开合状态随之重建，
         // 收起的组就会按"当前组默认展开"重新打开；没有进入的组编号不变，保留用户的状态。
         let id = format!("nav-group-{ix}-{}", self.group_generation[ix]);
+        if let [page] = group.items
+            && group.is_leaf()
+        {
+            // 只有一个页面、又和模块同名的（组织与岗位）：一级项直接就是这一页，点它就进去，
+            // 不再套一层只有一项的二级菜单。样子和别的一级项一样（主文字色、半粗），当前页用强调色。
+            let color = if is_current {
+                theme.link
+            } else {
+                theme.foreground
+            };
+            return SidebarMenuItem::new(group.label)
+                .id(page.id())
+                .icon(Icon::new(group.icon).text_color(color))
+                .label_style(nav_label_style(color, FontWeight::SEMIBOLD))
+                .active(is_current)
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate(*page, cx)));
+        }
+        if group.items.is_empty() {
+            // 还没有页面的模块（第 2 期）：整项用次要色放灰，只作提示，不能点。
+            // 不能靠组件库的"禁用"变灰：颜色是写在名称和图标自己身上的（见 `nav_label_style`）
+            let muted = theme.muted_foreground;
+            return SidebarMenuItem::new(group.label)
+                .id(id)
+                .icon(Icon::new(group.icon).text_color(muted))
+                .label_style(nav_label_style(muted, FontWeight::NORMAL))
+                .when_some(group.tag, |item, tag| {
+                    item.suffix(move |_, _| {
+                        div().text_xs().text_color(muted).child(tag.to_string())
+                    })
+                })
+                .disable(true);
+        }
         // 一级用主文字色，和下面二级菜单的次要色区分开；当前所在的模块用强调色
         let color = if is_current {
             theme.link
         } else {
             theme.foreground
         };
-        let header = SidebarMenuItem::new(group.label)
+        SidebarMenuItem::new(group.label)
             .id(id)
             .icon(Icon::new(group.icon).text_color(color))
             .label_style(nav_label_style(color, FontWeight::SEMIBOLD))
-            .when_some(group.tag, |item, tag| {
-                item.suffix(move |_, _| Tag::secondary().child(tag.to_string()))
-            });
-        if group.items.is_empty() {
-            // 还没有页面的模块（第 2 期）：只作提示，不能点
-            return header.disable(true);
-        }
-        header
             .default_open(is_current)
             .click_to_toggle(true)
             .children(
@@ -539,6 +581,22 @@ impl AppShell {
         let page = self.page;
         let group = page.group();
         let home = Page::home(group);
+        // 和模块同名的那个页面（组织与岗位）：面包屑只有一级，不用再点一次
+        let crumbs = if page.is_whole_group() {
+            Breadcrumb::new().child(BreadcrumbItem::new(group.to_string()).disabled(true))
+        } else {
+            Breadcrumb::new()
+                .child(
+                    BreadcrumbItem::new(group.to_string())
+                        .disabled(home.is_none())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(home) = home {
+                                this.navigate(home, cx);
+                            }
+                        })),
+                )
+                .child(BreadcrumbItem::new(page.title().to_string()))
+        };
         div()
             .h_flex()
             .items_center()
@@ -548,26 +606,15 @@ impl AppShell {
             .px_5()
             .border_b_1()
             .border_color(theme.border)
-            .child(
-                Breadcrumb::new()
-                    .child(
-                        BreadcrumbItem::new(group.to_string())
-                            .disabled(home.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(home) = home {
-                                    this.navigate(home, cx);
-                                }
-                            })),
-                    )
-                    .child(BreadcrumbItem::new(page.title().to_string())),
-            )
+            .child(crumbs)
             .child(div().flex_1())
             .child(
-                div().w(px(300.)).child(
-                    Input::new(&self.search)
+                div().w(px(280.)).child(
+                    standard_input(&self.search)
                         .id(SEARCH_ID)
                         .prefix(Icon::new(IconName::Search))
-                        .suffix(Kbd::label("Ctrl K")),
+                        // 键帽画成按键的样子，一眼看出是快捷键而不是输入框里的文字
+                        .suffix(Kbd::label("Ctrl K").appearance(true)),
                 ),
             )
             .child(
@@ -590,17 +637,38 @@ impl AppShell {
             )
     }
 
+    /// 状态栏：左边是人数和上次备份的时间，右边是数据文件的位置和版本号。
     fn render_status_bar(&self) -> impl IntoElement {
         let mut bar = StatusBar::new();
-        if self.counts.failed {
+        if self.exiting {
+            // 退出时的备份正在后台做，做完窗口就关了；数据大的时候让人知道程序没卡住
+            bar = bar.left("正在备份数据，请稍候…");
+        } else if self.counts.failed {
             bar = bar.left("人数暂时取不到，请看页面里的说明");
         } else {
             bar = bar
                 .left(format!("共 {} 人", self.counts.total))
-                .left(format!("在职 {} 人", self.counts.on_duty));
+                .left(format!("在职 {} 人", self.counts.on_duty))
+                .left(self.last_backup.as_deref().map_or_else(
+                    || "还没有备份".to_string(),
+                    |last| format!("上次备份：{last}"),
+                ));
         }
-        bar.right(format!("数据文件：{}", self.service.data_dir().display()))
-            .right(APP_VERSION)
+        // 数据文件的完整路径很长，窄窗口里放不下：中间省略，鼠标停上去看全称
+        let full_path = self.service.data_dir().display().to_string();
+        let short_path = middle_ellipsis(&full_path, 46);
+        let version: SharedString = APP_VERSION.into();
+        bar.right(
+            div()
+                .id(STATUS_PATH_ID)
+                .test_support()
+                .tooltip({
+                    let full_path = full_path.clone();
+                    move |window, cx| Tooltip::new(full_path.clone()).build(window, cx)
+                })
+                .child(format!("数据文件：{short_path}")),
+        )
+        .right(version)
     }
 
     fn render_page(&self, cx: &App) -> AnyElement {
@@ -620,49 +688,75 @@ impl AppShell {
         cx.notify();
     }
 
-    /// 首页顶部的到期提醒横幅：一句说明、一个"查看提醒"按钮、一个关闭。
+    /// 首页顶部的到期提醒横幅：一行提示，"查看提醒"和关闭都放在提示条里面。
     ///
-    /// 组件库的提示条自己不登记给测试定位，所以外面套一层登记过的容器。
+    /// 组件库的提示条没有放操作按钮的位置，所以两个按钮叠放在提示条右端，提示条自己留出右边的
+    /// 内边距，文字不会被按钮压住。提示条自己不登记给测试定位，所以外面套一层登记过的容器。
     fn render_reminder_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let message = format!(
-            "有 {} 条到期的事（合同到期、资格证到期、临近退休），请尽早处理。",
+            "到期提醒：有 {} 条到期的事（合同到期、资格证到期、临近退休），请尽早处理。",
             self.counts.reminders
         );
         div()
             .id("reminder-banner-row")
             .test_support()
-            .h_flex()
-            .items_center()
-            .gap_3()
             .flex_shrink_0()
             .px_5()
             .pt_3()
             .child(
-                div().flex_1().min_w_0().child(
-                    Alert::warning("reminder-banner", message)
-                        .title("到期提醒")
-                        .on_close(cx.listener(|this, _, _, cx| this.dismiss_reminder_banner(cx))),
-                ),
-            )
-            .child(
-                standard_button("reminder-banner-open")
-                    .label("查看提醒")
-                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Reminders, cx))),
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        Alert::warning("reminder-banner", message)
+                            .banner()
+                            .rounded(cx.theme().radius)
+                            .pr(BANNER_RESERVED),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right(BANNER_INSET)
+                            .h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                Button::new("reminder-banner-open")
+                                    .label("查看提醒")
+                                    .h(metrics::INLINE_CONTROL_HEIGHT)
+                                    .px_3()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate(Page::Reminders, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("close")
+                                    .icon(Icon::new(IconName::Close))
+                                    .accessibility_label("收起到期提醒")
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_reminder_banner(cx)
+                                    })),
+                            ),
+                    ),
             )
             .into_any_element()
     }
 }
 
-/// 应用标志：圆角色块里一个"人员"图标，颜色取主题的强调色。
-/// 三种外观在 [`APPEARANCE_IDS`] 里的下标。
-fn appearance_index(mode: theme::Appearance) -> usize {
-    match mode {
-        theme::Appearance::Light => 0,
-        theme::Appearance::Dark => 1,
-        theme::Appearance::System => 2,
-    }
-}
+/// 到期提醒横幅里，按钮层离提示条右边缘的距离：和组件库提示条自身的左右内边距一样，
+/// 关闭按钮正好落在提示条自己的关闭按钮原来的位置上。
+const BANNER_INSET: gpui_kit::Pixels = px(16.);
+/// 到期提醒横幅的提示条要给右边两个按钮留出的宽度：
+/// "查看提醒"按钮（4 个字 56px + 两侧各 12px 内边距 = 80px）+ 间距 12px + 关闭按钮约 20px
+/// + 8px 余量，再加按钮层离右边缘的 16px。
+const BANNER_RESERVED: gpui_kit::Pixels = px(136.);
 
+/// 应用标志：圆角色块里一个"人员"图标，颜色取主题的强调色。
 fn app_mark(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
@@ -675,6 +769,32 @@ fn app_mark(cx: &App) -> impl IntoElement {
         .items_center()
         .justify_center()
         .child(Icon::new(IconName::Users).with_size(px(16.)))
+}
+
+/// 路径太长时中间用省略号：留开头的盘符和前一两级目录，以及最后几级目录和文件名。
+///
+/// 省略号落在路径分隔符上，不会把一个目录名切成两半（所以结果可能比 `limit` 多出一两个字符）；
+/// 按字符数（不是字节）算，中文目录名不会被切成半个字。
+fn middle_ellipsis(text: &str, limit: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text.to_string();
+    }
+    let is_separator = |ch: char| ch == '\\' || ch == '/';
+    let collect = |from: usize, to: usize| -> String { chars[from..to].iter().collect() };
+    // 开头最多留 limit 的三分之一，截在它前面最近的一个分隔符之前（至少留下盘符两个字符）
+    let head = (0..=limit / 3)
+        .rev()
+        .find(|&ix| is_separator(chars[ix]))
+        .unwrap_or(limit / 3)
+        .max(2);
+    // 结尾从后面那一段的第一个分隔符开始
+    let tail_from = chars.len() - (limit - head).min(chars.len() - head - 1);
+    let tail = (tail_from..chars.len().saturating_sub(1))
+        .find(|&ix| is_separator(chars[ix]))
+        .unwrap_or(tail_from)
+        .max(head + 1);
+    format!("{}…{}", collect(0, head), collect(tail, chars.len()))
 }
 
 /// 菜单名称的样式：只定颜色和字重，其余沿用组件库的默认值。
@@ -740,5 +860,48 @@ impl Render for AppShell {
                             .child(self.render_status_bar()),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::middle_ellipsis;
+
+    #[test]
+    fn short_paths_are_left_alone() {
+        assert_eq!(
+            middle_ellipsis("D:\\人事资料\\data", 20),
+            "D:\\人事资料\\data"
+        );
+    }
+
+    #[test]
+    fn long_paths_are_cut_at_a_separator_in_the_middle() {
+        // 47 个字符，上限 46：开头留到 terry，省略号后面从 Local 那一级开始，
+        // 前后两段都是完整的目录名
+        assert_eq!(
+            middle_ellipsis(
+                "C:\\Users\\terry\\AppData\\Local\\Temp\\hr_sys_v2\\data",
+                46
+            ),
+            "C:\\Users\\terry…\\Local\\Temp\\hr_sys_v2\\data"
+        );
+    }
+
+    #[test]
+    fn cutting_never_splits_a_chinese_folder_name() {
+        assert_eq!(
+            middle_ellipsis("D:\\人事资料\\花名册\\数据\\data", 12),
+            "D:…\\数据\\data"
+        );
+        assert_eq!(
+            middle_ellipsis("D:\\人事资料\\花名册\\数据\\data", 8),
+            "D:…\\data"
+        );
+        // 没有分隔符时按字符数截
+        assert_eq!(
+            middle_ellipsis("abcdefghijklmnopqrstuvwxyz", 10),
+            "abc…tuvwxyz"
+        );
     }
 }

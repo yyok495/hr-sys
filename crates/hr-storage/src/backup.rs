@@ -10,8 +10,11 @@ use std::time::SystemTime;
 
 use crate::error::StorageError;
 
-/// 每次启动时自动做的备份。
+/// 以前每次启动时自动做的备份。程序已经不再每次启动都备份（使用者 2026-12-19 要求改成退出时询问），
+/// 但旧数据目录里还有这类文件，列目录时要认得。
 pub const PREFIX_AUTO: &str = "auto-";
+/// 退出程序时，使用者同意后做的备份。
+pub const PREFIX_EXIT: &str = "exit-";
 /// 执行数据库迁移之前的备份。
 pub const PREFIX_PRE_MIGRATE: &str = "pre-migrate-";
 /// 使用者在界面上手动做的备份。
@@ -29,7 +32,7 @@ pub const EXTENSION: &str = "db";
 /// 备份是怎么来的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupKind {
-    /// 程序自己做的（启动、迁移前、恢复前），会按保留份数轮转。
+    /// 程序自己做的（退出时、迁移前、恢复前），会按保留份数轮转。
     System,
     /// 使用者手动做的，不会被程序删掉。
     Manual,
@@ -103,9 +106,19 @@ pub fn list(dir: &Path) -> Result<Vec<BackupFile>, StorageError> {
             kind,
         });
     }
-    // 文件名里带着时间，按名字排序就是按时间排序
-    files.sort_by(|a, b| b.name.cmp(&a.name));
+    // 按文件名里的时间排，新的在前。不能直接按文件名排：文件名开头是类型（manual-、exit-……），
+    // 那样是先按类型再按时间，"手动备份"永远排在最上面，看不出哪一份最新
+    files.sort_by_key(|file| std::cmp::Reverse(when(&file.name)));
     Ok(files)
+}
+
+/// 文件名里的时间，以及同一秒里第几份：`exit-20261219-090507-2.db` → (`20261219090507`, 2)。
+/// 认不出时间时时间是空串（排在最后）。
+fn when(name: &str) -> (String, u32) {
+    let digits: Vec<char> = name.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    let stamp: String = digits.iter().take(14).collect();
+    let serial: String = digits.iter().skip(14).collect();
+    (stamp, serial.parse().unwrap_or(0))
 }
 
 /// 文件名像哪一种备份；都不是时返回 `None`。
@@ -113,6 +126,7 @@ fn kind_of(name: &str) -> Option<BackupKind> {
     let is_backup = name.ends_with(&format!(".{EXTENSION}"))
         && [
             PREFIX_AUTO,
+            PREFIX_EXIT,
             PREFIX_PRE_MIGRATE,
             PREFIX_MANUAL,
             PREFIX_BEFORE_RESTORE,
@@ -201,6 +215,10 @@ mod tests {
             "pre-migrate-20261219-090507.db"
         );
         assert_eq!(
+            file_name(PREFIX_EXIT, "2026-12-19 09:05:07"),
+            "exit-20261219-090507.db"
+        );
+        assert_eq!(
             file_name(PREFIX_MANUAL, "时间不详"),
             "manual-unknown-time.db"
         );
@@ -224,19 +242,25 @@ mod tests {
         touch(&root.0, "auto-20261201-080000.db");
         touch(&root.0, "manual-20261203-080000.db");
         touch(&root.0, "auto-20261219-080000.db");
+        // 以前每次启动留备份时，同一秒里的第二份带序号；它比不带序号的那份晚，不能排到前面去
+        touch(&root.0, "auto-20261219-080000-2.db");
+        touch(&root.0, "exit-20261218-180000.db");
         touch(&root.0, "notes.txt");
         touch(&root.0, "hr_data.db");
-        let names: Vec<String> = list(&root.0)
+        let files: Vec<(String, BackupKind)> = list(&root.0)
             .expect("列目录")
             .into_iter()
-            .map(|file| file.name)
+            .map(|file| (file.name, file.kind))
             .collect();
+        // 按时间排，手动备份不会因为文件名靠前就永远排在最上面
         assert_eq!(
-            names,
+            files,
             [
-                "manual-20261203-080000.db",
-                "auto-20261219-080000.db",
-                "auto-20261201-080000.db",
+                ("auto-20261219-080000-2.db".to_string(), BackupKind::System),
+                ("auto-20261219-080000.db".to_string(), BackupKind::System),
+                ("exit-20261218-180000.db".to_string(), BackupKind::System),
+                ("manual-20261203-080000.db".to_string(), BackupKind::Manual),
+                ("auto-20261201-080000.db".to_string(), BackupKind::System),
             ]
         );
         // 目录不存在当作没有备份，不报错
@@ -248,13 +272,13 @@ mod tests {
         let root = TempDir::new("prune");
         let manual_old = touch(&root.0, "manual-20260101-000000.db");
         let oldest = touch(&root.0, "auto-20260102-000000.db");
-        touch(&root.0, "auto-20260103-000000.db");
+        touch(&root.0, "exit-20260103-000000.db");
         touch(&root.0, "pre-migrate-20260104-000000.db");
         let removed = prune(&root.0, 2).expect("轮转");
         assert_eq!(removed, vec![oldest]);
         assert!(manual_old.exists(), "手动备份再旧也不删");
         // 份数是 0 表示不限制
-        touch(&root.0, "auto-20260105-000000.db");
+        touch(&root.0, "exit-20260105-000000.db");
         assert!(prune(&root.0, 0).expect("不限制").is_empty());
         assert_eq!(list(&root.0).expect("列目录").len(), 4);
     }

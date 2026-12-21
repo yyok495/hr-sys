@@ -8,18 +8,18 @@ use std::rc::Rc;
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::form::{Field, field};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{ActiveTheme, IndexPath, StyledExt, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, TestSupportExt, Window, div, px,
+    App, AppContext, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Render, SharedString, Styled, TestSupportExt, Window, div, px,
 };
 
-use crate::metrics::{CONTROL_HEIGHT, standard_button};
+use crate::metrics::{CONTROL_HEIGHT, standard_button, standard_input};
 use crate::nav::Page;
 use crate::pages::DetailTab;
 use hr_app::{AppError, EmployeeId, HrService};
@@ -45,6 +45,30 @@ impl DataHub {
     pub fn touch(&mut self, cx: &mut Context<Self>) {
         self.version += 1;
         cx.notify();
+    }
+}
+
+/// 系统"打开文件"对话框的参数（选文件，`multiple` 为真时可以多选）。
+///
+/// Windows 上 `prompt` 是**确定按钮上的文字**，不是对话框的标题：写进去一整句话，按钮被撑得放不下，
+/// 看上去就像没有确定按钮、只能按回车（2026-12-21 使用者反馈）。所以这里不开放自定义，固定用短词；
+/// 想说明选的是什么，写在页面的按钮旁或说明文字里。
+pub fn pick_files(multiple: bool) -> gpui_kit::PathPromptOptions {
+    gpui_kit::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple,
+        prompt: Some("打开".into()),
+    }
+}
+
+/// 系统"选择文件夹"对话框的参数（理由同 [`pick_files`]）。
+pub fn pick_folder() -> gpui_kit::PathPromptOptions {
+    gpui_kit::PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("选择文件夹".into()),
     }
 }
 
@@ -88,7 +112,8 @@ pub fn failure(text: impl Into<SharedString>, window: &mut Window, cx: &mut App)
 /// 不可逆的操作之前的二次确认。
 ///
 /// `impact` 逐条列出影响范围（改哪些人、改多少条、之前会自动备份到哪里），一条一行；
-/// `danger` 为真时确认按钮是红色的（作废、恢复、合并这类撤不回来的操作）。
+/// `danger` 为真时确认按钮是红色的（作废、恢复、合并这类撤不回来的操作），并且 `impact` 的
+/// 第一条要是最要紧的那句话（见 [`impact_block`]）。
 pub fn confirm(
     title: impl Into<SharedString> + 'static,
     impact: Vec<String>,
@@ -101,12 +126,9 @@ pub fn confirm(
     let title: SharedString = title.into();
     // 对话框内容可能被重建多次，确认动作只能做一次
     let pending = Rc::new(RefCell::new(Some(on_confirm)));
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    window.open_alert_dialog(cx, move |alert, _, cx| {
         let pending = Rc::clone(&pending);
-        let body = div()
-            .v_flex()
-            .gap_1()
-            .children(impact.iter().cloned().map(|line| div().child(line)));
+        let body = impact_block(&impact, danger, cx);
         alert
             .confirm()
             .title(title.clone())
@@ -128,6 +150,84 @@ pub fn confirm(
     });
 }
 
+/// 二次确认对话框里列影响范围的那一块。
+///
+/// 撤不回来的操作（`danger`）在最上面单独放一行：红色的警示图标加加粗的一句话，说清"这一步撤不回来、
+/// 出了错怎么办"。以前这句话夹在几段说明的中间，和别的段落一个样子，点红色按钮之前不一定会读到。
+/// 所以这类对话框的 `impact` 第一条必须是这句话，其余各条才是具体影响。
+pub fn impact_block(impact: &[String], danger: bool, cx: &App) -> Div {
+    let mut lines = impact.iter();
+    let mut block = div().v_flex().gap_2();
+    if danger && let Some(key) = lines.next() {
+        block = block.child(crate::widgets::warning_line("confirm-warning", key, cx));
+    }
+    block.children(lines.cloned().map(|line| div().text_sm().child(line)))
+}
+
+/// 输入框的事件里，只有"内容改了"才算改动：光标移进、移出（`Focus` / `Blur`）不算。
+///
+/// 各个表单用输入框的事件来清掉上一次的出错提示。以前任何事件都清，保存失败后程序把光标放到
+/// 第一个出错的字段上，那一下的 `Focus` 就把刚写上的出错说明全部清掉了（真实窗口里看到的，
+/// 无头测试里复现不出来）。用 Tab 在字段之间移动也会这样，所以各个表单一律只认内容改动。
+pub fn content_changed(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::Change)
+}
+
+/// 表单里的单行文本输入框：标准高度；有错误时描红。
+///
+/// 出错的输入框拿到光标时也保持红框：组件库默认一拿到光标就换成强调色的边框和光环，
+/// 保存失败后光标正好停在第一个出错的字段上，那样它反而是唯一看不出错的。
+/// 各个表单（包括自己拼字段的那几个）都从这里取输入框，出错时的样子才一致。
+pub fn text_input(
+    state: &Entity<InputState>,
+    id: &'static str,
+    has_error: bool,
+    cx: &App,
+) -> Input {
+    standard_input(state)
+        .when(has_error, |input| input.focus_bordered(false))
+        .id(id)
+        .when(has_error, |input| input.border_color(cx.theme().danger))
+}
+
+/// 只读的文本一项：修改档案时的工号。
+///
+/// 工号保存后不能修改（使用者 2026-12-21 定）。输入框保持平常的样子，光标进得去、能选中复制，
+/// 只是不接受修改（组件库的"只读"而不是"禁用"：禁用会变灰、连复制都不行）；下面一行小字说明原因。
+pub fn locked_text_field(
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+    note: &'static str,
+) -> Field {
+    field()
+        .label(label)
+        .child(standard_input(state).readonly(true).id(id))
+        .description_fn(move |_, cx| {
+            div()
+                .id(note_id(id))
+                .test_support()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(note.to_string())
+        })
+}
+
+/// 只读字段下面那行说明的元素编号：字段编号加 `-note`（界面测试靠它确认说明画出来了）。
+pub(crate) fn note_id(field: &'static str) -> ElementId {
+    ElementId::from(format!("{field}-note"))
+}
+
+/// 字段下面那行出错说明的元素编号：字段编号加 `-problem`（见 [`widgets::problem_line`]）。
+pub(crate) fn problem_id(field: &'static str) -> ElementId {
+    ElementId::from(format!("{field}-problem"))
+}
+
+/// 字段下面那行核对提醒的元素编号：字段编号加 `-hint`（见 [`widgets::hint_line`]）。
+pub(crate) fn hint_id(field: &'static str) -> ElementId {
+    ElementId::from(format!("{field}-hint"))
+}
+
 /// 一项文本输入：说明在左上角，控件在下面；有错误时输入框描红，原因写在下面。
 ///
 /// `id` 是输入框的元素编号，同一个表单里不能重复。
@@ -139,17 +239,18 @@ pub fn text_field(
     error: Option<&str>,
     cx: &App,
 ) -> Field {
-    let input = Input::new(state)
-        .id(id)
-        .h(CONTROL_HEIGHT)
-        .when(error.is_some(), |input| {
-            input.border_color(cx.theme().danger)
-        });
+    let input = text_input(state, id, error.is_some(), cx);
     field()
         .label(label)
         .required(required)
         .child(input)
-        .when_some(error, |this, error| this.error(error.to_string()))
+        .when_some(error, |this, error| {
+            // 画的时候才取主题色（字段构造函数手里没有 cx）
+            let error = error.to_string();
+            this.description_fn(move |_, cx| {
+                crate::widgets::problem_line(problem_id(id), &error, cx)
+            })
+        })
 }
 
 /// 对话框的标题、底部按钮和上下边距合起来大约占这么多；表单内容区的最大高度按它从窗口高度里扣。
@@ -247,14 +348,18 @@ pub fn notice_dialog(
     });
 }
 
-/// 带一个原因输入框的对话框内容：作废这类撤不回来的操作用它收集原因。
+/// 带一个原因输入框的对话框内容：作废、撤销作废、撤销变动这类要留痕迹的操作用它收集原因。
 ///
-/// 上面逐条列出这次操作影响什么，原因必填并记进操作日志。
+/// 上面逐条列出这次操作影响什么，原因必填并记进操作日志。[`ReasonForm::new`] 的第一条按警示画
+/// （红色的三角图标加粗，用于"这个人不该作废""作废后会消失"这类要紧的话）；[`ReasonForm::calm`]
+/// 的各条一样重（用于撤销：第一句是"撤销后恢复成什么样"，不是警示）。
 pub struct ReasonForm {
     impact: Vec<String>,
     reason: Entity<InputState>,
     /// 不属于原因输入框的问题；原因没填时直接显示在输入框下面。
     problem: Option<String>,
+    /// 第一条按不按警示画。
+    warning_first: bool,
 }
 
 impl ReasonForm {
@@ -264,12 +369,38 @@ impl ReasonForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(impact, placeholder, true, window, cx)
+    }
+
+    /// 各条说明一样重的写法：用于撤销这类"恢复原状"的操作。
+    pub fn calm(
+        impact: Vec<String>,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(impact, placeholder, false, window, cx)
+    }
+
+    fn build(
+        impact: Vec<String>,
+        placeholder: &'static str,
+        warning_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let reason = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         Self {
             impact,
             reason,
             problem: None,
+            warning_first,
         }
+    }
+
+    /// 对话框里列出的影响范围（界面测试用）。
+    pub fn impact(&self) -> Vec<String> {
+        self.impact.clone()
     }
 
     /// 填写的原因，去掉首尾空白。
@@ -311,13 +442,9 @@ impl Render for ReasonForm {
             .test_support()
             .v_flex()
             .p_4()
-            .gap_3()
-            .children(
-                self.impact
-                    .iter()
-                    .cloned()
-                    .map(|line| div().text_sm().child(line)),
-            )
+            .gap_4()
+            // 要紧的操作（作废）：第一句是警示，其余是具体影响；撤销类的各条一样重
+            .child(impact_block(&self.impact, self.warning_first, cx))
             .child(text_field(
                 "reason-text",
                 "原因",
@@ -338,6 +465,8 @@ pub struct Pick {
     names: Vec<String>,
 }
 
+/// 必填下拉里表示"还没有选"的那一项。
+const PLEASE_CHOOSE: &str = "请选择";
 /// 下拉里表示"没有填"的那一项。
 const NONE_OPTION: &str = "（未填）";
 
@@ -384,6 +513,35 @@ impl Pick {
             .unwrap_or_else(|| NONE_OPTION.to_string())
     }
 
+    /// 必须选一个的下拉：把第一项"（未填）"改写成"请选择"。
+    ///
+    /// 必填项停在"（未填）"上，读起来像存了一个叫"未填"的值；"请选择"是在提醒这里还差一步。
+    /// 可有可无的项仍然写"（未填）"，那是如实的描述。"请选择"仍然表示没有值，校验时照样算没选。
+    pub fn must_choose(mut self, window: &mut Window, cx: &mut App) -> Self {
+        if let Some(first) = self.names.first_mut() {
+            *first = PLEASE_CHOOSE.to_string();
+        }
+        let was_blank = self
+            .state
+            .read(cx)
+            .selected_index(cx)
+            .is_none_or(|ix| ix.row == 0);
+        let names = self.names.clone();
+        self.state.update(cx, |state, cx| {
+            state.set_items(names, window, cx);
+            // 换了名称之后原来选的那一项对不上了，原来停在空项上的重新停回去
+            if was_blank {
+                state.set_selected_index(Some(IndexPath::new(0)), window, cx);
+            }
+        });
+        self
+    }
+
+    /// 把光标送到下拉上。
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
     /// 按编码选中一项（界面测试用）；没有这个编码时什么都不动。
     pub fn select(&self, value: &str, window: &mut Window, cx: &mut App) {
         if let Some(ix) = self.values.iter().position(|found| found == value) {
@@ -391,6 +549,29 @@ impl Pick {
                 state.set_selected_index(Some(IndexPath::new(ix + 1)), window, cx)
             });
         }
+    }
+
+    /// 它的下拉状态：要订阅"使用者选了一项"的事件时用。
+    ///
+    /// 程序里 `select` / `set_selected_index` 改选中项不发那个事件，所以订阅它的回调只在
+    /// 使用者亲手选了之后触发。
+    pub fn entity(&self) -> &Entity<SelectState<Vec<String>>> {
+        &self.state
+    }
+
+    /// 识别出来的内容对应下拉里的哪一项的编码（入职表识别用）：本来就是编码就直接用，
+    /// 是名称就对名称；对不上、或者对得上不止一项时是 `None`。
+    pub fn code_for(&self, recognized: &str) -> Option<String> {
+        if self.values.iter().any(|value| value == recognized) {
+            return Some(recognized.to_string());
+        }
+        let options: Vec<(String, String)> = self
+            .values
+            .iter()
+            .cloned()
+            .zip(self.names.iter().skip(1).cloned())
+            .collect();
+        hr_app::ocr::unique_option(&options, recognized)
     }
 
     fn control(&self, id: &'static str, disabled: bool) -> Select<Vec<String>> {
@@ -417,7 +598,13 @@ pub fn pick_field(
         .label(label)
         .required(required)
         .child(pick.control(id, locked))
-        .when_some(error, |this, error| this.error(error.to_string()))
+        .when_some(error, |this, error| {
+            // 画的时候才取主题色（字段构造函数手里没有 cx）
+            let error = error.to_string();
+            this.description_fn(move |_, cx| {
+                crate::widgets::problem_line(problem_id(id), &error, cx)
+            })
+        })
 }
 
 /// 读表单时顺手收集问题：哪一项认不出来就记下"字段名 + 原因"，由页面写回表单就地显示。
@@ -679,7 +866,13 @@ pub fn choice_field(
         .label(label)
         .required(true)
         .child(choice.control(id))
-        .when_some(error, |this, error| this.error(error.to_string()))
+        .when_some(error, |this, error| {
+            // 画的时候才取主题色（字段构造函数手里没有 cx）
+            let error = error.to_string();
+            this.description_fn(move |_, cx| {
+                crate::widgets::problem_line(problem_id(id), &error, cx)
+            })
+        })
 }
 
 /// 组织信息的可选项（编号或编码的文字形式，加名称），给各类表单的下拉用。
@@ -793,5 +986,21 @@ impl OrgOptions {
             ),
             categories: with_current(categories, current.category_code.as_deref()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 对话框的按钮文字必须短：Windows 上 `prompt` 就是确定按钮上的字，长了按钮放不下、像没有一样。
+    #[test]
+    fn file_dialog_button_labels_stay_short() {
+        for options in [pick_files(false), pick_files(true), pick_folder()] {
+            let label = options.prompt.expect("有按钮文字");
+            assert!(label.chars().count() <= 6, "按钮文字太长：{label}");
+        }
+        assert!(pick_files(false).files && !pick_files(false).directories);
+        assert!(!pick_folder().files && pick_folder().directories);
     }
 }

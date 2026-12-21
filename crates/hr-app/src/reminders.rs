@@ -6,7 +6,6 @@
 use hr_domain::contract::{self, Expiry, ReminderLevel};
 use hr_domain::dates;
 use hr_domain::model::codes;
-use hr_domain::roster;
 use hr_storage::repo;
 
 use crate::error::AppError;
@@ -102,36 +101,19 @@ impl HrService {
                     }
                 }
 
-                // 临近退休：退休日期按法定退休年龄表推算；已经过了退休日期的不提醒
-                let retire_on = match (input.birth_date, input.gender.as_deref()) {
-                    (Some(birth), Some(gender))
-                        if !ctx.retirement_days.is_empty() && !ctx.retirement_rules.is_empty() =>
-                    {
-                        roster::retirement_date(birth, gender, &ctx.retirement_rules)
-                    }
-                    _ => None,
-                };
-                if let Some(retire_on) = retire_on {
-                    let days_left = dates::days_between(ctx.today, retire_on);
-                    if days_left >= 0
-                        && let Some(level) =
-                            contract::reminder_level_for_days(days_left, &ctx.retirement_days)
-                    {
-                        reminders.push(Reminder {
-                            kind_code: codes::reminder::RETIREMENT.to_string(),
-                            kind: ctx
-                                .names
-                                .dict(codes::dict::REMINDER_TYPE, codes::reminder::RETIREMENT),
-                            subject: format!(
-                                "到达法定退休年龄（{}）",
-                                dates::format_day(retire_on)
-                            ),
-                            due_on: retire_on,
-                            days_left,
-                            level,
-                            ..base.clone()
-                        });
-                    }
+                // 临近退休：按计划退休日期（没设计划按现行法定退休日期）；已经过了退休日期的不提醒
+                if let Some(retiring) = crate::retirement::reminder_of(input, &ctx) {
+                    reminders.push(Reminder {
+                        kind_code: codes::reminder::RETIREMENT.to_string(),
+                        kind: ctx
+                            .names
+                            .dict(codes::dict::REMINDER_TYPE, codes::reminder::RETIREMENT),
+                        subject: retiring.subject,
+                        due_on: retiring.due_on,
+                        days_left: retiring.days_left,
+                        level: retiring.level,
+                        ..base.clone()
+                    });
                 }
             }
             reminders.sort_by(|a, b| {

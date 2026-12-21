@@ -24,6 +24,7 @@ members = [
     "crates/hr-app",
     "crates/hr-ui",
     "spikes/p0-validation",
+    "spikes/ocr-probe",
 ]
 
 # 程序入口依赖的内部 crate
@@ -74,8 +75,16 @@ serde_json = "1.0.157"
 # --- 工具 ---
 anyhow = "1.0.105"
 
-# --- 技术验证专用（已在 gpui-pre 依赖树内，不额外增加版本）---
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+# --- 图片处理（员工照片的解码、压缩、缩略图，识别入职表时解码照片和扫描件；已在 gpui 的依赖树内，不额外增加版本）---
+# bmp、tiff 是 2026-12-20 为识别入职表加的：扫描仪扫出来的图常是这两种格式。
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp", "tiff"] }
+
+# --- 离线识别（手填入职表）：PP-OCRv5 模型跑在 ONNX Runtime 上 ---
+# 使用者 2026-12-20 同意引入。两个库都必须关掉默认特性（原因见 AGENTS.md 第 4 节）：
+# 默认特性会在构建时联网下载运行库，还会在没有权限建符号链接 / 复制时让构建崩掉。
+# 运行库 dll 和模型都在 assets/ocr/ 里，编进程序（crates/hr-app/src/ocr/runtime.rs）。
+paddle-ocr-rs = { version = "=0.6.1", default-features = false }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

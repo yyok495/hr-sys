@@ -6,22 +6,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    div, px,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
+    Window, div, px,
 };
 
 use hr_app::HrService;
 use hr_domain::model::AuditEntry;
+use hr_domain::model::codes;
 
 use crate::grid::{self, GridCell, GridColumn, GridTable, TagKind};
-use crate::metrics::{CONTROL_HEIGHT, standard_button};
-use crate::support::DataHub;
+use crate::metrics::{CONTROL_HEIGHT, standard_button, standard_input};
+use crate::support::{DataHub, DateFieldState, date_control};
 use crate::table_fit;
 use crate::widgets;
 
@@ -40,7 +41,8 @@ const COLUMNS: [GridColumn; 5] = [
 
 const ACTION_WIDTH: gpui_kit::Pixels = px(150.);
 const KEYWORD_WIDTH: gpui_kit::Pixels = px(220.);
-const DATE_WIDTH: gpui_kit::Pixels = px(130.);
+/// 日期栏的宽度：输入框加右边的日历按钮。
+const DATE_WIDTH: gpui_kit::Pixels = px(170.);
 
 /// 操作日志的对象种类在界面上的说法。
 fn entity_label(entity_type: &str) -> String {
@@ -66,16 +68,18 @@ fn entity_label(entity_type: &str) -> String {
     label.to_string()
 }
 
-/// 操作在表里用标签显示：不可逆的用红色，查看了敏感信息的用橙色，导入导出备份用蓝色，其余中性。
+/// 操作在表里用标签显示，每一行都有，一行扫下来就能挑出要留意的那几类：
+/// 不可逆的（作废、恢复）红色实心，查看了敏感信息的橙色实心，导入 / 导出 / 备份柔和的提示色，
+/// 登记柔和的成功色，其余（修改、状态变动、字典和参数维护）中性的次要标签。
 fn action_cell(action: &str, name: &str) -> GridCell {
-    let tag = match action {
-        "void" | "restore" => TagKind::Danger,
-        "view_sensitive" => TagKind::Warning,
-        "import" | "export" | "backup" => TagKind::Info,
-        "register" => TagKind::Success,
-        _ => return GridCell::text(name),
+    let kind = match action {
+        codes::audit::VOID | codes::audit::RESTORE => TagKind::Danger,
+        codes::audit::VIEW_SENSITIVE => TagKind::Warning,
+        codes::audit::IMPORT | codes::audit::EXPORT | codes::audit::BACKUP => TagKind::Info,
+        codes::audit::REGISTER => TagKind::Success,
+        _ => TagKind::Neutral,
     };
-    GridCell::Tag(tag, name.to_string())
+    GridCell::Tag(kind, name.to_string())
 }
 
 /// 时间文字里的日期部分（`YYYY-MM-DD`）；不够长时是空串。
@@ -104,8 +108,9 @@ pub struct AuditLogPage {
     load_error: Option<String>,
     action: Entity<SelectState<Vec<String>>>,
     keyword: Entity<InputState>,
-    from: Entity<InputState>,
-    to: Entity<InputState>,
+    /// 日期范围。能直接输入，也能点日历选（同花名册的截止日）。
+    from: Entity<DateFieldState>,
+    to: Entity<DateFieldState>,
     table: Entity<TableState<GridTable>>,
 }
 
@@ -130,8 +135,15 @@ impl AuditLogPage {
             )
         });
         let keyword = cx.new(|cx| InputState::new(window, cx).placeholder("说明里包含的文字"));
-        let from = cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
-        let to = cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
+        // 日期范围平时留空（不限）；填错了当没填，不报错打断筛选
+        let from = cx.new(|cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("不限"));
+            DateFieldState::wrap(input)
+        });
+        let to = cx.new(|cx| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("不限"));
+            DateFieldState::wrap(input)
+        });
         cx.subscribe_in(
             &action,
             window,
@@ -140,8 +152,13 @@ impl AuditLogPage {
             },
         )
         .detach();
-        for state in [&keyword, &from, &to] {
-            cx.subscribe_in(state, window, |this, _, _: &InputEvent, _, cx| {
+        let mut text_inputs = vec![keyword.clone()];
+        // 日期栏包着原来的文字输入框，输入事件还是从里面的输入框来
+        for state in [&from, &to] {
+            text_inputs.push(state.read(cx).input().clone());
+        }
+        for state in text_inputs {
+            cx.subscribe_in(&state, window, |this, _, _: &InputEvent, _, cx| {
                 this.apply_filters(cx);
             })
             .detach();
@@ -211,10 +228,7 @@ impl AuditLogPage {
                     .map(|(code, _)| code.clone())
             });
         let keyword = self.keyword.read(cx).value().trim().to_lowercase();
-        let (from, to) = (
-            self.from.read(cx).value().trim().to_string(),
-            self.to.read(cx).value().trim().to_string(),
-        );
+        let (from, to) = (self.start_day_text(cx), self.end_day_text(cx));
         self.shown = self
             .loaded
             .iter()
@@ -238,7 +252,7 @@ impl AuditLogPage {
                     .cloned()
                     .unwrap_or_else(|| entry.action.clone());
                 vec![
-                    GridCell::Number(entry.acted_at.clone()),
+                    GridCell::Mono(entry.acted_at.clone()),
                     GridCell::text(entry.actor.clone()),
                     action_cell(&entry.action, &action_name),
                     GridCell::text(entity_label(&entry.entity_type)),
@@ -285,6 +299,27 @@ impl AuditLogPage {
         }
     }
 
+    /// 日期范围筛选栏里写的字（界面测试用）。
+    pub fn date_range_text(&self, cx: &App) -> (String, String) {
+        (self.start_day_text(cx), self.end_day_text(cx))
+    }
+
+    /// "开始日期"栏里的字。
+    fn start_day_text(&self, cx: &App) -> String {
+        self.from
+            .read(cx)
+            .input()
+            .read(cx)
+            .value()
+            .trim()
+            .to_string()
+    }
+
+    /// "结束日期"栏里的字。
+    fn end_day_text(&self, cx: &App) -> String {
+        self.to.read(cx).input().read(cx).value().trim().to_string()
+    }
+
     fn render_filters(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .h_flex()
@@ -302,25 +337,23 @@ impl AuditLogPage {
             ))
             .child(widgets::field(
                 "关键字",
-                div().w(KEYWORD_WIDTH).child(
-                    Input::new(&self.keyword)
-                        .id("audit-keyword")
-                        .h(CONTROL_HEIGHT),
-                ),
+                div()
+                    .w(KEYWORD_WIDTH)
+                    .child(standard_input(&self.keyword).id("audit-keyword")),
                 cx,
             ))
             .child(widgets::field(
-                "从",
+                "开始日期",
                 div()
                     .w(DATE_WIDTH)
-                    .child(Input::new(&self.from).id("audit-from").h(CONTROL_HEIGHT)),
+                    .child(date_control("audit-from", &self.from, false, cx)),
                 cx,
             ))
             .child(widgets::field(
-                "到",
+                "结束日期",
                 div()
                     .w(DATE_WIDTH)
-                    .child(Input::new(&self.to).id("audit-to").h(CONTROL_HEIGHT)),
+                    .child(date_control("audit-to", &self.to, false, cx)),
                 cx,
             ))
             .into_any_element()

@@ -32,14 +32,17 @@ const ALL_OPTION: &str = "全部";
 const LEVEL_WIDTH: gpui_kit::Pixels = px(150.);
 const KIND_WIDTH: gpui_kit::Pixels = px(150.);
 
-const COLUMNS: [GridColumn; 7] = [
-    GridColumn::new("level", "缓急", 84.),
-    GridColumn::new("kind", "事项", 96.),
+// 各列基准宽度的和要小于 1366 宽窗口里表格的实际宽度（约 1066px），否则行数少时底部多出一条横向滚动条。
+// "内容"要放得下最长的一句（退休类别没设置时的估算提醒，真实窗口里 300px 会被切掉）。
+const COLUMNS: [GridColumn; 8] = [
+    GridColumn::new("level", "缓急", 80.),
+    GridColumn::new("kind", "事项", 92.),
     GridColumn::new("name", "姓名", 84.),
-    GridColumn::new("department", "部门", 120.),
-    GridColumn::new("subject", "内容", 300.),
+    GridColumn::new("department", "部门", 104.),
+    GridColumn::new("subject", "内容", 400.),
     GridColumn::right("due_on", "到期日", 110.),
-    GridColumn::right("days", "还剩", 110.),
+    GridColumn::right("days", "还剩", 96.),
+    GridColumn::new("go", "操作", 80.),
 ];
 
 /// 缓急在表里的说法和颜色：红 = 已过期，橙 = 紧急，蓝 = 即将到期。
@@ -224,6 +227,7 @@ impl RemindersPage {
                     GridCell::text(reminder.subject.clone()),
                     GridCell::Number(dates::format_day(reminder.due_on)),
                     GridCell::Number(days_text(reminder.days_left)),
+                    GridCell::Link("去处理".to_string()),
                 ]
             })
             .collect();
@@ -361,7 +365,7 @@ impl Render for RemindersPage {
                             .border_color(theme.border)
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("点一行打开这个人的档案；续签合同、更新证书都在那里登记。"),
+                            .child("点一行（或行尾的「去处理」）打开这个人的档案；续签合同、更新证书都在那里登记。"),
                     ),
             )
     }

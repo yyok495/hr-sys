@@ -5,7 +5,8 @@
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::{App, ElementId, Pixels, Styled, px};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::{App, ElementId, Entity, Pixels, Styled, px};
 
 /// 表格行高。
 pub const ROW_HEIGHT: Pixels = px(44.);
@@ -42,19 +43,22 @@ pub fn inline_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).ghost().h(INLINE_CONTROL_HEIGHT)
 }
 
-/// 不起眼的不可逆操作按钮（作废、隐藏这类）：红字、透明底，悬停时淡红底。
+/// 不起眼的不可逆操作按钮（作废、隐藏这类）：平时和普通按钮一样，鼠标停上去才变成红色。
 ///
 /// 实心的红按钮（`danger`）只用在二次确认对话框的确认按钮上，平时摆在页面上的不可逆操作
-/// 用这一种，看上去是次要操作，颜色仍然按规范说明"这是不可逆的"。
+/// 用这一种。平时不着色：一页里到处是红字，反而分不清哪一个才要当心；停上去变红，
+/// 按规范里"红 = 错误与不可逆"的约定提醒这一次点击是不可逆的。
 pub fn quiet_danger_button(id: impl Into<ElementId>, cx: &App) -> Button {
-    let danger = cx.theme().danger;
+    let theme = cx.theme();
     Button::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
-                .color(danger)
-                .foreground(danger)
-                .hover(danger.opacity(0.12))
-                .active(danger.opacity(0.2)),
+                // 这一个颜色同时决定边框和淡淡的底色，取输入框边框的颜色，和普通按钮一个样子
+                .color(theme.input)
+                .foreground(theme.button_foreground)
+                .hover_foreground(theme.danger)
+                .hover(theme.danger.opacity(0.12))
+                .active(theme.danger.opacity(0.2)),
         )
         .h(CONTROL_HEIGHT)
 }
@@ -67,4 +71,13 @@ pub fn inline_danger_button(id: impl Into<ElementId>, cx: &App) -> Button {
 /// 统一高度的文字按钮：主操作再接 `.primary()`，次要操作接 `.secondary()` 或 `.ghost()`。
 pub fn standard_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).h(CONTROL_HEIGHT)
+}
+
+/// 统一高度（[`CONTROL_HEIGHT`]）的单行输入框，和下拉框、按钮一样高。
+///
+/// 不能写成 `Input::new(..).h(..)`：组件库的 `Input` 自带一个同名的 `h` 方法，只管多行输入框，
+/// 点号调到的是它，单行输入框的高度不会变，一直是默认的 28px，摆在同一行里比下拉框、按钮矮一截
+/// （使用者 2026-12-19 指出筛选区高度不一致）。这里显式调用样式 trait 上的那一个。
+pub fn standard_input(state: &Entity<InputState>) -> Input {
+    Styled::h(Input::new(state), CONTROL_HEIGHT)
 }

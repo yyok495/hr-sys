@@ -380,3 +380,115 @@ fn parameter_cards_keep_natural_height_so_the_list_scrolls(cx: &mut TestAppConte
         );
     });
 }
+
+/// 组织与岗位：两个"新增"在卡片标题行；"修改 / 停用"跟着各自的表，只对选中的那一种档案有效。
+///
+/// 以前四个按钮挤在标题下面的一行里，看不出"修改 / 启用"是针对单位还是针对部门。
+#[gpui_kit::test]
+fn organization_row_buttons_follow_the_selected_row(cx: &mut TestAppContext) {
+    use hr_ui::pages::organization::OrgKind;
+    let (window, shell) = open_shell(cx);
+    let page = cx.update(|cx| page_of(&shell, cx, |pages| &pages.organization));
+    // 可点的按钮不登记"禁用"状态，禁用的登记成 true
+    fn enabled(window: &gpui_kit::Window, id: &'static str) {
+        assert_ne!(window.find(id).disabled(), Some(true), "{id} 应可点");
+    }
+    fn disabled(window: &gpui_kit::Window, id: &'static str) {
+        assert_eq!(window.find(id).disabled(), Some(true), "{id} 应变灰");
+    }
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        shell.update(cx, |shell, cx| {
+            shell.navigate(hr_ui::Page::Organization, cx)
+        });
+    });
+    // 还没选中任何一行：三组"修改"都是灰的；三个"新增"都可以点
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for id in ["org-edit-unit", "org-edit-department", "org-edit-right"] {
+            disabled(window, id);
+        }
+        for id in ["org-add-unit", "org-add-department", "org-add-right"] {
+            enabled(window, id);
+        }
+        // "新增"在卡片标题行里，排在第一张表的小标题行上面
+        let add_top = window.find("org-add-department").bounds().top();
+        let section_top = window.find("org-section-unit").bounds().top();
+        assert!(
+            add_top < section_top,
+            "新增按钮应在小标题行上面：{add_top:?} 对 {section_top:?}"
+        );
+        page.update(cx, |page, cx| {
+            page.select_named(OrgKind::Department, "总经办", cx)
+        });
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 选了一个还在用的部门：只有部门那一组亮起来，按钮上写"停用"
+        enabled(window, "org-edit-department");
+        assert_eq!(window.find("org-toggle-department").label(), Some("停用"));
+        disabled(window, "org-edit-unit");
+        disabled(window, "org-edit-right");
+        page.update(cx, |page, cx| {
+            page.select_named(OrgKind::Unit, "示例公司", cx)
+        });
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 换成选一个单位：亮起来的换成单位那一组
+        enabled(window, "org-edit-unit");
+        disabled(window, "org-edit-department");
+        disabled(window, "org-edit-right");
+    });
+}
+
+/// 新增职务时编码填了已经被占用的：不保存，就地写在编码框下面，并说清被谁占用。
+#[gpui_kit::test]
+fn a_taken_code_is_reported_under_the_code_field(cx: &mut TestAppContext) {
+    use hr_ui::pages::organization::OrgKind;
+    let (window, shell) = open_shell(cx);
+    let page = cx.update(|cx| page_of(&shell, cx, |pages| &pages.organization));
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        page.update(cx, |page, cx| page.open_add(OrgKind::Position, window, cx));
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("org-name", cx);
+        window.input("测试职务", cx);
+        window.click("org-code", cx);
+        window.input("P01", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("org-save", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx), "编码重复时对话框不应关掉");
+        let problem = page.read(cx).form_problem("code", cx);
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|text| text.contains("P01") && text.contains("占用")),
+            "编码框下面应说明和谁重复：{problem:?}"
+        );
+        // 说明要真的画出来、紧挨着画在编码框下面。只查表单内部的状态发现不了"记下了却没画出来"
+        // （组织页的编码框出过一次，是真实窗口截图才看出来的）
+        let line = window.find("org-code-problem").bounds();
+        let input = window.find("org-code").bounds();
+        assert!(
+            line.top() >= input.bottom() && line.top() - input.bottom() <= gpui_kit::px(12.),
+            "出错说明应紧挨着画在编码框下面：输入框 {input:?}，说明 {line:?}"
+        );
+        assert!(
+            line.left() >= input.left() && line.left() - input.left() <= gpui_kit::px(4.),
+            "出错说明应和编码框左缘对齐：输入框 {input:?}，说明 {line:?}"
+        );
+        let positions = shell.read(cx).service().positions().expect("读职务");
+        assert!(
+            positions.iter().all(|position| position.name != "测试职务"),
+            "编码重复时不应保存"
+        );
+    });
+}

@@ -8,8 +8,8 @@ use hr_domain::civil::Date;
 use hr_domain::dates::YearMonth;
 use hr_domain::model::codes;
 use hr_domain::model::{
-    Assessment, ChangeFields, Contract, Department, DepartmentId, Departure, DictItem, DictType,
-    DictionaryGroup, EarlyRetirement, Education, Employee, EmployeeId, EmployeeInput,
+    Assessment, ChangeFields, ChangeRef, Contract, Department, DepartmentId, Departure, DictItem,
+    DictType, DictionaryGroup, EarlyRetirement, Education, Employee, EmployeeId, EmployeeInput,
     EmploymentChange, HeadcountRow, ImportBatch, ImportRow, ItemAttrs, ItemStatus, JobGrade,
     JobGradeId, Position, PositionId, Qualification, RecordId, Unit, UnitId,
 };
@@ -212,7 +212,11 @@ fn add_employee(storage: &mut Storage, no: &str, name: &str, sequence: u32) -> E
 fn a_fresh_database_is_created_with_every_table() {
     let root = TempDir::new("fresh");
     let (storage, report) = root.open(AT);
-    assert_eq!(report.migrated, vec![1]);
+    assert_eq!(
+        report.migrated.iter().max().copied(),
+        Some(hr_storage::migrate::latest_version()),
+        "升到最新一版"
+    );
     assert_eq!(report.backup, None, "空库第一次打开没有东西可备");
     assert!(report.pruned.is_empty());
     assert!(report.warnings.is_empty());
@@ -255,7 +259,7 @@ fn a_fresh_database_is_created_with_every_table() {
 }
 
 #[test]
-fn opening_again_makes_an_auto_backup_and_needs_no_migration() {
+fn opening_again_needs_neither_a_backup_nor_a_migration() {
     let root = TempDir::new("reopen");
     let mut options = OpenOptions::new(root.path().to_path_buf(), "2026-12-19 08:00:00");
     options.backup_keep = 2;
@@ -270,20 +274,14 @@ fn opening_again_makes_an_auto_backup_and_needs_no_migration() {
         options.now = at.to_string();
         let (_, report) = Storage::open(&options).expect("再次打开");
         assert!(report.migrated.is_empty(), "结构已经是最新");
-        let backup = report.backup.expect("已经有数据，每次打开都备份");
-        assert!(
-            backup
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with(backup::PREFIX_AUTO)
-        );
+        // 使用者 2026-12-19 要求：不再每次启动都备份，改成退出时先问
+        assert_eq!(report.backup, None, "结构不用升级时，启动不做备份");
         assert_eq!(report.warnings, Vec::<String>::new());
     }
-    // 超过保留份数的旧自动备份被轮转掉
-    let left = backup::list(&root.path().join("backups")).expect("备份列表");
-    assert_eq!(left.len(), 2, "只保留最近两份");
-    assert!(left[0].name.ends_with("110000.db"), "{left:?}");
+    assert!(
+        !root.path().join("backups").exists(),
+        "启动三次也没有留下备份文件"
+    );
     let options_now = OpenOptions::new(root.path().to_path_buf(), AT);
     let (storage, _) = Storage::open(&options_now).expect("打开");
     assert_eq!(
@@ -291,6 +289,44 @@ fn opening_again_makes_an_auto_backup_and_needs_no_migration() {
         1,
         "数据一直都在"
     );
+}
+
+#[test]
+fn an_exit_backup_rotates_with_the_configured_limit() {
+    let root = TempDir::new("exit_backup");
+    let mut options = OpenOptions::new(root.path().to_path_buf(), AT);
+    options.backup_keep = 2;
+    let (mut storage, _) = Storage::open(&options).expect("打开");
+    add_employee(&mut storage, "20260001", "测试甲", 1);
+    let dir = root.path().join("backups");
+    for at in [
+        "2026-12-19 09:00:00",
+        "2026-12-19 10:00:00",
+        "2026-12-19 11:00:00",
+    ] {
+        let made = storage
+            .backup_rotating(&dir, backup::PREFIX_EXIT, at, options.backup_keep)
+            .expect("退出时备份");
+        assert!(made.is_file());
+    }
+    // 超过保留份数的旧备份被轮转掉，新的在前
+    let left = backup::list(&dir).expect("备份列表");
+    let names: Vec<&str> = left.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["exit-20261219-110000.db", "exit-20261219-100000.db",],
+        "{names:?}"
+    );
+    assert!(
+        left.iter()
+            .all(|file| file.kind == backup::BackupKind::System)
+    );
+    // 备份里能读到同样的数据
+    let copy = rusqlite::Connection::open(&left[0].path).expect("打开备份");
+    let count: i64 = copy
+        .query_row("SELECT COUNT(*) FROM employee", [], |row| row.get(0))
+        .expect("查备份");
+    assert_eq!(count, 1);
 }
 
 #[test]
@@ -315,7 +351,11 @@ fn an_older_database_is_backed_up_before_it_is_migrated() {
         "pre-migrate-20261219-080000.db"
     );
     assert!(made.is_file());
-    assert_eq!(report.migrated, vec![1]);
+    assert_eq!(
+        report.migrated.iter().max().copied(),
+        Some(hr_storage::migrate::latest_version()),
+        "升到最新一版"
+    );
     // 迁移只往上加表，旧表和旧数据都还在
     let names = storage.table_names().expect("表名");
     assert!(names.contains(&"legacy".to_string()));
@@ -336,6 +376,138 @@ fn an_older_database_is_backed_up_before_it_is_migrated() {
         )
         .expect("查备份");
     assert_eq!(tables, 0);
+}
+
+/// 建一个升级前（001 + 002）结构的库，`stored_transitions` 是库里存的流转表参数值。
+fn version_2_database(root: &TempDir, stored_transitions: &str) -> PathBuf {
+    let db = root.path().join(hr_storage::data_dir::DB_FILE);
+    std::fs::create_dir_all(root.path()).expect("建目录");
+    let old = rusqlite::Connection::open(&db).expect("旧库");
+    old.execute_batch(hr_storage::migrate::MIGRATIONS[0].1)
+        .expect("001");
+    old.execute_batch(hr_storage::migrate::MIGRATIONS[1].1)
+        .expect("002");
+    old.execute_batch(&format!(
+        "INSERT INTO employee (id, employee_no, name, id_number, employment_status,
+                                 company_entry_date, voided, created_at, updated_at)
+           VALUES (1, '20150001', '测试甲', '00000019800101001', 'left', '2015-04-01', 0, '{AT}', '{AT}'),
+                  (2, '20150002', '测试乙', '00000019800101002', 'left', '2015-04-01', 0, '{AT}', '{AT}'),
+                  (3, '20150003', '测试丙', '00000019800101003', 'on_duty', '2015-04-01', 0, '{AT}', '{AT}');
+         INSERT INTO departure (id, employee_id, leave_date, reason, voided, created_at, updated_at)
+           VALUES (1, 1, '2026-03-31', 'retire', 0, '{AT}', '{AT}'),
+                  (2, 2, '2026-03-31', 'resign', 0, '{AT}', '{AT}');
+         INSERT INTO app_parameter (key, value_text, updated_at)
+           VALUES ('status_flow.transitions', '{stored_transitions}', '{AT}');
+         INSERT INTO dict_type (code, name, usage, group_kind, created_at, updated_at)
+           VALUES ('education_mode', '教育形式', '', 'business', '{AT}', '{AT}');
+         INSERT INTO dict_item (type_code, code, name, sort_order, description, enabled, attrs, builtin,
+                                 created_at, updated_at)
+           VALUES ('education_mode', 'in_service', '在职', 1, '', 1, '{{}}', 0, '{AT}', '{AT}');
+         PRAGMA user_version = 2;"
+    ))
+    .expect("升级前的数据");
+    drop(old);
+    db
+}
+
+#[test]
+fn migration_003_gives_retired_people_their_own_status_and_refreshes_the_untouched_flow_table() {
+    let root = TempDir::new("migration_003");
+    version_2_database(&root, hr_domain::params::PREVIOUS_STATUS_FLOW_JSON);
+    let (storage, report) = root.open(AT);
+    assert!(report.backup.is_some(), "迁移之前先备份");
+    assert_eq!(
+        report.migrated,
+        vec![3],
+        "从 002 升到 003（数据转换在备份之后执行）"
+    );
+    let conn = storage.connection();
+    let status = |id: i64| -> String {
+        conn.query_row(
+            "SELECT employment_status FROM employee WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .expect("状态")
+    };
+    assert_eq!(
+        status(1),
+        codes::status::RETIRED,
+        "按退休办理离职的人转成退休"
+    );
+    assert_eq!(status(2), codes::status::LEFT, "辞职的仍是离职");
+    assert_eq!(status(3), codes::status::ON_DUTY, "在岗的不动");
+    let reason: String = conn
+        .query_row(
+            "SELECT reason FROM departure WHERE employee_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("离职记录");
+    assert_eq!(
+        reason,
+        codes::departure_reason::RETIRE,
+        "离职记录不动，花名册的解除合同原因仍是退休"
+    );
+    let first_entry: Option<String> = conn
+        .query_row(
+            "SELECT first_entry_date FROM employee WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("初次入职日期");
+    assert_eq!(
+        first_entry.as_deref(),
+        Some("2015-04-01"),
+        "回填为原来的进入本公司日期"
+    );
+    let transitions: String = conn
+        .query_row(
+            "SELECT value_text FROM app_parameter WHERE key = 'status_flow.transitions'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("流转表");
+    assert_eq!(
+        transitions,
+        hr_domain::params::STATUS_FLOW_JSON,
+        "库里存的还是旧默认值，换成新的"
+    );
+    let mode: String = conn
+        .query_row(
+            "SELECT name FROM dict_item WHERE type_code = 'education_mode' AND code = 'in_service'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("教育形式");
+    assert_eq!(mode, "非全日制", "预置值改名");
+    drop(storage);
+
+    // 再打开一次没有事情可做
+    let (_, again) = root.open("2026-12-20 08:00:00");
+    assert!(again.migrated.is_empty());
+}
+
+#[test]
+fn migration_003_leaves_a_flow_table_the_user_changed_alone() {
+    let root = TempDir::new("migration_003_custom");
+    version_2_database(
+        &root,
+        r#"[{"from":"on_duty","to":"standby","change_types":["standby"]}]"#,
+    );
+    let (storage, _) = root.open(AT);
+    let transitions: String = storage
+        .connection()
+        .query_row(
+            "SELECT value_text FROM app_parameter WHERE key = 'status_flow.transitions'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("流转表");
+    assert_eq!(
+        transitions, r#"[{"from":"on_duty","to":"standby","change_types":["standby"]}]"#,
+        "使用者改过的流转表不动，要到系统参数里手工补退休、复职的流转"
+    );
 }
 
 #[test]
@@ -384,7 +556,7 @@ fn a_migration_never_runs_without_its_backup() {
 }
 
 #[test]
-fn a_backup_that_fails_on_a_normal_start_is_only_a_warning() {
+fn a_normal_start_does_not_back_up_so_an_unwritable_backup_dir_does_not_matter() {
     let root = TempDir::new("warn_backup");
     let (storage, _) = root.open(AT);
     drop(storage);
@@ -392,13 +564,10 @@ fn a_backup_that_fails_on_a_normal_start_is_only_a_warning() {
     std::fs::write(&blocked, b"not a directory").expect("占位文件");
     let mut options = OpenOptions::new(root.path().to_path_buf(), "2026-12-19 09:00:00");
     options.backup_dir = Some(blocked.join("backups"));
+    // 没有迁移要执行，启动时根本不碰备份目录：照常打开，也没有要提醒的事
     let (_, report) = Storage::open(&options).expect("没有迁移，照常打开");
-    assert_eq!(report.warnings.len(), 1);
-    assert!(
-        report.warnings[0].contains("自动备份没有做成"),
-        "{:?}",
-        report.warnings
-    );
+    assert_eq!(report.backup, None);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 }
 
 // ---------- 组织与岗位 ----------
@@ -886,15 +1055,50 @@ fn detail_records_round_trip() {
     storage
         .insert_departure(&mut departure, AT, BY)
         .expect("离职");
-    let mut second_person = Departure {
+    // 同一个人同一个离职日期只能有一条有效的
+    let mut same_day = Departure {
         id: RecordId(0),
         ..departure.clone()
     };
     assert!(
         storage
-            .insert_departure(&mut second_person, AT, BY)
-            .expect_err("一人一条")
+            .insert_departure(&mut same_day, AT, BY)
+            .expect_err("同一日期一条")
             .is_unique_violation()
+    );
+    // 复职后再次离职（日期不同）可以存第二条；现行的是日期最新的那条
+    let mut second = Departure {
+        id: RecordId(0),
+        leave_date: day(2027, 3, 31),
+        ..departure.clone()
+    };
+    storage
+        .insert_departure(&mut second, AT, BY)
+        .expect("第二段离职");
+    assert_eq!(
+        storage.departure(id, false).expect("离职").unwrap().id,
+        second.id
+    );
+    assert_eq!(
+        records::live_departures(storage.connection(), id)
+            .expect("全部有效")
+            .len(),
+        2
+    );
+    assert_eq!(
+        records::live_departure_on(storage.connection(), id, day(2026, 9, 30))
+            .expect("按日期找")
+            .unwrap()
+            .id,
+        departure.id
+    );
+    storage
+        .void_departure(second.id, AT, BY)
+        .expect("作废第二段");
+    assert_eq!(
+        storage.departure(id, false).expect("离职").unwrap().id,
+        departure.id,
+        "第二段作废后现行的是第一段"
     );
     departure.severance_amount_cents = None;
     storage
@@ -912,6 +1116,11 @@ fn detail_records_round_trip() {
         .void_departure(departure.id, AT, BY)
         .expect("作废离职");
     assert_eq!(storage.departure(id, false).expect("离职"), None);
+    assert_eq!(
+        storage.departure(id, true).expect("看作废的").unwrap().id,
+        second.id,
+        "要看作废的时给最近登记的那条作废记录"
+    );
     let mut again = Departure {
         id: RecordId(0),
         ..departure.clone()
@@ -939,10 +1148,70 @@ fn detail_records_round_trip() {
     let stored = storage.early_retirement(id, false).expect("内退").unwrap();
     assert_eq!(stored.allowance_before_tax_cents, Some(420_000));
     assert_eq!(stored.allowance_after_tax_cents, Some(360_000));
+    assert_eq!(
+        records::live_early_retirement_on(storage.connection(), id, day(2024, 5, 1))
+            .expect("按日期找")
+            .unwrap()
+            .id,
+        stored.id
+    );
     storage
         .void_early_retirement(stored.id, AT, BY)
         .expect("作废内退");
     assert_eq!(storage.early_retirement(id, false).expect("内退"), None);
+}
+
+#[test]
+fn a_voided_employee_can_be_restored_with_everything_they_had() {
+    let root = TempDir::new("unvoid");
+    let (mut storage, _) = root.open(AT);
+    fixture(&mut storage);
+    let employee = add_employee(&mut storage, "20260001", "测试甲", 1);
+    let id = employee.id;
+    let mut contract = Contract {
+        id: RecordId(0),
+        employee_id: id,
+        seq: 0,
+        contract_type: codes::contract_type::FIXED.to_string(),
+        start_date: day(2022, 3, 15),
+        end_date: Some(day(2027, 3, 14)),
+        voided: false,
+    };
+    storage
+        .insert_contract(&mut contract, AT, BY)
+        .expect("合同");
+    storage.void_employee(id, AT, BY).expect("作废");
+    assert_eq!(storage.employee_by_no("20260001").expect("按工号"), None);
+
+    repo::employee::unvoid_employee(storage.connection(), id, "2026-12-20 08:00:00", BY)
+        .expect("撤销作废");
+    let back = repo::employee::employee(storage.connection(), id)
+        .expect("按编号")
+        .expect("记录一直在");
+    assert!(!back.voided);
+    assert_eq!(back.updated_at, "2026-12-20 08:00:00");
+    assert_eq!(back.updated_by, BY);
+    assert_eq!(
+        storage
+            .employee_by_no("20260001")
+            .expect("按工号")
+            .map(|found| found.id),
+        Some(id),
+        "工号要回来了"
+    );
+    assert_eq!(
+        storage.contracts(id, false).expect("合同").len(),
+        1,
+        "名下的记录一直都在，不用另外恢复"
+    );
+    // 没作废的记录没有可撤销的
+    assert!(
+        matches!(
+            repo::employee::unvoid_employee(storage.connection(), id, AT, BY),
+            Err(StorageError::NotFound("员工"))
+        ),
+        "不能重复撤销"
+    );
 }
 
 #[test]
@@ -960,6 +1229,16 @@ fn change_history_round_trips_the_fields_before_and_after() {
         department: Some("审计部".to_string()),
         ..before.clone()
     };
+    let before_ref = ChangeRef {
+        department_id: Some(ids.finance.0),
+        employment_status: codes::status::ON_DUTY.to_string(),
+        company_entry_date: Some("2022-03-15".to_string()),
+        ..ChangeRef::default()
+    };
+    let after_ref = ChangeRef {
+        department_id: Some(ids.audit.0),
+        ..before_ref.clone()
+    };
     let mut change = EmploymentChange {
         id: RecordId(0),
         employee_id: employee.id,
@@ -967,17 +1246,90 @@ fn change_history_round_trips_the_fields_before_and_after() {
         effective_date: day(2026, 6, 1),
         before: before.clone(),
         after: after.clone(),
+        before_ref: Some(before_ref.clone()),
+        after_ref: Some(after_ref.clone()),
         reason: "工作需要".to_string(),
         operator: BY.to_string(),
         created_at: String::new(),
+        voided: false,
+        voided_at: String::new(),
+        voided_by: String::new(),
+        void_reason: String::new(),
     };
     storage.insert_change(&mut change, AT).expect("履历");
     let history = storage.changes(employee.id).expect("履历");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].before, before);
     assert_eq!(history[0].after, after);
+    assert_eq!(history[0].before_ref, Some(before_ref));
+    assert_eq!(history[0].after_ref, Some(after_ref));
     assert_eq!(history[0].created_at, AT);
-    assert!(storage.changes(EmployeeId(9999)).expect("别人").is_empty());
+    assert!(!history[0].voided);
+
+    // 撤销：只打标记，内容留着；不能重复撤销
+    records::void_change(
+        storage.connection(),
+        history[0].id,
+        "办错了",
+        "2026-12-20 08:00:00",
+        BY,
+    )
+    .expect("撤销");
+    let undone = storage.changes(employee.id).expect("履历")[0].clone();
+    assert!(undone.voided);
+    assert_eq!(undone.void_reason, "办错了");
+    assert_eq!(undone.voided_by, BY);
+    assert_eq!(undone.voided_at, "2026-12-20 08:00:00");
+    assert_eq!(undone.after, after, "内容不改写");
+    assert_eq!(
+        records::change(storage.connection(), undone.id)
+            .expect("按编号")
+            .map(|found| found.id),
+        Some(undone.id)
+    );
+    assert!(
+        matches!(
+            records::void_change(storage.connection(), undone.id, "再撤", AT, BY),
+            Err(StorageError::NotFound("变动履历"))
+        ),
+        "不能重复撤销"
+    );
+
+    // 没有快照的旧记录读回来是空
+    let mut legacy = EmploymentChange {
+        id: RecordId(0),
+        employee_id: employee.id,
+        change_type: codes::change_type::REHIRE.to_string(),
+        effective_date: day(2026, 7, 1),
+        before: before.clone(),
+        after: after.clone(),
+        before_ref: None,
+        after_ref: None,
+        reason: String::new(),
+        operator: BY.to_string(),
+        created_at: String::new(),
+        voided: false,
+        voided_at: String::new(),
+        voided_by: String::new(),
+        void_reason: String::new(),
+    };
+    storage
+        .insert_change(&mut legacy, AT)
+        .expect("旧格式的履历");
+    let all = storage.changes(employee.id).expect("履历");
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].before_ref, None);
+    // 复职的生效日期单独能查到（算月末人数用）；撤销之后就不算
+    assert_eq!(
+        records::rehire_dates(storage.connection(), employee.id).expect("复职日期"),
+        vec![day(2026, 7, 1)]
+    );
+    records::void_change(storage.connection(), all[1].id, "撤回复职", AT, BY).expect("撤销");
+    assert!(
+        records::rehire_dates(storage.connection(), employee.id)
+            .expect("复职日期")
+            .is_empty()
+    );
     let _ = ids.position;
 }
 
@@ -1232,20 +1584,28 @@ fn a_manual_backup_is_a_complete_copy_and_is_never_pruned() {
         .expect("查备份");
     assert_eq!(count, 1);
     drop(storage);
+    // 再次启动不再自动备份，所以备份目录里只有这一份手动备份；轮转也不会碰它
     for at in ["2026-12-19 09:00:00", "2026-12-19 10:00:00"] {
         options.now = at.to_string();
-        Storage::open(&options).expect("再次打开");
+        let (storage, _) = Storage::open(&options).expect("再次打开");
+        let dir = root.path().join("backups");
+        storage
+            .backup_rotating(&dir, backup::PREFIX_EXIT, at, options.backup_keep)
+            .expect("退出时备份");
     }
     let left = backup::list(&root.path().join("backups")).expect("备份列表");
-    assert_eq!(left.len(), 2, "一份手动备份 + 保留的最近一份自动备份");
     assert_eq!(
         left.iter()
             .filter(|file| file.kind == backup::BackupKind::Manual)
             .count(),
-        1
+        1,
+        "手动备份一份不少"
     );
-    assert!(
+    assert_eq!(
         left.iter()
-            .any(|file| file.name.starts_with(backup::PREFIX_AUTO))
+            .filter(|file| file.name.starts_with(backup::PREFIX_EXIT))
+            .count(),
+        1,
+        "退出时的备份按保留份数（1）轮转"
     );
 }

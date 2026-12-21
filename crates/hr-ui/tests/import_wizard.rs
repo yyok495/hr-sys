@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use gpui_kit::component::WindowExt;
+use gpui_kit::component::select::SelectEvent;
+use gpui_kit::component::{IndexPath, WindowExt};
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, App, AppContext, ElementId, Entity, TestAppContext};
 use hr_app::{EmployeeFilter, HrService, RosterKind};
 use hr_ui::pages::data_import::DataImportPage;
 use hr_ui::{AppShell, Page};
@@ -161,8 +162,8 @@ fn walk_to_checking(
 /// 点"开始校验"并等它做完。空库里一个部门都没有，先勾上"自动新增"：不勾的话每一行都因为
 /// 部门、职务不在库里而报错（这是校验规则里的错误，不是提醒）。
 fn check(window: AnyWindowHandle, page: &Entity<DataImportPage>, cx: &mut TestAppContext) {
-    let _unused = cx.update_window(window, |_, _, cx| {
-        page.update(cx, |page, cx| page.set_add_missing(true, cx))
+    let _unused = cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| page.set_add_missing(true, window, cx))
     });
     let _unused = cx.update_window(window, |_, window, cx| {
         page.update(cx, |page, cx| page.check(window, cx))
@@ -176,6 +177,43 @@ fn employees(service: &HrService) -> usize {
         .employees(&EmployeeFilter::default())
         .expect("员工列表")
         .len()
+}
+
+/// 第四步表格上面的内容（标题、选项、自动新增的数量）从内容区顶边量起最多这么高；多一行
+/// "勾上自动新增"的提醒时再加一行（[`HINT_LINE`]）。实测分别是 148px 和 167px，留了一点余量。
+/// 以前把自动新增的几十项全列出来，再加上一条红色的提示条，校验结果表只剩两三行
+/// （使用者 2026-12-19 指出"占得太高、表格显示太少"）。
+const HEADER_MAX: f32 = 160.;
+const HINT_LINE: f32 = 20.;
+
+/// 表头加五行数据：1366 × 768 下校验结果表至少要有这么高，才看得下几行结果。
+const MIN_PREVIEW_TABLE: f32 = 36. + 5. * 44.;
+
+/// 第四步：表格上面的内容够矮、表格拿得到高度。`with_hint` 为真表示表格上面还多一行提醒。
+fn assert_the_table_gets_the_height(
+    window: AnyWindowHandle,
+    with_hint: bool,
+    cx: &mut TestAppContext,
+) {
+    let header_max = HEADER_MAX + if with_hint { HINT_LINE } else { 0. };
+    let _unused = cx.update_window(window, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+        let body = window.find("import-body").bounds();
+        let tables = window.find_all("table");
+        let table = tables.first().expect("校验结果表").bounds();
+        let above = f32::from(table.top() - body.top());
+        assert!(
+            above <= header_max,
+            "表格上面的内容占得太多：{above}px，应不超过 {header_max}px"
+        );
+        let height = f32::from(table.size.height);
+        assert!(
+            height >= MIN_PREVIEW_TABLE,
+            "校验结果表太矮：{height}px，应至少 {MIN_PREVIEW_TABLE}px"
+        );
+    });
 }
 
 /// 五步从头走到尾：读文件、认出名册、自动对应、校验没有错误、二次确认后写入并自动备份。
@@ -243,6 +281,46 @@ fn the_wizard_walks_through_all_five_steps_and_imports_after_confirmation(cx: &m
         items.iter().any(|item| item.contains("部门「财务部」")),
         "自动新增的部门要列出来：{items:?}"
     );
+    // 清单默认收起，只给一行按类别的数量；点"查看清单"才展开，再点收起
+    let counts = state(&page, cx, |page, _| page.new_item_counts());
+    assert_eq!(
+        counts.iter().map(|(_, count)| count).sum::<usize>(),
+        items.len(),
+        "按类别的数量应和清单对得上：{counts:?}"
+    );
+    assert!(
+        counts.iter().any(|(kind, _)| kind == "部门"),
+        "清单里要有部门这一类：{counts:?}"
+    );
+    assert_the_table_gets_the_height(window, false, cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("import-error-count").is_none(),
+            "没有错误时不画那句红字"
+        );
+        assert!(
+            window.try_find("import-new-items-list").is_none(),
+            "默认不画整份清单"
+        );
+        window.click("import-new-items-toggle", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(page.read(cx).shows_new_items(), "点「查看清单」之后展开");
+        assert!(
+            window.try_find("import-new-items-list").is_some(),
+            "展开后画出整份清单"
+        );
+        window.click("import-new-items-toggle", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("import-new-items-list").is_none(),
+            "再点一次收起"
+        );
+    });
 
     // 第五步：点"开始导入"先弹二次确认；取消什么都不写
     advance(window, &page, cx);
@@ -321,6 +399,27 @@ fn errors_block_the_last_step_until_the_file_is_fixed(cx: &mut TestAppContext) {
         }),
         "页面上要说明有错误不能导入"
     );
+    // 说明写在标题里（红色的"有 N 行有错误"），不再在表格上面另画一条提示条占高度；
+    // 勾了"自动新增"时也没有"勾上自动新增"的那句提醒
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // 那句红字（"有 N 行有错误，不能导入"）画在标题行里：它的底边不超出下面的选项行
+        let notice = window.find("import-error-count").bounds();
+        let options = window.find("import-check-options").bounds();
+        assert!(
+            notice.bottom() <= options.top(),
+            "有错误的那句红字要写在标题行里，不另占一行：{notice:?} / {options:?}"
+        );
+        assert!(
+            window.try_find("import-problem").is_none(),
+            "有错误的行不再另画一条提示条"
+        );
+        assert!(
+            window.try_find("import-add-missing-hint").is_none(),
+            "已经勾了自动新增，就不必再提醒"
+        );
+    });
+    assert_the_table_gets_the_height(window, false, cx);
     assert!(
         !state(&page, cx, |page, _| page.can_advance()),
         "有错误时「下一步」不能点"
@@ -358,6 +457,93 @@ fn errors_block_the_last_step_until_the_file_is_fixed(cx: &mut TestAppContext) {
     assert_eq!(counts.0, 6, "对应关系还在：仍是 6 个人");
     assert!(state(&page, cx, |page, _| page.can_advance()));
     assert_eq!(employees(&service), 0, "校验不写入");
+}
+
+/// 没勾"自动新增"就校验：空库里的部门、职务都不在，每一行都报错。这时表格上面只用一行
+/// 提醒怎么办，表格照常拿得到高度；勾上以后这行提醒不再出现。
+#[gpui_kit::test]
+fn checking_without_add_missing_leaves_one_line_hint_above_the_table(cx: &mut TestAppContext) {
+    let (window, _shell, page, _service) = open_import(cx);
+    let file = workbook(false);
+    walk_to_checking(window, &page, &file, cx);
+
+    // 不勾"自动新增"，直接校验
+    let _unused = cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| page.check(window, cx))
+    });
+    settle(window, &page, cx);
+    let (_, _, _, errors) =
+        state(&page, cx, |page, _| page.preview_counts()).expect("校验之后有汇总");
+    assert!(errors > 0, "库里没有的部门、职务不自动新增时是错误");
+    assert!(
+        state(&page, cx, |page, _| page.add_missing_hint().is_some()),
+        "有错误、又没勾自动新增：要提醒怎么办"
+    );
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("import-add-missing-hint").is_some(),
+            "提醒要画出来"
+        );
+    });
+    assert_the_table_gets_the_height(window, true, cx);
+
+    // 错误里写的是名册里这一列的表头，不是校验里用的字段名（"department：…"）
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.click(ElementId::from(("row", 0usize)), cx);
+    });
+    let detail = state(&page, cx, |page, _| page.selected_detail()).expect("选中了一行");
+    assert!(
+        detail.iter().any(|line| line.starts_with("错误 · 部门：")),
+        "第一条错误是部门不在库里，写的是名册里的列名：{detail:?}"
+    );
+    assert!(
+        !detail.join("\n").contains("department"),
+        "不该露出校验里的字段名：{detail:?}"
+    );
+
+    // 勾上"自动新增"：不用再点按钮，马上按新的选项重新校验
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.click("import-add-missing", cx);
+    });
+    assert!(
+        state(&page, cx, |page, _| page.busy()),
+        "勾上就开始重新校验"
+    );
+    settle(window, &page, cx);
+    let counts = state(&page, cx, |page, _| page.preview_counts()).expect("重新校验");
+    assert_eq!(counts, (6, 0, 0, 0), "勾上自动新增后没有错误");
+    assert!(
+        state(&page, cx, |page, _| page.add_missing_hint().is_none()),
+        "没有错误就不提醒"
+    );
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("import-add-missing-hint").is_none(),
+            "提醒不再画"
+        );
+    });
+
+    // 下拉里换了"已经在库里的人怎么办"，同样马上重新校验：之后写入按的是下拉里当时的选项，
+    // 留在屏幕上的旧结果和它对不上就危险了
+    let _unused = cx.update_window(window, |_, window, cx| {
+        let control = page.read(cx).existing_control().clone();
+        control.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(2)), window, cx);
+            cx.emit(SelectEvent::Confirm(None));
+        });
+    });
+    assert!(
+        state(&page, cx, |page, _| page.busy()),
+        "换了下拉里的选项就开始重新校验"
+    );
+    settle(window, &page, cx);
+    assert_eq!(
+        state(&page, cx, |page, _| page.preview_counts()),
+        Some((6, 0, 0, 0)),
+        "重新校验之后有新的结果"
+    );
 }
 
 /// 两列对应到名册的同一列、或者没有对上"姓名"，都拦在第二步并说明怎么改。

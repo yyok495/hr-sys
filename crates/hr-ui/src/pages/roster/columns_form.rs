@@ -1,18 +1,21 @@
-//! 名册页"选择要显示的列"的对话框内容：每一列一行，勾上的显示并导出，右边的按钮调整先后。
+//! 名册页"选择要显示的列"的对话框内容：全部列排成三列的格子，勾上的显示并导出，每项旁边的箭头调整先后。
 //!
 //! 只是编辑一份临时的顺序和勾选；点对话框的确认按钮才由名册页存成"我的视图"。
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme, Disableable, StyledExt};
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, TestSupportExt,
-    Window, div, px,
+    Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled,
+    TestSupportExt, Window, div, px,
 };
 
 use hr_domain::roster::RosterColumn;
 
-use crate::metrics::{CONTROL_HEIGHT, inline_button};
+use crate::metrics::{INLINE_CONTROL_HEIGHT, inline_button, standard_button};
 use crate::support;
 
 /// 选列对话框内容。
@@ -27,6 +30,8 @@ pub struct ColumnsForm {
 
 /// 列清单最多这么高，再多就在对话框里滚动。
 const LIST_HEIGHT: gpui_kit::Pixels = px(420.);
+/// 列清单一行放几个格子。
+const GRID_COLUMNS: u16 = 3;
 
 impl ColumnsForm {
     /// `shown_keys` 是现在显示的列的键，按显示顺序；没保存过视图时给全部列。
@@ -100,6 +105,12 @@ impl ColumnsForm {
         cx.notify();
     }
 
+    /// 全部取消勾选（顺序不变）。
+    pub fn hide_all(&mut self, cx: &mut Context<Self>) {
+        self.visible.iter_mut().for_each(|shown| *shown = false);
+        cx.notify();
+    }
+
     fn index(&self, key: &str) -> Option<usize> {
         self.columns.iter().position(|column| column.key == key)
     }
@@ -108,7 +119,8 @@ impl ColumnsForm {
 impl Render for ColumnsForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let rows: Vec<_> = self
+        let total = self.order.len();
+        let cells: Vec<_> = self
             .order
             .iter()
             .enumerate()
@@ -116,25 +128,32 @@ impl Render for ColumnsForm {
                 let column = &self.columns[*ix];
                 let key = column.key;
                 let shown = self.visible[*ix];
-                // 行在滚动容器里，禁止收缩，否则列一多就被压扁裁掉
+                // 格子只有一百多像素宽，很长的列名放不下：超出部分用省略号，鼠标停上去看全称
+                let label: SharedString = support::roster_label(&self.columns, *ix).into();
                 div()
                     .id(format!("column-row-{key}"))
                     .test_support()
-                    .flex_shrink_0()
                     .h_flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .py_1()
                     .child(
                         Checkbox::new(format!("column-visible-{key}"))
-                            .label(support::roster_label(&self.columns, *ix))
+                            .label(label.clone())
+                            .tooltip(label)
                             .checked(shown)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(key, cx))),
                     )
-                    .child(div().flex_1())
+                    // 先后就是从左到右、从上到下的次序：箭头是把这一列往前、往后挪一位
                     .child(
                         inline_button(format!("column-up-{key}"))
-                            .label("上移")
+                            .icon(Icon::new(IconName::ChevronLeft).xsmall())
+                            .w(INLINE_CONTROL_HEIGHT)
+                            .accessibility_label("往前挪一位")
+                            .tooltip("往前挪一位")
                             .disabled(position == 0)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.move_column(key, true, cx)),
@@ -142,8 +161,11 @@ impl Render for ColumnsForm {
                     )
                     .child(
                         inline_button(format!("column-down-{key}"))
-                            .label("下移")
-                            .disabled(position + 1 == self.order.len())
+                            .icon(Icon::new(IconName::ChevronRight).xsmall())
+                            .w(INLINE_CONTROL_HEIGHT)
+                            .accessibility_label("往后挪一位")
+                            .tooltip("往后挪一位")
+                            .disabled(position + 1 == total)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.move_column(key, false, cx)),
                             ),
@@ -161,17 +183,21 @@ impl Render for ColumnsForm {
                 div()
                     .h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .text_sm()
-                    .child(format!(
-                        "共 {} 列，已勾上 {shown} 列。勾上的显示在名册里并导出，用右边的按钮调整先后。",
-                        self.columns.len()
-                    ))
+                    .child(format!("共 {} 列，已勾上 {shown} 列。", self.columns.len()))
+                    .child(div().flex_1())
                     .child(
-                        inline_button("columns-show-all")
-                            .label("全部显示")
-                            .h(CONTROL_HEIGHT)
+                        standard_button("columns-show-all")
+                            .label("全选")
+                            .disabled(shown == self.columns.len())
                             .on_click(cx.listener(|this, _, _, cx| this.show_all(cx))),
+                    )
+                    .child(
+                        standard_button("columns-hide-all")
+                            .label("全不选")
+                            .disabled(shown == 0)
+                            .on_click(cx.listener(|this, _, _, cx| this.hide_all(cx))),
                     ),
             )
             .child(
@@ -179,16 +205,22 @@ impl Render for ColumnsForm {
                     .id("columns-list")
                     .test_support()
                     .child(
+                        // 三列的格子，从左到右、从上到下就是列的先后；以前一列一行，三十多列要滚很久
                         div()
+                            .grid()
+                            .grid_cols(GRID_COLUMNS)
+                            .gap_x_3()
                             .max_h(LIST_HEIGHT)
-                            .v_flex()
-                            .children(rows)
+                            .children(cells)
                             // 带滚动条的滚动容器（普通 overflow_y_scroll 不画滚动条）
                             .overflow_y_scrollbar(),
                     ),
             )
-            .child(div().text_xs().text_color(muted).child(
-                "拖动名册表头之间的边界可以调列宽，调过的宽度也会记住。",
-            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("勾上的显示在名册里并导出；用每项旁边的箭头调整先后。拖动名册表头之间的边界可以调列宽，调过的宽度也会记住。"),
+            )
     }
 }
