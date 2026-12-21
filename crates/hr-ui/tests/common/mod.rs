@@ -37,8 +37,16 @@ pub fn sample_service(prefix: &str) -> Arc<HrService> {
 
 /// 打开一个 1366 × 768 的无头窗口并挂上应用外壳（示例数据）。
 pub fn open_shell(prefix: &str, cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<AppShell>) {
-    let service = sample_service(prefix);
     cx.update(hr_ui::init);
+    open_shell_with(sample_service(prefix), cx)
+}
+
+/// 打开一个 1366 × 768 的无头窗口并挂上应用外壳，用给定的服务；不初始化界面，
+/// 调用前要先初始化过一次（同一个测试里再开一个连着同一个数据库的窗口时用它）。
+pub fn open_shell_with(
+    service: Arc<HrService>,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<AppShell>) {
     let mut shell = None;
     let window = cx.open_window(
         gpui_kit::size(gpui_kit::px(1366.), gpui_kit::px(768.)),

@@ -23,6 +23,9 @@ use gpui_kit::component::empty::{
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::resizable::{
+    ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
+};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -33,15 +36,15 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IndexPath, Sizable, St
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, Stateful, Styled, TestSupportExt, Window, div, px,
+    ParentElement, Pixels, Render, Stateful, Styled, TestSupportExt, Window, div, px,
 };
 
 use hr_app::{ContractExpiry, EmployeeDetail, EmployeeFilter, EmployeeId, EmployeeRow, HrService};
 
 use crate::grid::{self, TagKind};
 use crate::metrics::{
-    CONTROL_HEIGHT, DETAIL_WIDTH, HEADER_ROW_HEIGHT, ROW_HEIGHT, quiet_danger_button,
-    standard_button, standard_input,
+    CONTROL_HEIGHT, DETAIL_MIN_WIDTH, DETAIL_WIDTH, HEADER_ROW_HEIGHT, LIST_MIN_WIDTH, ROW_HEIGHT,
+    SPLIT_GAP, quiet_danger_button, standard_button, standard_input,
 };
 use crate::support::{DataHub, Navigator, ReasonForm};
 use crate::table_fit::{self, ColumnWidths, FitsColumns, MIN_COLUMN_WIDTH};
@@ -294,6 +297,20 @@ pub struct EmployeesPage {
     open_retirement: Option<Entity<RetirementPlanForm>>,
     /// 刚申请查看的完整身份证号；换人或点"隐藏"之后不再显示。
     revealed_id: Option<(EmployeeId, String)>,
+    /// 列表和详情之间的分栏状态：拖分隔条改的就是它。宽度每一帧都从这里读，拖动过程中详情跟着重排。
+    split: Entity<ResizableState>,
+    /// 上次记下来的详情宽度（像素）。拖完之后和它不一样才写进界面设置。
+    saved_detail_width: f32,
+}
+
+/// 详情分栏的宽度记在哪一条界面设置里（JSON 文本，就是一个数字）。界面设置随备份一起保存，不记操作日志。
+pub const DETAIL_WIDTH_SETTING: &str = "ui.employees.detail_width";
+
+/// 从界面设置里读出详情分栏的宽度；没存过、存的不是数字或者离谱地超出范围时，用默认宽度。
+fn saved_detail_width(text: Option<&str>) -> f32 {
+    text.and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|width| (*width >= f32::from(DETAIL_MIN_WIDTH)) && (*width <= 4000.))
+        .unwrap_or(f32::from(DETAIL_WIDTH))
 }
 
 /// 筛选下拉的第 0 项是"全部"。
@@ -352,6 +369,15 @@ impl EmployeesPage {
         cx.observe_in(hub, window, |this, _, window, cx| this.reload(window, cx))
             .detach();
 
+        // 列表和详情之间的分隔条：拖完之后把详情的宽度记进界面设置，下次打开还是这么宽
+        let split = cx.new(|_| ResizableState::default());
+        cx.subscribe_in(&split, window, |this, _, _: &ResizablePanelEvent, _, cx| {
+            this.split_resized(cx)
+        })
+        .detach();
+        let saved = service.setting(DETAIL_WIDTH_SETTING);
+        let saved_detail_width = saved_detail_width(saved.ok().flatten().as_deref());
+
         let mut page = Self {
             service,
             hub: hub.clone(),
@@ -374,6 +400,8 @@ impl EmployeesPage {
             open_reason: None,
             open_retirement: None,
             revealed_id: None,
+            split,
+            saved_detail_width,
         };
         page.reload(window, cx);
         page
@@ -584,6 +612,81 @@ impl EmployeesPage {
 
     // --- 渲染 ---------------------------------------------------------------
 
+    /// 列表和详情之间的分栏：中间是一条可以拖动的分隔条（组件库的可拖动面板）。
+    /// 详情面板按宽度固定，窗口放大、缩小时多出来的、少掉的都由列表承担；窗口窄到列表放不下筛选条时
+    /// 详情让位（上限是"容器宽度 − 列表最小宽度"），窗口再放宽，详情回到拖过的宽度。
+    fn render_split(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let max_detail = self.max_detail_width(cx);
+        h_resizable("employees-split")
+            .with_state(&self.split)
+            .child(
+                resizable_panel()
+                    // 列表面板里含右边那条空隙，所以下限比卡片的最小宽度多一条空隙
+                    .size_range(LIST_MIN_WIDTH + SPLIT_GAP..Pixels::MAX)
+                    .child(
+                        // 面板自己不登记测试编号，包一层登记过的容器，界面测试靠它量出两栏的位置和宽度
+                        div()
+                            .id("employee-list-pane")
+                            .test_support()
+                            .size_full()
+                            .child(self.render_list_card(cx)),
+                    ),
+            )
+            .child(
+                resizable_panel()
+                    // 初始宽度只在还没排过版时用；之后以分栏状态里记的为准
+                    .size(px(self.saved_detail_width))
+                    .size_range(DETAIL_MIN_WIDTH..max_detail)
+                    .fixed()
+                    .child(
+                        div()
+                            .id("employee-detail-pane")
+                            .test_support()
+                            .size_full()
+                            .child(self.render_detail_card(cx)),
+                    ),
+            )
+    }
+
+    /// 详情分栏现在显示出来的宽度：排过版之后以分栏状态里的为准（拖动过程中每一帧都在变），
+    /// 并按当前窗口能给的宽度封顶；还没排过版时是上次保存的宽度。
+    pub fn detail_width(&self, cx: &App) -> Pixels {
+        let shown = self
+            .split
+            .read(cx)
+            .sizes()
+            .get(1)
+            .copied()
+            .unwrap_or(px(self.saved_detail_width));
+        shown.min(self.max_detail_width(cx))
+    }
+
+    /// 详情最多能占多宽：分栏容器的宽度减去列表面板的最小宽度。容器还没量出来时不限。
+    fn max_detail_width(&self, cx: &App) -> Pixels {
+        let container = self.split.read(cx).container_size();
+        if container > px(0.) {
+            (container - LIST_MIN_WIDTH - SPLIT_GAP).max(DETAIL_MIN_WIDTH)
+        } else {
+            Pixels::MAX
+        }
+    }
+
+    /// 分隔条拖完之后：详情的宽度和上次记的不一样，才写进界面设置。写不进去不影响使用，下次回到默认宽度。
+    fn split_resized(&mut self, cx: &mut Context<Self>) {
+        let Some(width) = self.split.read(cx).sizes().get(1).copied() else {
+            return;
+        };
+        let width = f32::from(width).round();
+        if (width - self.saved_detail_width).abs() < 0.5 {
+            return;
+        }
+        self.saved_detail_width = width;
+        let _unused = self
+            .service
+            .set_setting(DETAIL_WIDTH_SETTING, &width.to_string());
+        cx.notify();
+    }
+
     /// 左侧卡片：标题、筛选条、表格、底部说明。
     fn render_list_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
@@ -614,6 +717,8 @@ impl EmployeesPage {
         widgets::card(cx)
             .flex_1()
             .h_full()
+            // 卡片和详情之间留一条空隙；分隔条的分界线落在空隙的右边、贴着详情卡片的边框
+            .mr(SPLIT_GAP)
             .child(widgets::card_header_actions(
                 "员工列表",
                 Some(subtitle.into()),
@@ -624,9 +729,11 @@ impl EmployeesPage {
                 card.child(widgets::error_banner(&error, cx))
             })
             .child(
+                // 分隔条可以把列表拖窄到 380px，放不下时后面的筛选项换到下一行（不然关键字框被挤出卡片）
                 div()
                     .h_flex()
                     .items_end()
+                    .flex_wrap()
                     .gap_3()
                     .px_4()
                     .pb_3()
@@ -675,6 +782,9 @@ impl EmployeesPage {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    // 分隔条可以把列表拖窄（最小 380px），放不下两组文字时右边的勾选框整组换到下一行，
+                    // 不和说明叠在一起（真实窗口截图看到的）
+                    .flex_wrap()
                     .flex_shrink_0()
                     .px_4()
                     .py_2()
@@ -682,7 +792,7 @@ impl EmployeesPage {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(div().child(hint))
+                    .child(div().flex_shrink_0().child(hint))
                     .child(
                         // 作废可以撤销（使用者 2026-12-21 定）：勾上它，已作废的档案连同行上的标记一起列出来，
                         // 选中后详情底部只有"撤销作废"。筛选行在 1366 宽的窗口里已经放不下，所以放在这里。
@@ -692,6 +802,7 @@ impl EmployeesPage {
                             .h_flex()
                             .items_center()
                             .gap_3()
+                            .flex_shrink_0()
                             .child(
                                 Checkbox::new("employee-show-voided")
                                     .label("显示已作废的档案")
@@ -720,11 +831,12 @@ impl EmployeesPage {
         };
         let theme = cx.theme().clone();
         let row = &detail.row;
+        // 详情多宽，里面的"名称: 值"一行就排几对
+        let width = self.detail_width(cx);
 
+        // 宽度由外面的可拖动面板给，卡片自己撑满
         widgets::card(cx)
-            .w(DETAIL_WIDTH)
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .child(
                 div()
                     .h_flex()
@@ -817,7 +929,7 @@ impl EmployeesPage {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .child(self.render_detail_pane(&detail, cx)),
+                                    .child(self.render_detail_pane(&detail, width, cx)),
                             )
                             // 带滚动条的滚动容器（普通 overflow_y_scroll 不画滚动条）
                             .overflow_y_scrollbar(),
@@ -927,10 +1039,9 @@ impl EmployeesPage {
     }
 
     fn render_no_selection(&self, cx: &mut Context<Self>) -> AnyElement {
+        // 宽度由外面的可拖动面板给，卡片自己撑满
         widgets::card(cx)
-            .w(DETAIL_WIDTH)
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .child(
                 div()
                     .id("employee-detail-empty")
@@ -962,10 +1073,9 @@ impl EmployeesPage {
 
     /// 详情读不出来时：在详情分栏里说明原因。
     fn render_detail_error(&self, message: &str, cx: &mut Context<Self>) -> AnyElement {
+        // 宽度由外面的可拖动面板给，卡片自己撑满
         widgets::card(cx)
-            .w(DETAIL_WIDTH)
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .p_4()
             .child(widgets::error_banner(message, cx))
             .child(muted_note(
@@ -1023,15 +1133,14 @@ impl Render for EmployeesPage {
                 cx,
             ))
             .child(
-                // h_flex 默认把子元素纵向居中而不是撑满，两张卡片要自己要满高度
+                // 列表和详情之间是一条可以拖动的分隔条，详情的宽度跟着它变。
+                // h_flex 默认把子元素纵向居中而不是撑满，分栏要自己要满高度
                 div()
                     .h_flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .gap_3()
-                    .child(self.render_list_card(cx))
-                    .child(self.render_detail_card(cx)),
+                    .child(self.render_split(cx)),
             )
     }
 }

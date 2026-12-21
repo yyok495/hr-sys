@@ -7,8 +7,8 @@ use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled,
-    TestSupportExt, div, px,
+    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
+    Styled, TestSupportExt, div, px,
 };
 
 use hr_app::{EmployeeDetail, RecordId};
@@ -19,19 +19,28 @@ use crate::grid::{TagKind, status_tag};
 use crate::metrics::{inline_button, inline_danger_button, standard_button};
 use crate::widgets;
 
-/// 一段"名称: 值"列表：窄面板里每行放两项，标签在左、值在右，不画边框。
-fn section_list() -> DescriptionList {
+/// 一段"名称: 值"列表按分栏的宽度一行放几对：每对至少放得下标签和大约五个字的值；
+/// 至少两对，最多四对。分栏拖宽了，一行就多排几对，不用滚动就看得全。
+fn columns_for(width: Pixels, label: Pixels) -> usize {
+    // 卡片左右各有 16px 内边距
+    let content = (f32::from(width) - 32.).max(0.);
+    let pair = f32::from(label) + 100.;
+    ((content / pair) as usize).clamp(2, 4)
+}
+
+/// 一段"名称: 值"列表：标签在左、值在右，不画边框。窄的时候每行两项，宽了按宽度多排。
+fn section_list(width: Pixels) -> DescriptionList {
     DescriptionList::horizontal()
-        .columns(2)
+        .columns(columns_for(width, px(84.)))
         .label_width(px(84.))
         .bordered(false)
 }
 
-/// 同上，但标签栏更宽、每一项独占一行。给名称长的项用（"进入上级体系时间"八个字，
-/// 塞进 84px 的标签栏会被切掉末尾两个字，读起来就成了另一个意思）。
-fn wide_section_list() -> DescriptionList {
+/// 同上，但标签栏更宽（"进入上级体系时间"八个字，塞进 84px 的标签栏会被切掉末尾两个字，
+/// 读起来就成了另一个意思）。窄的时候每一项独占一行，宽了按宽度多排。
+fn wide_section_list(width: Pixels) -> DescriptionList {
     DescriptionList::horizontal()
-        .columns(2)
+        .columns(columns_for(width, px(112.)))
         .label_width(px(112.))
         .bordered(false)
 }
@@ -88,13 +97,15 @@ pub(super) fn retirement_lines(detail: &EmployeeDetail) -> Vec<(String, String)>
 
 impl EmployeesPage {
     /// 详情面板当前页签的内容。最外层带页签编号，界面测试靠它确认页签确实切换了。
+    /// `width` 是详情分栏现在的宽度，决定"名称: 值"一行排几对。
     pub(super) fn render_detail_pane(
         &self,
         detail: &EmployeeDetail,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pane = match self.active_tab {
-            DetailTab::Basic => self.render_basic(detail, cx),
+            DetailTab::Basic => self.render_basic(detail, width, cx),
             DetailTab::Contracts => {
                 self.render_records(detail, RecordKind::Contract, "还没有登记劳动合同。", cx)
             }
@@ -111,7 +122,7 @@ impl EmployeesPage {
             DetailTab::Assessments => {
                 self.render_records(detail, RecordKind::Assessment, "还没有登记年度考核。", cx)
             }
-            DetailTab::Leave => self.render_leave(detail, cx),
+            DetailTab::Leave => self.render_leave(detail, width, cx),
         };
 
         div()
@@ -125,7 +136,12 @@ impl EmployeesPage {
     }
 
     /// "基本信息"页签。
-    fn render_basic(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
+    fn render_basic(
+        &self,
+        detail: &EmployeeDetail,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let row = &detail.row;
         let theme = cx.theme().clone();
         // 申请查看过才显示完整号码，平时是掩码
@@ -133,8 +149,9 @@ impl EmployeesPage {
         let id_number = self
             .revealed_id_number()
             .map_or_else(|| detail.id_number_masked.clone(), str::to_string);
-        // 政治面貌、身份证号占满一整行，免得折行
-        let identity = section_list()
+        // 分栏窄时政治面貌、身份证号占满一整行，免得折行；宽了政治面貌只占一格，身份证号（十八位）仍占两格
+        let columns = columns_for(width, px(84.));
+        let identity = section_list(width)
             .child(DescriptionItem::new("性别").value(row.gender.clone()))
             .child(DescriptionItem::new("民族").value(detail.ethnicity.clone()))
             .child(DescriptionItem::new("籍贯").value(detail.native_place.clone()))
@@ -142,7 +159,7 @@ impl EmployeesPage {
             .child(
                 DescriptionItem::new("政治面貌")
                     .value(detail.political_status.clone())
-                    .span(2),
+                    .span(if columns >= 3 { 1 } else { 2 }),
             )
             .child(DescriptionItem::new("身份证号").value(id_number).span(2));
         let id_note = if revealed {
@@ -162,42 +179,50 @@ impl EmployeesPage {
                 .on_click(cx.listener(|this, _, window, cx| this.reveal_id_number(window, cx)))
         };
         // 合同到期日只照实显示；"提前多少天提醒"在到期提醒页按系统参数算。
-        // 名称都长，每一项独占一行，标签栏用宽的那一种，名称写全。
-        let mut service_dates = wide_section_list()
+        // 名称都长，标签栏用宽的那一种，名称写全。分栏窄时每一项独占一行；宽了（三个字宽的日期放得下）
+        // 一行排几项
+        let short = if columns_for(width, px(112.)) >= 3 {
+            1
+        } else {
+            2
+        };
+        let mut service_dates = wide_section_list(width)
             .child(
                 DescriptionItem::new("参加工作时间")
                     .value(detail.work_start_on.clone())
-                    .span(2),
+                    .span(short),
             )
             .child(
                 DescriptionItem::new("进入上级体系时间")
                     .value(detail.system_start_on.clone())
-                    .span(2),
+                    .span(short),
             );
         // 复职过的人："进入本公司时间"是最近一次入职的日期，最初那次单独列出来
         if let Some(first) = &detail.first_joined_company_on {
             service_dates = service_dates.child(
                 DescriptionItem::new("初次进入本公司")
                     .value(first.clone())
-                    .span(2),
+                    .span(short),
             );
         }
         let service_dates = service_dates
             .child(
                 DescriptionItem::new("进入本公司时间")
                     .value(row.joined_company_on.clone())
-                    .span(2),
+                    .span(short),
             )
             .child(
                 DescriptionItem::new("劳动合同到期")
                     .value(row.contract.display())
-                    .span(2),
+                    .span(short),
             );
-        let contact = wide_section_list()
+        // 地址、备注可能很长，占满一整行；紧急联系人一行放得下两格
+        let full = columns_for(width, px(112.));
+        let contact = wide_section_list(width)
             .child(
                 DescriptionItem::new("联系地址")
                     .value(detail.address.clone())
-                    .span(2),
+                    .span(full),
             )
             .child(
                 DescriptionItem::new("紧急联系人")
@@ -212,7 +237,7 @@ impl EmployeesPage {
             .child(
                 DescriptionItem::new("备注")
                     .value(or_none(&detail.note))
-                    .span(2),
+                    .span(full),
             );
 
         div()
@@ -255,12 +280,17 @@ impl EmployeesPage {
                     .child(widgets::section_title("联系", cx))
                     .child(contact),
             )
-            .child(self.render_retirement(detail, cx))
+            .child(self.render_retirement(detail, width, cx))
             .into_any_element()
     }
 
     /// "退休"一栏：类别、法定退休日期和退休计划；能修改档案的人后面带"设置退休计划…"。
-    fn render_retirement(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
+    fn render_retirement(
+        &self,
+        detail: &EmployeeDetail,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let lines = retirement_lines(detail);
         let has_plan = detail.retirement.planned_on.is_some() || detail.retirement.category_set;
@@ -269,12 +299,26 @@ impl EmployeesPage {
             // 算不出法定退休日期：只有一句说明
             section = section.child(muted_note(&lines[0].1, &theme));
         } else {
-            let mut rows = wide_section_list();
+            let columns = columns_for(width, px(112.));
+            // 分栏窄时每一项独占一行；宽了日期只占一格，类别和计划日期（带着"弹性提前"这类字样）占两格，备注占满一行
+            let mut rows = wide_section_list(width);
             for (name, value) in &lines {
+                let span = if columns < 3 {
+                    2
+                } else if matches!(
+                    name.as_str(),
+                    "法定退休日期" | "改革前法定退休日期" | "确认日期"
+                ) {
+                    1
+                } else if name == "备注" {
+                    columns
+                } else {
+                    2
+                };
                 rows = rows.child(
                     DescriptionItem::new(name.clone())
                         .value(value.clone())
-                        .span(2),
+                        .span(span),
                 );
             }
             section = section.child(rows);
@@ -420,8 +464,20 @@ impl EmployeesPage {
 
     /// "离职内退"页签：现行一段的离职和内退信息可以补录、更正；正常办理请到「状态变动」。
     /// 复职过的人，复职之前各段的离职记录是历史，只读。已作废的档案只能看。
-    fn render_leave(&self, detail: &EmployeeDetail, cx: &mut Context<Self>) -> AnyElement {
+    fn render_leave(
+        &self,
+        detail: &EmployeeDetail,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let locked = detail.row.voided;
+        // 分栏窄时每一项独占一行；宽了日期、金额占一格，原因、说明这类长文字占满这一行剩下的
+        let columns = columns_for(width, px(112.));
+        let (short, rest) = if columns >= 3 {
+            (1, columns - 1)
+        } else {
+            (2, 2)
+        };
         let mut pane = div().v_flex();
         if detail.departure.is_none() && detail.early_retirement.is_none() {
             pane = pane.child(muted_note(
@@ -442,22 +498,26 @@ impl EmployeesPage {
                 pane = pane
                     .child(widgets::section_header("离职", header, cx))
                     .child(
-                        wide_section_list()
+                        wide_section_list(width)
                             .child(
                                 DescriptionItem::new("离职日期")
                                     .value(departure.leave_on.clone())
-                                    .span(2),
+                                    .span(short),
                             )
                             .child(
                                 DescriptionItem::new("离职原因")
                                     .value(departure.reason.clone())
-                                    .span(2),
+                                    .span(rest),
                             )
-                            .child(DescriptionItem::new("经济补偿").value(severance).span(2))
+                            .child(
+                                DescriptionItem::new("经济补偿")
+                                    .value(severance)
+                                    .span(short),
+                            )
                             .child(
                                 DescriptionItem::new("补偿说明")
                                     .value(or_none(&departure.severance_note))
-                                    .span(2),
+                                    .span(rest),
                             ),
                     );
             }
@@ -484,21 +544,21 @@ impl EmployeesPage {
                 pane = pane
                     .child(widgets::section_header("内退", header, cx))
                     .child(
-                        wide_section_list()
+                        wide_section_list(width)
                             .child(
                                 DescriptionItem::new("开始日期")
                                     .value(early.start_on.clone())
-                                    .span(2),
+                                    .span(short),
                             )
                             .child(
                                 DescriptionItem::new("月生活费（税前）")
                                     .value(cents_text(early.allowance_before_tax_cents))
-                                    .span(2),
+                                    .span(short),
                             )
                             .child(
                                 DescriptionItem::new("月生活费（税后）")
                                     .value(cents_text(early.allowance_after_tax_cents))
-                                    .span(2),
+                                    .span(columns - 2 * short),
                             ),
                     );
             }
@@ -667,4 +727,30 @@ fn line_actions(
                 })),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::columns_for;
+    use gpui_kit::px;
+
+    /// 标签栏 84px 的列表：约 584px 起一行排 3 对，约 768px 起 4 对，再宽也不超过 4 对。
+    #[test]
+    fn pairs_per_row_follow_the_pane_width() {
+        assert_eq!(columns_for(px(280.), px(84.)), 2);
+        assert_eq!(columns_for(px(583.), px(84.)), 2);
+        assert_eq!(columns_for(px(584.), px(84.)), 3);
+        assert_eq!(columns_for(px(767.), px(84.)), 3);
+        assert_eq!(columns_for(px(768.), px(84.)), 4);
+        assert_eq!(columns_for(px(2000.), px(84.)), 4);
+    }
+
+    /// 标签栏更宽（112px）的列表每一对占得更多，同样的宽度排得少。
+    #[test]
+    fn wide_labels_need_more_width_for_the_same_pairs_per_row() {
+        assert_eq!(columns_for(px(667.), px(112.)), 2);
+        assert_eq!(columns_for(px(668.), px(112.)), 3);
+        assert_eq!(columns_for(px(879.), px(112.)), 3);
+        assert_eq!(columns_for(px(880.), px(112.)), 4);
+    }
 }

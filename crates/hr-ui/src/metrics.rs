@@ -22,8 +22,15 @@ pub const CARD_RADIUS: Pixels = px(12.);
 pub const SIDEBAR_WIDTH: Pixels = px(232.);
 /// 面包屑栏高度。
 pub const HEADER_BAR_HEIGHT: Pixels = px(52.);
-/// 员工详情分栏的宽度。再宽一点，左边的列表就放不下全部列。
+/// 员工详情分栏默认的宽度。再宽一点，左边的列表就放不下全部列。分隔条可以拖动，拖过的宽度
+/// 记在界面设置里，下次打开沿用；这里只是没拖过时的宽度。
 pub const DETAIL_WIDTH: Pixels = px(360.);
+/// 员工详情分栏最窄能拖到多少：再窄，标签和值就挤成两行。
+pub const DETAIL_MIN_WIDTH: Pixels = px(280.);
+/// 员工列表卡片最窄保留多少：筛选条要放得下（部门、状态、类别三个下拉加关键字框）。
+pub const LIST_MIN_WIDTH: Pixels = px(380.);
+/// 员工列表卡片和详情卡片之间的空隙。分隔条的分界线落在空隙右边、贴着详情卡片的边框。
+pub const SPLIT_GAP: Pixels = px(12.);
 /// 标题栏里图标按钮的边长。标题栏本身只有 34px 高，放不下 36px 的标准按钮。
 pub const TITLE_CONTROL_SIZE: Pixels = px(28.);
 /// 详情里每条记录后面的"修改 / 作废"按钮的高度：比标准按钮矮一截，免得一条记录占太高。
