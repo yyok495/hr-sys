@@ -279,12 +279,20 @@ pub struct ReportRow {
     pub department_id: Option<DepartmentId>,
 }
 
-/// 一张算好的报表：标题（含期间、维度、编辑中提示）、列、行（末行是合计）。
+/// 一张算好的报表：标题（含期间、维度、编辑中提示）、界面上的短标题、列、行（末行是合计）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportTable {
+    /// 完整标题，Excel 的标题行和工作表名、操作日志用它。
     pub title: String,
+    /// 界面上的短标题（“汇总（2026-08 至 2026-12，按部门）”），比 `title` 短。
+    pub caption: String,
+    /// 期间里有编辑中的月份、且没有只看已封账（界面据此画“含编辑中的月份”的标签）。
+    pub has_open_months: bool,
     pub columns: Vec<ReportColumn>,
     pub rows: Vec<ReportRow>,
+    /// 期间里整月没有工资表的月份（按先后）。筛选给了起止才算——没给区间时只摆事实里
+    /// 出现过的月份，不会有空月；界面和 Excel 在表下注明，免得把"没有表"读成"当月为 0"。
+    pub months_without_facts: Vec<YearMonth>,
 }
 
 // ---------- 结果表列的编码 ----------
@@ -394,6 +402,16 @@ fn add_cents(left: i64, right: i64) -> Result<i64, DomainError> {
         .ok_or_else(|| DomainError::general(OUT_OF_RANGE))
 }
 
+/// 汇总表里"人数 / 计发月数"那一列的格：逐人维度是计发月数（合计行是人月数），
+/// 其余维度是期间内去重的人数（口径 4）。
+fn count_of(totals: &GroupTotals, dimension: ReportDimension) -> u32 {
+    if dimension == ReportDimension::Employee {
+        totals.person_months
+    } else {
+        totals.people.len() as u32
+    }
+}
+
 /// 一条事实归到哪个组。
 fn group_key_of(fact: &MonthFacts, dimension: ReportDimension) -> GroupKey {
     match dimension {
@@ -433,28 +451,53 @@ fn period_text(picked: &[&MonthFacts], filter: &ReportFilter) -> String {
     }
 }
 
-/// 报表标题：名字、（分月时的）口径、期间、维度，含编辑中的月份时提醒（界面和 Excel 都直接用它）。
+/// 报表的标题（Excel 的标题行、操作日志用它）、界面上的短标题、有没有编辑中的月份。
+struct TableHeading {
+    title: String,
+    /// 界面上的短标题："汇总（2026-08 至 2026-12，按部门）""分月 · 应发工资（2026-08 至 2026-12，按部门）"。
+    /// 不带"工资及社保"（页面上已有大标题），编辑中的提醒在界面上是一个标签。
+    caption: String,
+    has_open_months: bool,
+}
+
+/// 报表标题：名字、（分月时的）口径、期间、维度，含编辑中的月份时提醒（Excel 和操作日志直接用它）。
 /// 括号里各项用逗号隔开，例如“工资及社保分月表（应发工资，2026-08 至 2026-12，按部门，含编辑中的月份）”。
-fn table_title(
+/// `short_kind` 是短标题开头的说法（"汇总""分月"）。
+fn table_heading(
     kind: &str,
+    short_kind: &str,
     measure: Option<ReportMeasure>,
     picked: &[&MonthFacts],
     dimension: ReportDimension,
     filter: &ReportFilter,
-) -> String {
+) -> TableHeading {
+    let period = period_text(picked, filter);
+    // 只看已封账时不用提醒；列表头同样只对编辑中的月份加注
+    let has_open_months = !filter.closed_only && picked.iter().any(|fact| !fact.closed);
     let mut title = format!("{kind}（");
     if let Some(measure) = measure {
         title.push_str(measure.label());
         title.push('，');
     }
-    title.push_str(&period_text(picked, filter));
+    title.push_str(&period);
     title.push_str(&format!("，{}", dimension.title_text()));
-    // 只看已封账时不用提醒；列表头同样只对编辑中的月份加注
-    if !filter.closed_only && picked.iter().any(|fact| !fact.closed) {
+    if has_open_months {
         title.push_str("，含编辑中的月份");
     }
     title.push('）');
-    title
+    let caption = match measure {
+        Some(measure) => format!(
+            "{short_kind} · {}（{period}，{}）",
+            measure.label(),
+            dimension.title_text()
+        ),
+        None => format!("{short_kind}（{period}，{}）", dimension.title_text()),
+    };
+    TableHeading {
+        title,
+        caption,
+        has_open_months,
+    }
 }
 
 /// 汇总模式：每个维度值一行，列为 人数、应发工资、社保公积金（个人）、个税、工会经费、
@@ -500,8 +543,15 @@ pub fn summarize(
             kind: ReportCellKind::Text,
         });
     }
+    // 逐人维度里每个人的"人数"恒为 1，没有信息量；换成这个人期间内计发的月份数更有用
+    // （中途入职、离职的人不满），合计行随之是人月数。
+    let count_column = if dimension == ReportDimension::Employee {
+        (col::HEADCOUNT, "计发月数")
+    } else {
+        (col::HEADCOUNT, "人数")
+    };
     for (key, label) in [
-        (col::HEADCOUNT, "人数"),
+        count_column,
         (col::GROSS, ReportMeasure::Gross.label()),
         (col::SOCIAL_PERSON, ReportMeasure::SocialPerson.label()),
         (col::TAX, ReportMeasure::Tax.label()),
@@ -521,10 +571,11 @@ pub fn summarize(
         });
     }
 
-    // 行：部门按名称排，类别 / 职级按文字排，逐人按工号（GroupKey 的自然序正好是这个次序：
-    // Department(编号) 例外——先按组键攒好，下面统一按显示文字重排一次）
+    // 行：部门按名称排，类别 / 职级按文字排，逐人按工号（姓名的字符编码排出来是乱序，
+    // 2026-12-27 评审时看到的；同工号再按姓名）
     struct SummaryRow {
         label: String,
+        employee_no: String,
         cells: Vec<ReportCell>,
         totals: GroupTotals,
         employee: Option<EmployeeId>,
@@ -532,6 +583,7 @@ pub fn summarize(
     }
     let mut rows: Vec<SummaryRow> = Vec::new();
     for (key, totals) in &groups {
+        let mut employee_no = String::new();
         let (label, employee, department_id, department_cell) = match key {
             GroupKey::Department(id) => {
                 let name = picked
@@ -547,6 +599,7 @@ pub fn summarize(
                     .iter()
                     .find(|fact| fact.employee.0 == *id)
                     .expect("组键来自事实，必有对应事实");
+                employee_no = fact.employee_no.clone();
                 let department = person_department
                     .get(id)
                     .map(|(_, name, _)| unset_if_empty(name))
@@ -565,7 +618,7 @@ pub fn summarize(
             cells
                 .push(department_cell.unwrap_or_else(|| ReportCell::Text(UNSET_LABEL.to_string())));
         }
-        cells.push(ReportCell::Count(totals.people.len() as u32));
+        cells.push(ReportCell::Count(count_of(totals, dimension)));
         cells.push(ReportCell::Money(totals.gross));
         cells.push(ReportCell::Money(totals.social_person));
         cells.push(ReportCell::Money(totals.tax));
@@ -579,14 +632,20 @@ pub fn summarize(
         )?));
         rows.push(SummaryRow {
             label,
+            employee_no,
             cells,
             totals: totals.clone(),
             employee,
             department_id,
         });
     }
-    // 部门按名称排（服务层没传顺序号；界面要按组织排序时拿 department_id 自己排）
-    rows.sort_by(|left, right| left.label.cmp(&right.label));
+    // 部门按名称排（服务层拿到表之后会再按组织树的重排一次，见 `order_rows_by_department`）
+    rows.sort_by(|left, right| match dimension {
+        ReportDimension::Employee => {
+            (&left.employee_no, &left.label).cmp(&(&right.employee_no, &right.label))
+        }
+        _ => left.label.cmp(&right.label),
+    });
 
     // 合计行：金额全组相加、人数按人去重（口径 4）
     let mut all = GroupTotals::default();
@@ -597,7 +656,7 @@ pub fn summarize(
     if dimension == ReportDimension::Employee {
         total_cells.push(ReportCell::Text(String::new()));
     }
-    total_cells.push(ReportCell::Count(all.people.len() as u32));
+    total_cells.push(ReportCell::Count(count_of(&all, dimension)));
     total_cells.push(ReportCell::Money(all.gross));
     total_cells.push(ReportCell::Money(all.social_person));
     total_cells.push(ReportCell::Money(all.tax));
@@ -628,10 +687,14 @@ pub fn summarize(
         }))
         .collect();
 
+    let heading = table_heading("工资及社保汇总", "汇总", None, &picked, dimension, filter);
     Ok(ReportTable {
-        title: table_title("工资及社保汇总", None, &picked, dimension, filter),
+        title: heading.title,
+        caption: heading.caption,
+        has_open_months: heading.has_open_months,
         columns,
         rows: report_rows,
+        months_without_facts: months_without_facts(&picked, filter)?,
     })
 }
 
@@ -639,6 +702,123 @@ pub fn summarize(
 fn row_key(label: &str) -> String {
     // 界面只用它做元素编号；同名行极少见，序号靠渲染时的下标补（这里给不出，用文字本身 + 总数即可）
     format!("row:{label}")
+}
+
+/// 期间里整月没有工资表的月份（按先后）。筛选给了区间才可能有这种月份；区间反了沿用
+/// 入口处的同一句报错。
+fn months_without_facts(
+    picked: &[&MonthFacts],
+    filter: &ReportFilter,
+) -> Result<Vec<YearMonth>, DomainError> {
+    let Some(months) = months_of_range(filter)? else {
+        return Ok(Vec::new());
+    };
+    Ok(months
+        .into_iter()
+        .filter(|month| !picked.iter().any(|fact| fact.month == *month))
+        .collect())
+}
+
+/// 筛选区间里的每一个月（从起始到结束，月月都有）；筛选没给区间时是 `None`。
+fn months_of_range(filter: &ReportFilter) -> Result<Option<Vec<YearMonth>>, DomainError> {
+    let (Some(from), Some(to)) = (filter.from, filter.to) else {
+        return Ok(None);
+    };
+    let months: Vec<YearMonth> = (from.index()..=to.index())
+        .map(YearMonth::from_index)
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| DomainError::general(OUT_OF_RANGE))?;
+    Ok(Some(months))
+}
+
+// ---------- 点表头排序、按组织顺序、占比 ----------
+
+/// 一格用来排序的值：金额、人数按数值（金额是"分"的整数，人数是小整数，都放进 i64），
+/// 文字按字符。空串和类型对不上的格没有值（分月表里没有工资表的月份就是空串）。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CellRank {
+    Number(i64),
+    Text(String),
+}
+
+fn cell_rank(cell: Option<&ReportCell>) -> Option<CellRank> {
+    match cell {
+        Some(ReportCell::Money(cents)) => Some(CellRank::Number(*cents)),
+        Some(ReportCell::Count(count)) => Some(CellRank::Number(i64::from(*count))),
+        Some(ReportCell::Text(text)) if !text.is_empty() => Some(CellRank::Text(text.clone())),
+        _ => None,
+    }
+}
+
+/// 两格的先后（点表头排序的规则，界面表格的委托也直接调它）：金额、人数按数值，文字按字符；
+/// `descending` 为真时从大到小；没有数的格（没有工资表的月份那种空串、类型对不上）始终排在后面。
+pub fn cell_order(
+    left: Option<&ReportCell>,
+    right: Option<&ReportCell>,
+    descending: bool,
+) -> std::cmp::Ordering {
+    match (cell_rank(left), cell_rank(right)) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(left), Some(right)) => {
+            let order = left.cmp(&right);
+            if descending { order.reverse() } else { order }
+        }
+    }
+}
+
+/// 点表头排序：数据行按第 `col_ix` 列排，`descending` 为真时从大到小；值相同的行保持原来的先后。
+/// 没有数的格（没有工资表的月份那种空串）不论升序降序都排在最后，合计行始终留在末尾。
+/// 列不存在时什么都不做。
+pub fn sort_rows(table: &mut ReportTable, col_ix: usize, descending: bool) {
+    if col_ix >= table.columns.len() {
+        return;
+    }
+    let total = table.rows.pop().filter(|row| row.is_total);
+    table.rows.sort_by(|left, right| {
+        cell_order(left.cells.get(col_ix), right.cells.get(col_ix), descending)
+    });
+    if let Some(total) = total {
+        table.rows.push(total);
+    }
+}
+
+/// 部门维度的数据行按组织树的先后重排。部门在树里的顺序只有服务层知道，领域层拿到的是
+/// 一张"按这个顺序"的清单（`order`）；不在清单里的部门排在最后、保持原有先后，合计行不动。
+pub fn order_rows_by_department(table: &mut ReportTable, order: &[DepartmentId]) {
+    let total = table.rows.pop().filter(|row| row.is_total);
+    table.rows.sort_by_key(|row| {
+        row.department_id
+            .and_then(|id| order.iter().position(|known| *known == id))
+            .unwrap_or(usize::MAX)
+    });
+    if let Some(total) = total {
+        table.rows.push(total);
+    }
+}
+
+/// 占比：部分占整体的百分之几，按 0.1% 取整（76.66% → 766）。整体为 0 时没有占比（`None`）。
+/// 全程整数运算（i128 中间量防溢出），四舍五入；负数按绝对值算再取负。
+pub fn share_tenths(part: i64, total: i64) -> Option<i64> {
+    if total == 0 {
+        return None;
+    }
+    let negative = (part < 0) != (total < 0);
+    let part = part.unsigned_abs();
+    let total = total.unsigned_abs();
+    let tenths = (i128::from(part) * 1000 + i128::from(total) / 2) / i128::from(total);
+    // part、total 都是 i64 的绝对值，商不超过 1000 × |part / total|，只有 total 很小时才会大；
+    // 真超出 i64 时按饱和处理（显示层不会碰到）
+    let tenths = i64::try_from(tenths).unwrap_or(i64::MAX);
+    Some(if negative { -tenths } else { tenths })
+}
+
+/// 把 [`share_tenths`] 的结果写成百分数："76.7%"，负数带负号。
+pub fn share_text(tenths: i64) -> String {
+    let sign = if tenths < 0 { "-" } else { "" };
+    let digits = tenths.unsigned_abs();
+    format!("{sign}{}.{:01}%", digits / 10, digits % 10)
 }
 
 /// 分月模式：行 = 维度值，列 = 期间内每个月 + "合计"。期间内没有工资表的月份列画空格。
@@ -653,12 +833,9 @@ pub fn by_month(
 ) -> Result<ReportTable, DomainError> {
     let picked = filter_facts(facts, filter)?;
     // 月份清单：筛选给了区间就照区间摆（没有工资表的月份也要有列、画空格）；没给就摆事实里出现的月份
-    let months: Vec<YearMonth> = match (filter.from, filter.to) {
-        (Some(from), Some(to)) => (from.index()..=to.index())
-            .map(YearMonth::from_index)
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| DomainError::general(OUT_OF_RANGE))?,
-        _ => {
+    let months: Vec<YearMonth> = match months_of_range(filter)? {
+        Some(months) => months,
+        None => {
             let mut months: Vec<YearMonth> = picked.iter().map(|fact| fact.month).collect();
             months.sort();
             months.dedup();
@@ -711,9 +888,10 @@ pub fn by_month(
         kind,
     });
 
-    // 行：同汇总模式的分组与排序
-    let mut labels: BTreeMap<GroupKey, String> = BTreeMap::new();
+    // 行：同汇总模式的分组与排序（逐人按工号，其余按名称）
+    let mut labels: Vec<(GroupKey, String, String)> = Vec::new();
     for key in groups.keys() {
+        let mut employee_no = String::new();
         let label = match key {
             GroupKey::Department(id) => picked
                 .iter()
@@ -724,18 +902,23 @@ pub fn by_month(
             GroupKey::Employee(id) => picked
                 .iter()
                 .find(|fact| fact.employee.0 == *id)
-                .map(|fact| fact.name.clone())
+                .map(|fact| {
+                    employee_no = fact.employee_no.clone();
+                    fact.name.clone()
+                })
                 .unwrap_or_else(|| UNSET_LABEL.to_string()),
             GroupKey::All => "全体".to_string(),
         };
-        labels.insert(key.clone(), label);
+        labels.push((key.clone(), label, employee_no));
     }
 
-    let mut sorted: Vec<(GroupKey, String)> = labels.into_iter().collect();
-    sorted.sort_by(|left, right| left.1.cmp(&right.1));
+    labels.sort_by(|left, right| match dimension {
+        ReportDimension::Employee => (&left.2, &left.1).cmp(&(&right.2, &right.1)),
+        _ => left.1.cmp(&right.1),
+    });
 
     let mut rows = Vec::new();
-    for (key, label) in sorted {
+    for (key, label, _) in labels {
         let totals = &groups[&key];
         let mut cells_of_row = vec![ReportCell::Text(label.clone())];
         for month in &months {
@@ -809,16 +992,21 @@ pub fn by_month(
         department_id: None,
     });
 
+    let heading = table_heading(
+        "工资及社保分月表",
+        "分月",
+        Some(measure),
+        &picked,
+        dimension,
+        filter,
+    );
     Ok(ReportTable {
-        title: table_title(
-            "工资及社保分月表",
-            Some(measure),
-            &picked,
-            dimension,
-            filter,
-        ),
+        title: heading.title,
+        caption: heading.caption,
+        has_open_months: heading.has_open_months,
         columns,
         rows,
+        months_without_facts: months_without_facts(&picked, filter)?,
     })
 }
 
@@ -1518,5 +1706,216 @@ mod tests {
             "取月份最大的部门"
         );
         assert_eq!(row.person_months, 2);
+    }
+
+    fn ym(year: i16, month: i8) -> YearMonth {
+        YearMonth::new(year, month).expect("测试月份有效")
+    }
+
+    fn range(from: (i16, i8), to: (i16, i8)) -> ReportFilter {
+        ReportFilter {
+            from: Some(ym(from.0, from.1)),
+            to: Some(ym(to.0, to.1)),
+            ..ReportFilter::default()
+        }
+    }
+
+    fn gross_of(table: &ReportTable) -> usize {
+        table
+            .columns
+            .iter()
+            .position(|column| column.key == col::GROSS)
+            .expect("有应发工资列")
+    }
+
+    /// 逐人维度：行按工号排（姓名的字符编码排出来是乱序），"人数"列换成"计发月数"，
+    /// 合计行是人月数。
+    #[test]
+    fn employee_rows_follow_employee_numbers_and_show_paid_months() {
+        let m1 = (2026, 11);
+        let facts = vec![
+            with_amounts(fact(m1, 3, Some(1), true), 300, 280, 10),
+            with_amounts(fact(m1, 1, Some(1), true), 100, 90, 5),
+            with_amounts(fact((2026, 12), 2, Some(1), true), 200, 190, 8),
+            with_amounts(fact(m1, 2, Some(1), true), 200, 190, 8),
+        ];
+        let table =
+            summarize(&facts, ReportDimension::Employee, &range(m1, (2026, 12))).expect("汇总");
+        let labels: Vec<&str> = table.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["测试1", "测试2", "测试3", "合计"],
+            "按工号排、合计在最后"
+        );
+        let count = table
+            .columns
+            .iter()
+            .position(|column| column.key == col::HEADCOUNT)
+            .expect("有计发月数列");
+        assert_eq!(table.columns[count].label, "计发月数");
+        assert_eq!(table.rows[0].cells[count], ReportCell::Count(1));
+        assert_eq!(
+            table.rows[1].cells[count],
+            ReportCell::Count(2),
+            "测试2 两个月都计发"
+        );
+        assert_eq!(
+            table.rows[3].cells[count],
+            ReportCell::Count(4),
+            "合计行是人月数"
+        );
+
+        // 其他维度的这一列照旧是去重人数
+        let by_dept =
+            summarize(&facts, ReportDimension::Department, &range(m1, (2026, 12))).expect("汇总");
+        let count = by_dept
+            .columns
+            .iter()
+            .position(|column| column.key == col::HEADCOUNT)
+            .expect("有人数列");
+        assert_eq!(by_dept.columns[count].label, "人数");
+        assert_eq!(
+            by_dept.rows[count].cells[count],
+            ReportCell::Count(3),
+            "三个人去重"
+        );
+    }
+
+    /// 点表头排序：合计行留在最后，没有数的格（没有工资表的月份）升降序都排在最后，
+    /// 值相同的行保持原来的先后。
+    #[test]
+    fn sort_rows_keeps_the_total_last_and_blanks_last() {
+        let m1 = (2026, 8);
+        let facts = vec![
+            with_amounts(fact(m1, 1, Some(1), true), 300, 280, 10),
+            with_amounts(fact(m1, 2, Some(2), true), 100, 90, 5),
+            with_amounts(fact(m1, 3, Some(3), true), 200, 190, 8),
+            with_amounts(fact(m1, 4, Some(3), true), 50, 45, 3),
+        ];
+        let mut table =
+            summarize(&facts, ReportDimension::Department, &range(m1, m1)).expect("汇总");
+        let gross = gross_of(&table);
+        fn labels(table: &ReportTable) -> Vec<&str> {
+            table.rows.iter().map(|row| row.label.as_str()).collect()
+        }
+        assert_eq!(labels(&table), ["部门1", "部门2", "部门3", "合计"]);
+        sort_rows(&mut table, gross, true);
+        assert_eq!(
+            labels(&table),
+            ["部门1", "部门3", "部门2", "合计"],
+            "从大到小"
+        );
+        sort_rows(&mut table, gross, false);
+        assert_eq!(
+            labels(&table),
+            ["部门2", "部门3", "部门1", "合计"],
+            "从小到大"
+        );
+        sort_rows(&mut table, usize::MAX, true);
+        assert_eq!(
+            labels(&table),
+            ["部门2", "部门3", "部门1", "合计"],
+            "列不存在不动"
+        );
+
+        // 分月表：2026-09 整月没有工资表（空格列），按它排序谁都不动；部门 2 在 2026-10
+        // 这一组没有数（0.00），升序排最前、降序排最后
+        let facts = vec![
+            with_amounts(fact((2026, 8), 1, Some(1), true), 100, 90, 5),
+            with_amounts(fact((2026, 10), 1, Some(1), true), 300, 290, 8),
+            with_amounts(fact((2026, 8), 2, Some(2), true), 100, 90, 5),
+            with_amounts(fact((2026, 10), 3, Some(3), true), 200, 190, 8),
+        ];
+        let mut table = by_month(
+            &facts,
+            ReportDimension::Department,
+            ReportMeasure::Gross,
+            &range((2026, 8), (2026, 10)),
+        )
+        .expect("分月");
+        let column_of = |table: &ReportTable, key: &str| {
+            table
+                .columns
+                .iter()
+                .position(|column| column.key == key)
+                .unwrap_or_else(|| panic!("有 {key} 列"))
+        };
+        let blank = column_of(&table, "2026-09");
+        sort_rows(&mut table, blank, false);
+        sort_rows(&mut table, blank, true);
+        assert_eq!(
+            labels(&table),
+            ["部门1", "部门2", "部门3", "合计"],
+            "空格列排序不动"
+        );
+        let october = column_of(&table, "2026-10");
+        sort_rows(&mut table, october, false);
+        assert_eq!(labels(&table), ["部门2", "部门3", "部门1", "合计"]);
+        sort_rows(&mut table, october, true);
+        assert_eq!(labels(&table), ["部门1", "部门3", "部门2", "合计"]);
+    }
+
+    fn facts_08(gross: i64) -> MonthFacts {
+        with_amounts(fact((2026, 8), 1, Some(1), true), gross, gross - 10, 5)
+    }
+
+    /// 部门维度的行按给定的组织顺序重排；不在清单里的排在最后、保持原有先后，合计行不动。
+    #[test]
+    fn order_rows_by_department_follows_the_given_order() {
+        let m1 = (2026, 8);
+        let facts = vec![
+            with_amounts(fact(m1, 1, Some(1), true), 100, 90, 5),
+            with_amounts(fact(m1, 2, Some(2), true), 100, 90, 5),
+            with_amounts(fact(m1, 3, Some(3), true), 100, 90, 5),
+        ];
+        let mut table =
+            summarize(&facts, ReportDimension::Department, &range(m1, m1)).expect("汇总");
+        order_rows_by_department(&mut table, &[DepartmentId(3), DepartmentId(1)]);
+        let labels: Vec<&str> = table.rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["部门3", "部门1", "部门2", "合计"]);
+    }
+
+    /// 占比全程整数运算、四舍五入到 0.1%；整体为 0 时没有占比。
+    #[test]
+    fn share_is_rounded_with_integers_only() {
+        assert_eq!(share_tenths(2, 3), Some(667));
+        assert_eq!(share_tenths(1, 8), Some(125));
+        assert_eq!(share_tenths(1, 3), Some(333));
+        assert_eq!(share_tenths(0, 5), Some(0));
+        assert_eq!(share_tenths(5, 5), Some(1000));
+        assert_eq!(share_tenths(-1, 4), Some(-250));
+        assert_eq!(share_tenths(1, 0), None, "整体为 0 没有占比");
+        assert_eq!(share_tenths(0, 0), None);
+        assert_eq!(share_text(767), "76.7%");
+        assert_eq!(share_text(1000), "100.0%");
+        assert_eq!(share_text(5), "0.5%");
+        assert_eq!(share_text(-250), "-25.0%");
+    }
+
+    /// 期间里整月没有工资表的月份列在表上；筛选没给区间时是空的。
+    #[test]
+    fn tables_list_the_months_without_payroll() {
+        let facts = vec![
+            facts_08(100),
+            with_amounts(fact((2026, 11), 1, Some(1), true), 100, 90, 5),
+        ];
+        let table = summarize(
+            &facts,
+            ReportDimension::Department,
+            &range((2026, 8), (2026, 12)),
+        )
+        .expect("汇总");
+        assert_eq!(
+            table.months_without_facts,
+            vec![ym(2026, 9), ym(2026, 10), ym(2026, 12)],
+            "9、10、12 月没有工资表"
+        );
+        let table = summarize(
+            &facts,
+            ReportDimension::Department,
+            &ReportFilter::default(),
+        )
+        .expect("汇总");
+        assert!(table.months_without_facts.is_empty(), "没给区间就没有空月");
     }
 }

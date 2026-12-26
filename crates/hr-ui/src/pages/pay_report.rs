@@ -11,14 +11,15 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::StyledExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
-use gpui_kit::component::table::{Column, TableDelegate, TableEvent, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, IntoElement, ParentElement as _, Stateful, Window, div,
-    px,
+    App, AppContext, Context, Div, Entity, IntoElement, ParentElement as _, Stateful, Styled as _,
+    Window, div, px,
 };
 
 use hr_app::pay::report::DepartmentOption;
@@ -27,7 +28,8 @@ use hr_domain::dates::YearMonth;
 use hr_domain::model::DepartmentId;
 use hr_domain::money::format_cents;
 use hr_domain::report::{
-    ReportCell, ReportCellKind, ReportDimension, ReportFilter, ReportMeasure, ReportTable, col,
+    ReportCell, ReportCellKind, ReportDimension, ReportFilter, ReportMeasure, ReportTable,
+    cell_order, col,
 };
 
 use crate::grid;
@@ -62,10 +64,6 @@ const MEASURE_OPTIONS: [(&str, &str); 8] = [
     ("union", "工会经费"),
     ("cost", "费用合计"),
 ];
-
-/// 说明行里的灰色小字（口径提醒）。
-pub(super) const NOTE_TEXT: &str =
-    "编辑中的月份数字还会变；费用合计 = 应发工资 + 社保公积金（单位）。";
 
 /// 编码翻译成统计维度；认不出的编码按默认的"按部门"（下拉的选项都来自本文件，到不了这里）。
 fn dimension_of(code: &str) -> ReportDimension {
@@ -150,9 +148,15 @@ struct ReportColumnSpec {
     right: bool,
 }
 
-/// 报表表格里的一行：摆好的格子文字 + 是不是合计行。
+/// 报表表格里的一行：领域层的格（画的时候再格式化）、它在结果表里的行号、逐人维度的员工编号、
+/// 是不是合计行。
+#[derive(Clone)]
 struct ReportGridRow {
-    cells: Vec<String>,
+    /// 在结果表（`ReportTable::rows`）里的行号：导出时按表格里此刻的行序重排结果表。
+    source: usize,
+    cells: Vec<ReportCell>,
+    /// 逐人维度时有值：双击这一行、选中后点"查看这个人"都靠它（按行记，排序之后也对）。
+    employee: Option<EmployeeId>,
     total: bool,
 }
 
@@ -160,6 +164,8 @@ struct ReportGridRow {
 struct ReportGrid {
     columns: Vec<ReportColumnSpec>,
     rows: Vec<ReportGridRow>,
+    /// 领域层排好的原始顺序：点表头排序的"默认"档回到它。
+    default_rows: Vec<ReportGridRow>,
     widths: ColumnWidths,
 }
 
@@ -169,17 +175,38 @@ impl ReportGrid {
         Self {
             columns,
             rows: Vec::new(),
+            default_rows: Vec::new(),
             widths,
         }
     }
 
-    /// 换掉全部的行。金额在这里格式化（千分位、两位小数），整月没有工资表的空串保持空。
+    /// 换掉全部的行，同时记下这就是默认顺序。
     fn set_rows(&mut self, rows: Vec<ReportGridRow>) {
         debug_assert!(
             rows.iter().all(|row| row.cells.len() == self.columns.len()),
             "每一行的格数要和列数一致"
         );
+        self.default_rows = rows.clone();
         self.rows = rows;
+    }
+
+    /// 按第 `col_ix` 列排数据行，合计行始终留在最后（和领域层 `sort_rows`、导出的行序一致）。
+    /// 稳定排序：两格一样时保持原来的先后。
+    fn sort_displayed(&mut self, col_ix: usize, descending: bool) {
+        let mut data: Vec<ReportGridRow> = Vec::with_capacity(self.rows.len());
+        let mut totals: Vec<ReportGridRow> = Vec::new();
+        for row in self.rows.drain(..) {
+            if row.total {
+                totals.push(row);
+            } else {
+                data.push(row);
+            }
+        }
+        data.sort_by(|left, right| {
+            cell_order(left.cells.get(col_ix), right.cells.get(col_ix), descending)
+        });
+        data.extend(totals);
+        self.rows = data;
     }
 }
 
@@ -201,6 +228,8 @@ impl TableDelegate for ReportGrid {
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let column = &self.columns[col_ix];
         Column::new(column.key.as_str(), column.label.as_str())
+            // 点表头排序：升序、降序、回到默认顺序；合计行始终在最后
+            .sortable()
             .resizable(true)
             .movable(false)
             .width(self.widths.get(col_ix))
@@ -225,25 +254,72 @@ impl TableDelegate for ReportGrid {
         table_fit::trailing_column()
     }
 
+    /// 点表头右端的排序图标。比较规则在领域层（`cell_order`），和导出用的 `sort_rows` 一致。
+    /// 排序打乱了行号，原来选中的那一行现在可能是另一个人，所以把表格的选中清掉。
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        match sort {
+            ColumnSort::Default => self.rows = self.default_rows.clone(),
+            ColumnSort::Ascending => self.sort_displayed(col_ix, false),
+            ColumnSort::Descending => self.sort_displayed(col_ix, true),
+        }
+        // 这里是表格实体正在更新时调进来的，不能再进它自己的更新（会报"已经在更新中"）；
+        // 等这一轮更新结束再清选中
+        cx.defer_in(window, |table, _, cx| table.clear_selection(cx));
+    }
+
     fn render_td(
         &mut self,
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         // 合计行整行加粗，一眼分清"合计"和数据行
         let total = self.rows.get(row_ix).is_some_and(|row| row.total);
-        let text = self.rows.get(row_ix).and_then(|row| row.cells.get(col_ix));
+        // 数字列（金额、人数）：整月没有工资表的格画成弱化的"—"，不是 0 也不是空白
+        let numeric = self.columns.get(col_ix).is_some_and(|column| column.right);
         let mut cell = div();
         if total {
             cell = cell.font_semibold();
         }
-        match text {
-            Some(text) if !text.is_empty() => cell.child(text.clone()),
-            // 空串画成空格（底座口径：整月没有工资表的格是空，不是 0）
-            _ => cell.child(" "),
+        let shown = cell_text(
+            self.rows.get(row_ix).and_then(|row| row.cells.get(col_ix)),
+            numeric,
+        );
+        match shown {
+            CellText::Text(text) => cell.child(text),
+            CellText::Dash => cell.text_color(cx.theme().muted_foreground).child("—"),
+            CellText::Blank => cell.child(" "),
         }
+    }
+}
+
+/// 一格在表格里画的文字。
+#[derive(Debug, PartialEq, Eq)]
+enum CellText {
+    Text(String),
+    /// 数字列里没有值：这个月没有工资表。
+    Dash,
+    /// 文字列里的空格（合计行的名称列以外的留白）。
+    Blank,
+}
+
+/// 领域层的一格画成什么：金额千分位两位小数，人数是整数；数字列（金额、人数）里的空字符串
+/// 表示"这个月没有工资表"，画成"—"而不是 0 或空白（评审：分月表里缺的月份原来是留白，
+/// 看的人分不清是没有工资表还是金额为 0）。
+fn cell_text(cell: Option<&ReportCell>, numeric: bool) -> CellText {
+    match cell {
+        Some(ReportCell::Text(text)) if !text.is_empty() => CellText::Text(text.clone()),
+        Some(ReportCell::Text(_)) if numeric => CellText::Dash,
+        Some(ReportCell::Money(cents)) => CellText::Text(format_cents(*cents)),
+        Some(ReportCell::Count(count)) => CellText::Text(count.to_string()),
+        _ => CellText::Blank,
     }
 }
 
@@ -258,8 +334,6 @@ fn new_grid(
             .row_selectable(true)
             .cell_selectable(false)
             .col_selectable(false)
-            // 行按领域层排好的顺序摆，不做点表头排序
-            .sortable(false)
     })
 }
 
@@ -300,8 +374,6 @@ pub struct PayReportPage {
     grid: Entity<TableState<ReportGrid>>,
     /// 现在表格的各列（编码、表头）；变了才重建表格，没变只换行。
     grid_signature: Vec<(String, String)>,
-    /// 选中的行下标（逐人模式里"查看这个人"按钮用）。
-    selected: Option<usize>,
     /// 正在后台导出。
     busy: bool,
     /// 服务层报的错误（如"起始月份不能晚于结束月份"），这时不画表格。
@@ -434,7 +506,6 @@ impl PayReportPage {
             table: None,
             grid,
             grid_signature: Vec::new(),
-            selected: None,
             busy: false,
             problem: None,
             has_months: span.is_some(),
@@ -517,7 +588,6 @@ impl PayReportPage {
                 self.last_filter = filter;
                 self.current_dimension = dimension;
                 self.table = Some(table);
-                self.selected = None;
                 self.has_months = true;
                 self.last_signature = Some(signature);
                 if rebuild {
@@ -554,10 +624,28 @@ impl PayReportPage {
             this.on_table_event(event, window, cx);
         })
         .detach();
+        // 表格自己变了（点表头排序后清掉了选中）页面也要重画："查看这个人"按钮跟着收起
+        let observed = grid.clone();
+        cx.observe(&observed, |_, _, cx| cx.notify()).detach();
         self.grid = grid;
     }
 
-    /// 把结果表的行摆进表格：金额格式化成千分位，合计行做上记号（画的时候整行加粗）。
+    /// 期间里整月没有工资表的月份的说明（"2026-09、2026-10 没有工资表，表里画“—”"）；
+    /// 没有缺的月份、还没统计出来时是 `None`。
+    pub fn missing_months_text(&self) -> Option<String> {
+        let months = &self.table.as_ref()?.months_without_facts;
+        if months.is_empty() {
+            return None;
+        }
+        let listed = months
+            .iter()
+            .map(|month| month.display())
+            .collect::<Vec<_>>()
+            .join("、");
+        Some(format!("{listed} 没有工资表，表里画“—”。"))
+    }
+
+    /// 把结果表的行摆进表格：格还是领域层的原样，画的时候再格式化；合计行做上记号（画的时候整行加粗）。
     fn show_rows(&self, cx: &mut App) {
         let Some(table) = self.table.as_ref() else {
             return;
@@ -565,16 +653,11 @@ impl PayReportPage {
         let rows: Vec<ReportGridRow> = table
             .rows
             .iter()
-            .map(|row| ReportGridRow {
-                cells: row
-                    .cells
-                    .iter()
-                    .map(|cell| match cell {
-                        ReportCell::Text(text) => text.clone(),
-                        ReportCell::Money(cents) => format_cents(*cents),
-                        ReportCell::Count(count) => count.to_string(),
-                    })
-                    .collect(),
+            .enumerate()
+            .map(|(source, row)| ReportGridRow {
+                source,
+                cells: row.cells.clone(),
+                employee: row.employee,
                 total: row.is_total,
             })
             .collect();
@@ -586,43 +669,60 @@ impl PayReportPage {
 
     fn on_table_event(&mut self, event: &TableEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            // 单击选中一行：逐人模式下说明行右边出现"查看这个人"的按钮
-            TableEvent::SelectRow(row_ix) => {
-                self.selected = Some(*row_ix);
-                cx.notify();
-            }
+            // 选中变了：逐人模式下说明行右边的"查看这个人的工资社保…"跟着出没
+            // （按钮读表格此刻选中的行，点表头排序之后也对）
+            TableEvent::SelectRow(_) => cx.notify(),
             // 双击直接跳（组件库有这个事件，一起支持）
-            TableEvent::DoubleClickedRow(row_ix) => self.open_employee(*row_ix, window, cx),
+            TableEvent::DoubleClickedRow(row_ix) => self.open_row(*row_ix, window, cx),
             _ => {}
         }
     }
 
     /// 到表格第 `row_ix` 行那个人的档案（停在"工资社保"页签）。合计行没有员工编号，点了不动。
-    fn open_employee(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let employee = self
-            .table
-            .as_ref()
-            .and_then(|table| table.rows.get(row_ix))
-            .and_then(|row| row.employee);
-        if let Some(employee) = employee {
+    fn open_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(employee) = self.row_employee(row_ix, cx) {
             self.nav
                 .go(Go::Employee(employee, DetailTab::Pay), window, cx);
         }
     }
 
-    /// 说明行右边的"查看这个人的工资社保…"：跳到选中的那个人。
+    /// 表格第 `row_ix` 行对应的人：按表格里此刻的行序找。
+    fn row_employee(&self, row_ix: usize, cx: &App) -> Option<EmployeeId> {
+        self.grid
+            .read(cx)
+            .delegate()
+            .rows
+            .get(row_ix)
+            .and_then(|row| row.employee)
+    }
+
+    /// 说明行右边的"查看这个人的工资社保…"：跳到表格里选中的那个人。
     pub fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(row_ix) = self.selected {
-            self.open_employee(row_ix, window, cx);
+        if let Some(row_ix) = self.grid.read(cx).selected_row() {
+            self.open_row(row_ix, window, cx);
         }
     }
 
-    /// 选中的行是不是一个能跳的人（逐人模式里才有按钮）。
-    pub fn selected_employee(&self) -> Option<EmployeeId> {
-        let row = self
-            .selected
-            .and_then(|ix| self.table.as_ref()?.rows.get(ix));
-        row.and_then(|row| row.employee)
+    /// 表格里此刻选中的行是不是一个能跳的人（逐人模式里才有按钮）。
+    pub fn selected_employee(&self, cx: &App) -> Option<EmployeeId> {
+        self.grid
+            .read(cx)
+            .selected_row()
+            .and_then(|row_ix| self.row_employee(row_ix, cx))
+    }
+
+    /// 界面测试用：按表格里此刻的行序读第一列的文字（看排序的结果）。
+    pub fn displayed_labels(&self, cx: &App) -> Vec<String> {
+        self.grid
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
+            .filter_map(|row| match row.cells.first() {
+                Some(ReportCell::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     // --- 筛选条件的程序入口（界面测试也用） ----------------------------------
@@ -722,9 +822,24 @@ impl PayReportPage {
 
     /// 导出到指定的文件（界面测试直接调，不弹"另存为"）。写文件放在后台线程。
     pub fn export_to(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self.table.clone() else {
+        let Some(mut table) = self.table.clone() else {
             return;
         };
+        // 导出跟界面上的排序走：按表格里此刻的行序重排结果表（合计行还在最后）
+        let order: Vec<usize> = self
+            .grid
+            .read(cx)
+            .delegate()
+            .rows
+            .iter()
+            .map(|row| row.source)
+            .collect();
+        if !order.is_empty() {
+            table.rows = order
+                .iter()
+                .map(|&source| table.rows[source].clone())
+                .collect();
+        }
         self.busy = true;
         cx.notify();
         let service = Arc::clone(&self.service);
@@ -793,5 +908,98 @@ impl PayReportPage {
     /// 库里有没有工资月份（空状态的两种文案靠它分）。
     pub fn has_months(&self) -> bool {
         self.has_months
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CellText, ReportCell, ReportColumnSpec, ReportGrid, ReportGridRow, cell_text};
+
+    fn money(cents: i64) -> ReportCell {
+        ReportCell::Money(cents)
+    }
+
+    #[test]
+    fn a_blank_numeric_cell_is_a_dash_not_zero_or_nothing() {
+        // 数字列里的空字符串 = 这个月没有工资表
+        assert_eq!(
+            cell_text(Some(&ReportCell::Text(String::new())), true),
+            CellText::Dash
+        );
+        // 文字列里的空字符串照旧留白；没有这一格也留白
+        assert_eq!(
+            cell_text(Some(&ReportCell::Text(String::new())), false),
+            CellText::Blank
+        );
+        assert_eq!(cell_text(None, true), CellText::Blank);
+        assert_eq!(
+            cell_text(Some(&money(123_456)), true),
+            CellText::Text("1,234.56".to_string())
+        );
+        assert_eq!(
+            cell_text(Some(&ReportCell::Count(3)), true),
+            CellText::Text("3".to_string())
+        );
+    }
+
+    /// 点表头排序时合计行留在最后；行里记的原始行号跟着行走（导出按它重排）。
+    #[test]
+    fn sorting_displayed_rows_keeps_the_total_last() {
+        let columns = ["label", "amount"]
+            .iter()
+            .enumerate()
+            .map(|(ix, key)| ReportColumnSpec {
+                key: (*key).to_string(),
+                label: (*key).to_string(),
+                base: 100.,
+                right: ix == 1,
+            })
+            .collect();
+        let row = |source: usize, label: &str, cents: i64, total: bool| ReportGridRow {
+            source,
+            cells: vec![ReportCell::Text(label.to_string()), money(cents)],
+            employee: None,
+            total,
+        };
+        let mut grid = ReportGrid::new(columns);
+        grid.set_rows(vec![
+            row(0, "甲", 300, false),
+            row(1, "乙", 100, false),
+            row(2, "丙", 200, false),
+            row(3, "合计", 600, true),
+        ]);
+
+        grid.sort_displayed(1, true);
+        let order = |grid: &ReportGrid| -> Vec<(usize, String)> {
+            grid.rows
+                .iter()
+                .map(|row| {
+                    let ReportCell::Text(label) = &row.cells[0] else {
+                        panic!("第一格应是文字");
+                    };
+                    (row.source, label.clone())
+                })
+                .collect()
+        };
+        assert_eq!(
+            order(&grid),
+            [
+                (0, "甲".to_string()),
+                (2, "丙".to_string()),
+                (1, "乙".to_string()),
+                (3, "合计".to_string())
+            ]
+        );
+
+        grid.sort_displayed(1, false);
+        assert_eq!(
+            order(&grid),
+            [
+                (1, "乙".to_string()),
+                (2, "丙".to_string()),
+                (0, "甲".to_string()),
+                (3, "合计".to_string())
+            ]
+        );
     }
 }

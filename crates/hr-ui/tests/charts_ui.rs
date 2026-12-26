@@ -377,6 +377,180 @@ fn a_reversed_range_shows_the_error_but_keeps_the_headcount(cx: &mut TestAppCont
     });
 }
 
+/// 逐月图的时间轴给没有工资表的月份留着位置（示例库 9、10 月没有工资表）：类目是连续的
+/// 五个月，那两个月没有数、说明里点名；编辑中的 12 月带星。原来跳过这两个月，
+/// 8 月和 11 月在图上挨在一起，看上去像相邻的两个月。
+#[gpui_kit::test]
+fn monthly_charts_keep_the_months_without_payroll(cx: &mut TestAppContext) {
+    let (window, shell) = open_sample_shell(cx);
+    navigate(window, &shell, cx);
+    let page = cx.update(|cx| page(&shell, cx));
+
+    let (points, shown, notes) = state(&page, cx, |page, _| {
+        (
+            page.points("chart-monthly-gross"),
+            page.shown_labels("chart-monthly-gross"),
+            page.notes("chart-monthly-gross"),
+        )
+    });
+    let labels: Vec<&str> = points.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]
+    );
+    assert!(
+        points[0].1 > 0 && points[3].1 > 0 && points[4].1 > 0,
+        "有工资表的月份有数"
+    );
+    assert_eq!((points[1].1, points[2].1), (0, 0), "没有工资表的月份没有数");
+    assert_eq!(shown[4], "2026-12*", "编辑中的月份带星");
+    assert_eq!(shown[0], "2026-08", "已封账的月份不带星");
+    assert_eq!(
+        notes,
+        [
+            "2026-09、2026-10 没有工资表，柱位留空",
+            "* 2026-12 还在编辑，数字还会变",
+        ]
+    );
+
+    // 勾上"只看已封账的月份"：编辑中的 12 月不在图里，星号和那条说明都没有
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("charts-closed-only", cx);
+    });
+    cx.executor().run_until_parked();
+    frame(window, cx);
+    let (labels, notes) = state(&page, cx, |page, _| {
+        (
+            page.shown_labels("chart-monthly-gross"),
+            page.notes("chart-monthly-gross"),
+        )
+    });
+    assert_eq!(labels[4], "2026-12*", "编辑中的 12 月还留着位置、带星");
+    assert_eq!(
+        notes,
+        [
+            "2026-09、2026-10 没有工资表，柱位留空",
+            "* 2026-12 还在编辑，按“只看已封账的月份”没有计入",
+        ],
+        "只看已封账时说明改成“没有计入”"
+    );
+    let december = state(&page, cx, |page, _| page.points("chart-monthly-gross"))[4].1;
+    assert_eq!(december, 0, "被筛掉的月份不画柱");
+}
+
+/// "在岗状态分布"统计全部未作废的档案，不跟着"人员范围"走（评审：默认"在职"范围下
+/// 原来只有一根柱子，看不出人员是怎么分布的）。
+#[gpui_kit::test]
+fn the_status_chart_counts_everyone_whatever_the_scope(cx: &mut TestAppContext) {
+    let (window, shell) = open_sample_shell(cx);
+    navigate(window, &shell, cx);
+    let page = cx.update(|cx| page(&shell, cx));
+    assert!(
+        !state(&page, cx, |page, _| page.scope_all()),
+        "默认范围是在职"
+    );
+
+    let listed = hr_app::sample::listed_count();
+    assert_eq!(
+        state(&page, cx, |page, _| page.caption("chart-status")),
+        Some(format!("共 {listed} 人")),
+        "在岗状态分布的人数是全部未作废的人"
+    );
+    let statuses = state(&page, cx, |page, _| page.points("chart-status"));
+    assert!(
+        statuses.len() >= 2,
+        "应画出两种以上的在岗状态：{statuses:?}"
+    );
+    assert!(
+        statuses.iter().all(|(_, count)| *count > 0),
+        "只画有人数的状态：{statuses:?}"
+    );
+
+    // 别的人数图照旧跟着人员范围走
+    let on_duty = cx.update(|cx| {
+        headcount_total(
+            &service(&shell, cx),
+            HeadcountDimension::Department,
+            Some(&on_duty_statuses()),
+        )
+    });
+    assert!(
+        (on_duty as usize) < listed,
+        "示例库里在岗的人应少于未作废的人"
+    );
+    assert_eq!(
+        state(&page, cx, |page, _| page
+            .caption("chart-department-headcount")),
+        Some(format!("共 {on_duty} 人")),
+    );
+    let _unused = window;
+}
+
+/// 饼图扇区旁边的文字带占比（评审：原来要悬停才看得到），占比按整数"分"算、合计 100% 左右；
+///按部门的图跟着组织架构的顺序（和「工资及社保报表」一致）。
+#[gpui_kit::test]
+fn pie_slices_show_their_share_and_departments_follow_the_org_order(cx: &mut TestAppContext) {
+    let (window, shell) = open_sample_shell(cx);
+    navigate(window, &shell, cx);
+    let page = cx.update(|cx| page(&shell, cx));
+
+    let (slices, values) = state(&page, cx, |page, _| {
+        (
+            page.shown_labels("chart-category-pie"),
+            page.points("chart-category-pie"),
+        )
+    });
+    assert_eq!(slices.len(), values.len());
+    assert!(slices.len() >= 2, "示例库里应有两类以上的人：{slices:?}");
+    let total: i64 = values.iter().map(|(_, value)| value).sum();
+    for ((label, value), shown) in values.iter().zip(&slices) {
+        // 占比按 0.1% 四舍五入（整数算，和页面一个口径）
+        let tenths = (value * 1000 + total / 2) / total;
+        assert_eq!(
+            shown,
+            &format!("{label} {}.{:01}%", tenths / 10, tenths % 10),
+            "扇区旁边应是“类目 + 占比”"
+        );
+    }
+
+    let order: Vec<String> = cx.update(|cx| {
+        service(&shell, cx)
+            .department_options()
+            .into_iter()
+            // 下拉里的文字带层级缩进，表里和图上是部门名本身
+            .map(|option| option.label.trim().to_string())
+            .collect()
+    });
+    let drawn: Vec<String> = state(&page, cx, |page, _| {
+        page.points("chart-department-net")
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    });
+    let expected: Vec<String> = order
+        .iter()
+        .filter(|label| drawn.contains(label))
+        .cloned()
+        .collect();
+    assert_eq!(drawn, expected, "各部门实发工资按组织架构的先后排");
+
+    // 人员结构的"各部门人数"也是同一个顺序（领域层按名称排，页面按组织顺序重排）
+    let headcount: Vec<String> = state(&page, cx, |page, _| {
+        page.points("chart-department-headcount")
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect()
+    });
+    let expected: Vec<String> = order
+        .iter()
+        .filter(|label| headcount.contains(label))
+        .cloned()
+        .collect();
+    assert_eq!(headcount, expected, "各部门人数按组织架构的先后排");
+    let _unused = cx.update_window(window, |_, window, cx| window.render_frame(cx));
+}
+
 /// 空库：人员结构的图是空状态，工资、社保两组全部是空状态，没有任何图表容器。
 #[gpui_kit::test]
 fn an_empty_database_shows_only_empty_states(cx: &mut TestAppContext) {

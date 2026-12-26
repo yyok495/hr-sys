@@ -25,7 +25,8 @@ use hr_domain::model::codes::status;
 use hr_domain::money::format_cents;
 use hr_domain::report::{
     HeadcountDimension, MonthFacts, PersonStatRow, ReportCell, ReportDimension, ReportFilter,
-    ReportMeasure, SocialSide, by_month, col, count_by, social_by_kind, summarize,
+    ReportMeasure, SocialSide, by_month, col, count_by, order_rows_by_department, share_tenths,
+    share_text, social_by_kind, summarize,
 };
 
 use crate::support::{self, Bridge, Choice, DataHub, Navigator, SearchableNames};
@@ -84,47 +85,50 @@ impl Group {
 }
 
 /// 全部图表。一次一种口径一张图（组件库一张图只有一条数据系列），要对比两个口径就并排放两张。
+///
+/// 副标题写给看报表的人，用日常话说"这个数是什么、怎么归的"，不用"计发行""代扣代缴合计"
+/// 这类系统里的叫法（2026-12-27 评审：原来的副标题满是术语）。
 pub(super) const CHARTS: [ChartSpec; 17] = [
     // ---- 人员结构（截至今天） ----
     ChartSpec {
         id: "chart-department-headcount",
         title: "各部门人数",
-        subtitle: "按人员档案的当前部门",
+        subtitle: "算在档案里现在的部门",
         kind: ChartKind::BarsHorizontal,
         group: Group::Headcount,
     },
     ChartSpec {
         id: "chart-category-pie",
         title: "人员类别构成",
-        subtitle: "按人员档案的当前类别",
+        subtitle: "按档案里现在的人员类别",
         kind: ChartKind::Pie,
         group: Group::Headcount,
     },
     ChartSpec {
         id: "chart-age-bands",
         title: "年龄段分布",
-        subtitle: "按周岁分固定五档",
+        subtitle: "按周岁分五档",
         kind: ChartKind::Bars,
         group: Group::Headcount,
     },
     ChartSpec {
         id: "chart-gender-pie",
         title: "性别构成",
-        subtitle: "按人员档案的性别",
+        subtitle: "按档案里登记的性别",
         kind: ChartKind::Pie,
         group: Group::Headcount,
     },
     ChartSpec {
         id: "chart-education",
         title: "最高学历分布",
-        subtitle: "取教育记录里层次最高的一条",
+        subtitle: "取教育记录里最高的一条",
         kind: ChartKind::BarsHorizontal,
         group: Group::Headcount,
     },
     ChartSpec {
         id: "chart-status",
         title: "在岗状态分布",
-        subtitle: "人员范围选“在职”时只有一根柱子",
+        subtitle: "统计全部档案，不受上面“人员范围”的影响",
         kind: ChartKind::Bars,
         group: Group::Headcount,
     },
@@ -132,28 +136,28 @@ pub(super) const CHARTS: [ChartSpec; 17] = [
     ChartSpec {
         id: "chart-monthly-gross",
         title: "逐月应发工资",
-        subtitle: "只画有工资表的月份",
+        subtitle: "当月工资表里计发人员的应发工资合计",
         kind: ChartKind::Bars,
         group: Group::Pay,
     },
     ChartSpec {
         id: "chart-monthly-net",
         title: "逐月实发工资",
-        subtitle: "只画有工资表的月份",
+        subtitle: "含一次性发放和补发补扣",
         kind: ChartKind::Bars,
         group: Group::Pay,
     },
     ChartSpec {
         id: "chart-monthly-tax",
         title: "逐月个税",
-        subtitle: "只画有工资表的月份",
+        subtitle: "工资表里代扣的个人所得税",
         kind: ChartKind::Bars,
         group: Group::Pay,
     },
     ChartSpec {
         id: "chart-monthly-cost",
         title: "逐月费用合计",
-        subtitle: "应发工资 + 社保公积金（单位）",
+        subtitle: "应发工资 + 单位缴纳的社保公积金",
         // 用柱状图不用面积图：组件库的面积图纵轴刻度不取整，会画出 497,750 / 331,833 这种数
         // （2026-12-26 真实窗口截图）；柱状图的刻度是整数（柱状图和面积图的取刻度方式不同）
         kind: ChartKind::Bars,
@@ -162,14 +166,14 @@ pub(super) const CHARTS: [ChartSpec; 17] = [
     ChartSpec {
         id: "chart-department-gross-pie",
         title: "各部门应发工资占比",
-        subtitle: "按该月月末所在部门归集",
+        subtitle: "算在当月月末所在的部门",
         kind: ChartKind::Pie,
         group: Group::Pay,
     },
     ChartSpec {
         id: "chart-department-net",
         title: "各部门实发工资",
-        subtitle: "按该月月末所在部门归集",
+        subtitle: "算在当月月末所在的部门",
         kind: ChartKind::BarsHorizontal,
         group: Group::Pay,
     },
@@ -177,46 +181,87 @@ pub(super) const CHARTS: [ChartSpec; 17] = [
     ChartSpec {
         id: "chart-monthly-social-unit",
         title: "逐月单位缴纳",
-        subtitle: "按参保记录现算，计发与否都算",
+        subtitle: "按参保记录算，当月没发工资的人也算",
         kind: ChartKind::Bars,
         group: Group::Social,
     },
     ChartSpec {
         id: "chart-monthly-social-person",
         title: "逐月个人缴纳",
-        subtitle: "工资表“代扣代缴合计”口径，只有计发行有数",
+        subtitle: "工资表里从工资中代扣的社保公积金",
         kind: ChartKind::Bars,
         group: Group::Social,
     },
     ChartSpec {
         id: "chart-social-unit-by-kind",
         title: "单位缴纳按险种构成",
-        subtitle: "按参保记录现算",
+        subtitle: "这段时间的合计，按参保记录算",
         kind: ChartKind::Pie,
         group: Group::Social,
     },
     ChartSpec {
         id: "chart-social-person-by-kind",
         title: "个人缴纳按险种构成",
-        subtitle: "参保口径，和工资表的代扣口径可能有差别",
+        subtitle: "按参保记录算，和工资表里的代扣略有出入",
         kind: ChartKind::Pie,
         group: Group::Social,
     },
     ChartSpec {
         id: "chart-department-social-unit",
         title: "各部门单位缴纳",
-        subtitle: "按该月月末所在部门归集",
+        subtitle: "算在当月月末所在的部门",
         kind: ChartKind::BarsHorizontal,
         group: Group::Social,
     },
 ];
 
+/// 一张图里的一个点（一根柱子、一个扇区）。
+#[derive(Clone)]
+pub(super) struct ChartPoint {
+    /// 类目文字（月份、部门名、人员类别……），也是悬停提示里的名字。
+    pub(super) label: String,
+    /// 数值：金额单位"分"，人数是人数。
+    pub(super) value: i64,
+    /// 画在类目旁边代替 `label` 的文字：扇区旁边带占比（"员工 76.7%"）、编辑中月份带星
+    /// （"2026-12*"）；`None` 时直接画 `label`。
+    pub(super) shown: Option<String>,
+    /// 这个月没有工资表：分月图里留着柱位、不画柱（数值按 0 喂给组件，提示里说明不是 0）。
+    pub(super) missing: bool,
+    /// 这个月有工资表，但勾了"只看已封账"时它还在编辑、被筛掉了：同样留着柱位、不画柱。
+    pub(super) skipped: bool,
+    /// 编辑中的月份：柱子画成淡色（被筛掉时只是类目文字带星）。
+    pub(super) open: bool,
+}
+
+impl ChartPoint {
+    /// 一个普通的点。
+    fn new(label: impl Into<String>, value: i64) -> Self {
+        Self {
+            label: label.into(),
+            value,
+            shown: None,
+            missing: false,
+            skipped: false,
+            open: false,
+        }
+    }
+
+    /// 扇区旁边写的文字换成"类目 + 占比"（整体为 0 时没有占比，照旧写类目）。
+    fn with_share(mut self, total: i64) -> Self {
+        if let Some(tenths) = share_tenths(self.value, total) {
+            self.shown = Some(format!("{} {}", self.label, share_text(tenths)));
+        }
+        self
+    }
+}
+
 /// 一张图此刻的数据与说明。
 pub(super) struct ChartData {
-    /// 类目文字 + 数值（金额单位"分"，人数是人数）。
-    pub(super) points: Vec<(String, i64)>,
+    pub(super) points: Vec<ChartPoint>,
     /// 说明行的文字，也是测试断言的落点："合计 X 元" / "共 N 人"。
     pub(super) caption: String,
+    /// 说明行下面的补充（"2026-09、2026-10 没有工资表，柱位留空"、"* 2026-12 还在编辑"）。
+    pub(super) notes: Vec<String>,
 }
 
 /// "分析图表"页。
@@ -372,6 +417,43 @@ impl ChartsPage {
     /// 某张图说明行的文字；这张图此刻没画（空状态）时是 `None`。
     pub fn caption(&self, chart_id: &str) -> Option<String> {
         self.charts.get(chart_id).map(|chart| chart.caption.clone())
+    }
+
+    /// 某张图说明行下面的补充说明（没有工资表的月份、编辑中的月份）；没画时是空的。
+    pub fn notes(&self, chart_id: &str) -> Vec<String> {
+        self.charts
+            .get(chart_id)
+            .map(|chart| chart.notes.clone())
+            .unwrap_or_default()
+    }
+
+    /// 某张图此刻的类目和数值（按画出来的先后；金额单位"分"）；没画时是空的。
+    pub fn points(&self, chart_id: &str) -> Vec<(String, i64)> {
+        self.charts
+            .get(chart_id)
+            .map(|chart| {
+                chart
+                    .points
+                    .iter()
+                    .map(|point| (point.label.clone(), point.value))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 某张图各点画在图上的类目文字（扇区旁边带占比的"员工 76.7%"、编辑中月份带星的"2026-12*"）；
+    /// 没画时是空的。
+    pub fn shown_labels(&self, chart_id: &str) -> Vec<String> {
+        self.charts
+            .get(chart_id)
+            .map(|chart| {
+                chart
+                    .points
+                    .iter()
+                    .map(|point| point.shown.clone().unwrap_or_else(|| point.label.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// 这张图此刻有没有数据（有数据才会画图表容器）。
@@ -538,14 +620,25 @@ impl ChartsPage {
     }
 
     /// 一张人数图：`count_by` 分桶，说明行给"共 N 人"；合计为 0 就不放（渲染成空状态）。
+    ///
+    /// "在岗状态分布"永远数全部未作废的档案：人员范围选"在职"时再按在职筛，图上就只剩一根柱子，
+    /// 看不出人员是怎么分布的（2026-12-27 评审）。饼图的扇区旁边带占比。
     fn put_count_chart(&mut self, id: &'static str, dimension: HeadcountDimension) {
         // 在职状态编码筛"在职"范围；"全部"时数所有未作废的人
-        let statuses: Option<Vec<String>> = if self.scope_all {
-            None
-        } else {
-            Some(vec![status::ON_DUTY.to_string()])
-        };
-        let buckets = count_by(&self.person_rows, dimension, statuses.as_deref());
+        let scoped = !self.scope_all && dimension != HeadcountDimension::Status;
+        let statuses: Option<Vec<String>> = scoped.then(|| vec![status::ON_DUTY.to_string()]);
+        let mut buckets = count_by(&self.person_rows, dimension, statuses.as_deref());
+        // 部门按组织架构的先后排（领域层按名称排，组织的顺序只有服务层知道），
+        // 和工资、社保两组的部门图、和「工资及社保报表」一致
+        if dimension == HeadcountDimension::Department {
+            let order = self.department_order();
+            buckets.sort_by_key(|bucket| {
+                order
+                    .iter()
+                    .position(|name| name == &bucket.label)
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let total: u32 = buckets.iter().map(|bucket| bucket.count).sum();
         // 年龄段的空档也返回（横轴不跳格），所以一个都没数进来时桶不是空的、合计是 0——
         // 合计为 0 就当成没有数据（渲染成空状态），不画一排 0 高的空柱
@@ -554,13 +647,51 @@ impl ChartsPage {
         }
         let points = buckets
             .into_iter()
-            .map(|bucket| (bucket.label, i64::from(bucket.count)))
+            .map(|bucket| {
+                let point = ChartPoint::new(bucket.label, i64::from(bucket.count));
+                if self.is_pie(id) {
+                    point.with_share(i64::from(total))
+                } else {
+                    point
+                }
+            })
             .collect();
+        self.insert_chart(id, points, format!("共 {total} 人"), Vec::new());
+    }
+
+    /// 组织架构里各部门名称的先后（下拉里的文字带层级缩进，这里去掉）。
+    fn department_order(&self) -> Vec<String> {
+        self.service
+            .department_options()
+            .into_iter()
+            .map(|option| option.label.trim().to_string())
+            .collect()
+    }
+
+    /// 这张图是不是饼图（扇区旁边要带占比）。
+    fn is_pie(&self, id: &str) -> bool {
+        CHARTS
+            .iter()
+            .any(|spec| spec.id == id && spec.kind == ChartKind::Pie)
+    }
+
+    /// 有数据才放一张图：说明行和补充说明由调用方给。点为空的图不放（渲染成空状态）。
+    fn insert_chart(
+        &mut self,
+        id: &'static str,
+        points: Vec<ChartPoint>,
+        caption: String,
+        notes: Vec<String>,
+    ) {
+        if points.is_empty() {
+            return;
+        }
         self.charts.insert(
             id,
             ChartData {
                 points,
-                caption: format!("共 {total} 人"),
+                caption,
+                notes,
             },
         );
     }
@@ -594,22 +725,24 @@ impl ChartsPage {
         if let Ok(kinds) = social_by_kind(facts, &self.filter, SocialSide::Unit) {
             let points = kinds
                 .into_iter()
-                .map(|(_, name, cents)| (name, cents))
+                .map(|(_, name, cents)| ChartPoint::new(name, cents))
                 .collect();
             self.put_money_chart("chart-social-unit-by-kind", points);
         }
         if let Ok(kinds) = social_by_kind(facts, &self.filter, SocialSide::Person) {
             let points = kinds
                 .into_iter()
-                .map(|(_, name, cents)| (name, cents))
+                .map(|(_, name, cents)| ChartPoint::new(name, cents))
                 .collect();
             self.put_money_chart("chart-social-person-by-kind", points);
         }
         self.put_department_chart(facts, "chart-department-social-unit", col::SOCIAL_UNIT);
     }
 
-    /// 一张分月图：`by_month` 的"全体"一行，跳过整月没有工资表的月份
-    /// （那种月份的格子是空格不是 0，画成 0 会把"没表"说成"当月为 0"，误导人）。
+    /// 一张分月图：`by_month` 的"全体"一行。整月没有工资表的月份**留着柱位、不画柱**：
+    /// 跳过的话 8 月和 11 月会挨在一起，看上去像相邻的两个月（2026-12-27 评审）；
+    /// 画成 0 又会把"没表"说成"当月为 0"。编辑中的月份柱子画成淡色、类目文字加星，
+    /// 说明行下面写清这两种月份。
     fn put_monthly_chart(
         &mut self,
         facts: &[MonthFacts],
@@ -628,18 +761,76 @@ impl ChartsPage {
             if column.key == col::TOTAL {
                 continue;
             }
-            if let Some(ReportCell::Money(cents)) = row.cells.get(index) {
-                points.push((column.key.clone(), *cents));
+            let in_month = |closed: bool| {
+                facts
+                    .iter()
+                    .any(|fact| fact.month.display() == column.key && fact.closed == closed)
+            };
+            let (cents, missing, skipped) = match row.cells.get(index) {
+                Some(ReportCell::Money(cents)) => (*cents, false, false),
+                // 有工资表、只是在编辑、被"只看已封账"筛掉：柱位照留，说明里讲清楚
+                _ if in_month(false) || in_month(true) => (0, false, true),
+                _ => (0, true, false),
+            };
+            let open = in_month(false);
+            let mut point = ChartPoint::new(column.key.clone(), cents);
+            point.missing = missing;
+            point.skipped = skipped;
+            if open {
+                point.open = true;
+                point.shown = Some(format!("{}*", column.key));
             }
+            points.push(point);
         }
-        self.put_money_chart(id, points);
+        let listed = |pick: fn(&ChartPoint) -> bool| -> Vec<String> {
+            points
+                .iter()
+                .filter(|point| pick(point))
+                .map(|point| point.label.clone())
+                .collect()
+        };
+        let missing = listed(|point| point.missing);
+        let editing = listed(|point| point.open);
+        let skipped = listed(|point| point.skipped);
+        let total = points
+            .iter()
+            .try_fold(0_i64, |sum, point| sum.checked_add(point.value));
+        let Some(total) = total else {
+            return;
+        };
+        let mut notes = Vec::new();
+        if !missing.is_empty() {
+            notes.push(format!("{} 没有工资表，柱位留空", missing.join("、")));
+        }
+        if !skipped.is_empty() {
+            notes.push(format!(
+                "* {} 还在编辑，按“只看已封账的月份”没有计入",
+                skipped.join("、")
+            ));
+        } else if !editing.is_empty() {
+            notes.push(format!("* {} 还在编辑，数字还会变", editing.join("、")));
+        }
+        self.insert_chart(
+            id,
+            points,
+            format!("合计 {} 元", format_cents(total)),
+            notes,
+        );
     }
 
     /// 一张按部门的图（柱状或饼）：`summarize` 的部门各行（排除合计行），取指定金额列。
+    /// 部门按组织架构的先后排（和「工资及社保报表」一致；领域层自己排的是按名称）。
     fn put_department_chart(&mut self, facts: &[MonthFacts], id: &'static str, column_key: &str) {
-        let Ok(table) = summarize(facts, ReportDimension::Department, &self.filter) else {
+        let Ok(mut table) = summarize(facts, ReportDimension::Department, &self.filter) else {
             return;
         };
+        let order: Vec<DepartmentId> = self
+            .service
+            .department_options()
+            .into_iter()
+            .map(|option| option.id)
+            .collect();
+        order_rows_by_department(&mut table, &order);
         let Some((index, _)) = table
             .columns
             .iter()
@@ -653,27 +844,36 @@ impl ChartsPage {
             .iter()
             .filter(|row| !row.is_total)
             .filter_map(|row| match row.cells.get(index) {
-                Some(ReportCell::Money(cents)) => Some((row.label.clone(), *cents)),
+                Some(ReportCell::Money(cents)) => Some(ChartPoint::new(row.label.clone(), *cents)),
                 _ => None,
             })
             .collect();
         self.put_money_chart(id, points);
     }
 
-    /// 一张金额图：有数据才放；说明行给合计。合计相加溢出时宁可不画
+    /// 一张金额图：有数据才放；说明行给合计，饼图另带占比。合计相加溢出时宁可不画
     /// （领域层汇总早已对溢出报错，正常到不了这里）。
-    fn put_money_chart(&mut self, id: &'static str, points: Vec<(String, i64)>) {
-        if points.is_empty() {
-            return;
-        }
-        let total = points
+    fn put_money_chart(&mut self, id: &'static str, points: Vec<ChartPoint>) {
+        let Some(total) = points
             .iter()
-            .try_fold(0_i64, |sum, (_, cents)| sum.checked_add(*cents));
-        let Some(total) = total else {
+            .try_fold(0_i64, |sum, point| sum.checked_add(point.value))
+        else {
             return;
         };
-        let caption = format!("合计 {} 元", format_cents(total));
-        self.charts.insert(id, ChartData { points, caption });
+        let points = if self.is_pie(id) {
+            points
+                .into_iter()
+                .map(|point| point.with_share(total))
+                .collect()
+        } else {
+            points
+        };
+        self.insert_chart(
+            id,
+            points,
+            format!("合计 {} 元", format_cents(total)),
+            Vec::new(),
+        );
     }
 
     /// 这张图没数据时的空状态文字。

@@ -40,6 +40,13 @@ const PANE_TITLE: &str = "工资与社保（按年度）";
 const TOTAL_LABEL_WIDTH: f32 = 132.;
 /// 年度下拉的固定宽度："2026" 4 个字符加下拉箭头放得下，也给标题留出地方。
 const YEAR_SELECT_WIDTH: f32 = 112.;
+/// 社保明细小表里"缴费基数"一格的宽（"40,000.00" 放得下）；险种名占剩下的宽度
+/// （默认 360px 分栏里约 100px）。
+const SOCIAL_BASE_WIDTH: f32 = 80.;
+/// 社保明细小表里"个人""单位"两格的宽（右对齐的金额）。
+const SOCIAL_SIDE_WIDTH: f32 = 74.;
+/// 社保明细小表最宽到这么多：分栏拖得很宽时险种名和右边的数不隔太远（默认 360px 分栏里用不到）。
+const SOCIAL_TABLE_MAX_WIDTH: f32 = 440.;
 
 /// "工资社保"页签的内容实体。
 pub struct PayYearPane {
@@ -424,33 +431,49 @@ impl PayYearPane {
     }
 
     /// 全年合计：几行"名称：值"，宽了按两对一行排（金额都来自 `summarize` 的合计行）。
+    /// 数值靠右对齐：一列金额的个位和小数点上下对齐，扫起来顺眼（评审：原来靠左，参差不齐）。
     /// 应发工资那一格带编号和无障碍名称：界面测试靠它对照数值（无头窗口里主页面被
     /// 视图保留，文字快照里没有它的文字——AGENTS.md 第 10 节）。
     fn render_totals(&self, width: Pixels, totals: YearTotals, cx: &App) -> AnyElement {
+        // 值那一格：撑满剩下的宽度、文字靠右。留一点右内边距——两对一行时第一对的数
+        // 不然会贴着第二对的标签（2026-12-27 真实窗口截图："69,600.00社保公积金（个人）"）
+        let value = |text: String| {
+            div()
+                .w_full()
+                .pr_3()
+                .text_right()
+                .child(text)
+                .into_any_element()
+        };
         let gross_text = format_cents(totals.gross);
         let gross_value = div()
             .id("employee-pay-total-gross")
             .aria_label(gross_text.clone())
             .test_support()
-            .child(gross_text);
+            .w_full()
+            .pr_3()
+            .text_right()
+            .child(gross_text)
+            .into_any_element();
         let list = DescriptionList::horizontal()
             // 小一档只是把行距从 4px 收到 2px（字号不变）：七行合计省出十几像素给下面的逐月表
             .small()
             .columns(pairs_for(width))
             .label_width(px(TOTAL_LABEL_WIDTH))
             .bordered(false)
-            .child(DescriptionItem::new("应发工资").value(gross_value.into_any_element()))
+            .child(DescriptionItem::new("应发工资").value(gross_value))
             .child(
                 DescriptionItem::new("社保公积金（个人）")
-                    .value(format_cents(totals.social_person)),
+                    .value(value(format_cents(totals.social_person))),
             )
-            .child(DescriptionItem::new("个税").value(format_cents(totals.tax)))
-            .child(DescriptionItem::new("工会经费").value(format_cents(totals.union)))
-            .child(DescriptionItem::new("实发工资").value(format_cents(totals.net)))
+            .child(DescriptionItem::new("个税").value(value(format_cents(totals.tax))))
+            .child(DescriptionItem::new("工会经费").value(value(format_cents(totals.union))))
+            .child(DescriptionItem::new("实发工资").value(value(format_cents(totals.net))))
             .child(
-                DescriptionItem::new("社保公积金（单位）").value(format_cents(totals.social_unit)),
+                DescriptionItem::new("社保公积金（单位）")
+                    .value(value(format_cents(totals.social_unit))),
             )
-            .child(DescriptionItem::new("费用合计").value(format_cents(totals.cost)));
+            .child(DescriptionItem::new("费用合计").value(value(format_cents(totals.cost))));
         div()
             .id("employee-pay-total")
             .test_support()
@@ -534,8 +557,11 @@ impl PayYearPane {
     }
 
     /// 当月工资项目：名称在左、金额在右，按工资项目的显示顺序排；
-    /// 编码在项目清单里找不到的排在最后、显示编码本身。应发、实发两行加粗。
+    /// 编码在项目清单里找不到的排在最后、显示编码本身。小计行（应发工资、社保公积金合计、
+    /// 扣款合计、税后工资、实发工资）上面加一道分隔线并加粗：一串平铺的项目里分得出
+    /// "挣了多少、扣了什么、剩多少"（评审：原来十来行一样重，小计和扣款分不出来）。
     fn render_month_items(&self, fact: &MonthFacts, cx: &App) -> AnyElement {
+        let theme = cx.theme();
         let mut section = div()
             .id("employee-pay-items")
             .test_support()
@@ -547,16 +573,20 @@ impl PayYearPane {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(theme.muted_foreground)
                         .child(format!("这个月不计发：{}", fact.off_reason)),
                 )
                 .into_any_element();
         }
-        for (code, name, cents, bold) in month_item_rows(fact, self.item_labels.get(&fact.month)) {
+        for (ix, row) in month_item_rows(fact, self.item_labels.get(&fact.month))
+            .into_iter()
+            .enumerate()
+        {
+            let bold = row.subtotal;
             // 应发工资的金额带编号和无障碍名称（界面测试对照用，同屏只有明细这一个）。
             // 带 test_support 的元素在测试构建里被包一层，两个分支各自完整构建
-            let is_gross = code == pay_item::GROSS_PAY;
-            let amount_text = format_cents(cents);
+            let is_gross = row.code == pay_item::GROSS_PAY;
+            let amount_text = format_cents(row.cents);
             let amount = if is_gross {
                 div()
                     .flex_shrink_0()
@@ -575,33 +605,40 @@ impl PayYearPane {
                     .child(amount_text)
                     .into_any_element()
             };
-            section = section.child(
-                div()
-                    .h_flex()
-                    .items_baseline()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        // 名称占剩余宽度、长了折行；金额不让它挤走
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .when(bold, |line| line.font_semibold())
-                            .child(name),
-                    )
-                    .child(amount),
-            );
+            let line = div()
+                .h_flex()
+                .items_baseline()
+                .justify_between()
+                .gap_2()
+                .child(
+                    // 名称占剩余宽度、长了折行；金额不让它挤走
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .when(bold, |line| line.font_semibold())
+                        .child(row.name),
+                )
+                .child(amount);
+            // 小计行上面一道分隔线（第一行就是小计时不用）
+            let line = if row.subtotal && ix > 0 {
+                line.mt_1().pt_1().border_t_1().border_color(theme.border)
+            } else {
+                line
+            };
+            section = section.child(line);
         }
         section.into_any_element()
     }
 
-    /// 当月社保公积金：每个险种一行（标题 = 险种名，说明 = 基数与大病加项，
-    /// 右侧两行 = 个人、单位）。算不出来画"—"，不画 0.00。
-    /// 险种名的元素带编号和无障碍名称：界面测试靠它确认画的是哪个险种。
+    /// 当月社保公积金：一张小表——险种 | 缴费基数 | 个人 | 单位，末行合计。
+    /// 险种名下面用小字写基数以外要说的事（大病固定加项、"其他单位缴"）。
+    /// 算不出来画"—"，不画 0.00。
+    /// 险种名、个人和单位各格带编号和无障碍名称：界面测试靠它们确认画的是哪个险种、对合计。
     fn render_month_social(&self, fact: &MonthFacts, cx: &App) -> AnyElement {
         let theme = cx.theme();
-        let mut section = div()
+        let muted = theme.muted_foreground;
+        let section = div()
             .id("employee-pay-social")
             .test_support()
             .v_flex()
@@ -611,75 +648,146 @@ impl PayYearPane {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .text_color(muted)
                         .child("这个月没有参保记录。"),
                 )
                 .into_any_element();
         }
-        for (ix, social) in fact.social.iter().enumerate() {
-            // "其他单位缴"：本单位对应的代扣格不出数，挂个标签说明缴在哪
-            let tag = social
-                .other_unit
-                .then(|| grid::status_tag(TagKind::Info, "其他单位缴", cx).into_any_element());
-            let person = social
-                .person_cents
-                .map_or_else(|| "—".to_string(), format_cents);
-            let unit = social
-                .unit_cents
-                .map_or_else(|| "—".to_string(), format_cents);
-            let trailing = div()
-                .v_flex()
-                .items_end()
-                .flex_shrink_0()
-                .text_sm()
-                .child(format!("个人 {person}"))
-                .child(format!("单位 {unit}"));
-            let note = social_note(social);
-            let mut line = div()
-                .v_flex()
-                .gap_1()
-                .py_2()
+        // 右对齐的表头 / 金额格：定宽、不收缩，金额的个位和小数点上下对齐
+        let right_cell = |width: f32| div().w(px(width)).flex_shrink_0().text_right();
+        // 整张表限宽：分栏拖宽后它靠左、不跟着撑满，险种名和数离得近
+        let mut table = div().v_flex().max_w(px(SOCIAL_TABLE_MAX_WIDTH));
+        table = table.child(
+            div()
+                .h_flex()
+                .items_center()
+                .pb_1()
                 .border_b_1()
                 .border_color(theme.border)
                 .child(
                     div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap_2()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .id(ElementId::from(format!(
-                                            "employee-pay-social-kind-{ix}"
-                                        )))
-                                        .aria_label(social.kind_name.clone())
-                                        .test_support()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .child(social.kind_name.clone()),
-                                )
-                                .children(tag),
-                        )
-                        .child(trailing),
-                );
-            if !note.is_empty() {
-                line = line.child(
-                    div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(note),
+                        .text_color(muted)
+                        .child("险种"),
+                )
+                .child(
+                    right_cell(SOCIAL_BASE_WIDTH)
+                        .text_xs()
+                        .text_color(muted)
+                        .child("缴费基数"),
+                )
+                .child(
+                    right_cell(SOCIAL_SIDE_WIDTH)
+                        .text_xs()
+                        .text_color(muted)
+                        .child("个人"),
+                )
+                .child(
+                    right_cell(SOCIAL_SIDE_WIDTH)
+                        .text_xs()
+                        .text_color(muted)
+                        .child("单位"),
+                ),
+        );
+        for (ix, social) in fact.social.iter().enumerate() {
+            // 金额格：带编号和无障碍名称（文字本身在无头窗口里读不到）
+            let money = |cents: Option<i64>, cell: &str| {
+                let text = cents.map_or_else(|| "—".to_string(), format_cents);
+                div()
+                    .id(ElementId::from(format!("employee-pay-social-{ix}-{cell}")))
+                    .aria_label(text.clone())
+                    .test_support()
+                    .w(px(SOCIAL_SIDE_WIDTH))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_right()
+                    .child(text)
+                    .into_any_element()
+            };
+            // 险种名；"其他单位缴"的标签挂在它下面（标签要套一层横向容器，不然被拉成整格宽）
+            let name = div()
+                .id(ElementId::from(format!("employee-pay-social-kind-{ix}")))
+                .aria_label(social.kind_name.clone())
+                .test_support()
+                .min_w_0()
+                .text_sm()
+                .child(social.kind_name.clone());
+            let name = if social.other_unit {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .v_flex()
+                    .gap_1()
+                    .child(name)
+                    .child(
+                        div()
+                            .h_flex()
+                            .child(grid::status_tag(TagKind::Info, "其他单位缴", cx)),
+                    )
+                    .into_any_element()
+            } else {
+                name.into_any_element()
+            };
+            let base = div()
+                .w(px(SOCIAL_BASE_WIDTH))
+                .flex_shrink_0()
+                .text_sm()
+                .text_right()
+                .child(
+                    social
+                        .base_cents
+                        .map_or_else(|| "—".to_string(), format_cents),
                 );
-            }
-            section = section.child(line);
+            let mut row = div()
+                .h_flex()
+                .items_start()
+                .py_2()
+                .child(name)
+                .child(base)
+                .child(money(social.person_cents, "person"))
+                .child(money(social.unit_cents, "unit"));
+            let note = social_note(social);
+            let line = div().v_flex().border_b_1().border_color(theme.border);
+            // 要另加的一句（大病固定加项）独占一行写在这条下面：挤在险种名那一格里会折成两行
+            // （2026-12-27 真实窗口截图，360px 的分栏里那一格只有 100px）
+            let line = if note.is_empty() {
+                line.child(row)
+            } else {
+                row = row.pb_1();
+                line.child(row)
+                    .child(div().pb_2().text_xs().text_color(muted).child(note))
+            };
+            table = table.child(line);
         }
-        section.into_any_element()
+        // 合计：各险种算得出来的加起来（都算不出来时也是"—"）；基数没有合计
+        let (person, unit) = social_totals(fact);
+        let total_cell = |cents: Option<i64>, cell: &str| {
+            let text = cents.map_or_else(|| "—".to_string(), format_cents);
+            div()
+                .id(ElementId::from(format!("employee-pay-social-total-{cell}")))
+                .aria_label(text.clone())
+                .test_support()
+                .w(px(SOCIAL_SIDE_WIDTH))
+                .flex_shrink_0()
+                .text_sm()
+                .text_right()
+                .child(text)
+                .into_any_element()
+        };
+        table = table.child(
+            div()
+                .h_flex()
+                .items_center()
+                .pt_1()
+                .font_semibold()
+                .child(div().flex_1().min_w_0().text_sm().child("合计"))
+                .child(div().w(px(SOCIAL_BASE_WIDTH)).flex_shrink_0())
+                .child(total_cell(person, "person"))
+                .child(total_cell(unit, "unit")),
+        );
+        section.child(table).into_any_element()
     }
 
     /// 把逐月表的行换成现在的 `facts`。
@@ -730,27 +838,73 @@ fn month_item_labels(service: &HrService, month: YearMonth) -> Vec<ItemLabel> {
     labels
 }
 
-/// 当月明细里的项目行：`(编码, 名称, 金额, 是否加粗)`。按项目清单的顺序摆有金额的编码，
-/// 清单里没有的编码排在最后、显示编码本身；应发、实发两行加粗。
-fn month_item_rows(
-    fact: &MonthFacts,
-    labels: Option<&Vec<ItemLabel>>,
-) -> Vec<(String, String, i64, bool)> {
-    let mut rows: Vec<(String, String, i64, bool)> = Vec::new();
+/// 当月明细里的一行工资项目。
+struct MonthItemRow {
+    code: String,
+    name: String,
+    cents: i64,
+    /// 小计行（应发工资、社保公积金合计、扣款合计、税后工资、实发工资）：上面加一道分隔线、加粗。
+    subtotal: bool,
+}
+
+/// 这个编码是不是小计行：工资项目的模型没有"收入 / 扣款 / 小计"的类别，只能按编码认。
+fn is_subtotal(code: &str) -> bool {
+    matches!(
+        code,
+        pay_item::GROSS_PAY
+            | pay_item::SOCIAL_TOTAL
+            | pay_item::DEDUCTION_TOTAL
+            | pay_item::AFTER_TAX
+            | pay_item::NET_PAY
+    )
+}
+
+/// 当月明细里的项目行，按项目清单的顺序摆有金额的编码，清单里没有的编码排在最后、
+/// 显示编码本身。
+fn month_item_rows(fact: &MonthFacts, labels: Option<&Vec<ItemLabel>>) -> Vec<MonthItemRow> {
+    let mut rows: Vec<MonthItemRow> = Vec::new();
     let mut used: Vec<&str> = Vec::new();
     for label in labels.into_iter().flatten() {
         if let Some(cents) = fact.amounts.get(&label.code) {
-            let bold = label.code == pay_item::GROSS_PAY || label.code == pay_item::NET_PAY;
-            rows.push((label.code.clone(), label.name.clone(), *cents, bold));
+            rows.push(MonthItemRow {
+                subtotal: is_subtotal(&label.code),
+                code: label.code.clone(),
+                name: label.name.clone(),
+                cents: *cents,
+            });
             used.push(label.code.as_str());
         }
     }
     for (code, cents) in &fact.amounts {
         if !used.contains(&code.as_str()) {
-            rows.push((code.clone(), code.clone(), *cents, false));
+            rows.push(MonthItemRow {
+                subtotal: is_subtotal(code),
+                code: code.clone(),
+                name: code.clone(),
+                cents: *cents,
+            });
         }
     }
     rows
+}
+
+/// 当月社保各险种个人、单位的合计：只加算得出来的格（算不出来的本来就没数）；
+/// 一格都没有、或加起来溢出时是 `None`（界面画"—"）。合计行是各险种的简单相加，
+/// 用来和工资表的"代扣代缴合计"对账。
+fn social_totals(fact: &MonthFacts) -> (Option<i64>, Option<i64>) {
+    let sum = |pick: fn(&SocialFact) -> Option<i64>| -> Option<i64> {
+        let mut total: Option<i64> = None;
+        for social in &fact.social {
+            if let Some(cents) = pick(social) {
+                total = Some(total.unwrap_or(0).checked_add(cents)?);
+            }
+        }
+        total
+    };
+    (
+        sum(|social| social.person_cents),
+        sum(|social| social.unit_cents),
+    )
 }
 
 /// 合计块一行排几对：标签栏按最长的"社保公积金（个人）"定 [`TOTAL_LABEL_WIDTH`]，
@@ -818,16 +972,13 @@ fn month_row_cells(fact: &MonthFacts) -> Vec<GridCell> {
     ]
 }
 
-/// 一条险种事实的说明：登记的基数；医疗带大病固定加项时补一句。没有数就不画这段。
+/// 一条险种事实在表里要另加的一句说明：医疗带大病固定加项时写出来。基数已经在
+/// "缴费基数"一列里，这里不再重复（2026-12-27 真实窗口截图：每行下面都挂着"基数 22,017.00"）。
 fn social_note(social: &SocialFact) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(base) = social.base_cents {
-        parts.push(format!("基数 {}", format_cents(base)));
+    match social.illness_cents {
+        Some(illness) => format!("其中大病固定加项 {} 元", format_cents(illness)),
+        None => String::new(),
     }
-    if let Some(illness) = social.illness_cents {
-        parts.push(format!("其中大病固定加项 {} 元", format_cents(illness)));
-    }
-    parts.join("，")
 }
 
 // ---------- 单元测试 ----------
@@ -903,11 +1054,13 @@ mod tests {
     }
 
     /// 明细的项目行：按项目清单的顺序排，清单里没有的编码排在最后、显示编码本身；
-    /// 应发、实发两行加粗。
+    /// 五个小计行认得出来，别的项目不算小计。
     #[test]
-    fn item_rows_follow_the_sort_order_and_bolds_the_subtotals() {
+    fn item_rows_follow_the_sort_order_and_flag_the_subtotals() {
         let mut row = fact((2026, 11), true);
         row.amounts.insert(pay_item::GROSS_PAY.to_string(), 100_000);
+        row.amounts
+            .insert(pay_item::SOCIAL_TOTAL.to_string(), 10_000);
         row.amounts.insert(pay_item::NET_PAY.to_string(), 80_000);
         row.amounts.insert("hand_made".to_string(), 5_00);
         let labels = vec![
@@ -928,18 +1081,52 @@ mod tests {
             },
         ];
         let rows = month_item_rows(&row, Some(&labels));
-        // "别的项目"没有金额：不出现；hand_made 不在清单里，排最后、显示编码
-        let codes: Vec<&str> = rows.iter().map(|(code, ..)| code.as_str()).collect();
+        // "别的项目"没有金额：不出现；清单里没有的编码按编码的先后排在最后
+        let codes: Vec<&str> = rows.iter().map(|row| row.code.as_str()).collect();
         assert_eq!(
             codes,
-            vec![pay_item::GROSS_PAY, pay_item::NET_PAY, "hand_made"]
+            vec![
+                pay_item::GROSS_PAY,
+                pay_item::NET_PAY,
+                "hand_made",
+                pay_item::SOCIAL_TOTAL
+            ]
         );
-        assert_eq!(rows[0].1, "应发工资");
-        assert!(rows[0].3, "应发工资加粗");
-        assert_eq!(rows[1].1, "实发工资");
-        assert!(rows[1].3, "实发工资加粗");
-        assert_eq!(rows[2].1, "hand_made", "清单里没有的编码显示编码本身");
-        assert!(!rows[2].3);
+        assert_eq!(rows[0].name, "应发工资");
+        assert!(rows[0].subtotal, "应发工资是小计");
+        assert_eq!(rows[1].name, "实发工资");
+        assert!(rows[1].subtotal, "实发工资是小计");
+        assert_eq!(rows[2].name, "hand_made", "清单里没有的编码显示编码本身");
+        assert!(!rows[2].subtotal, "普通项目不是小计");
+        assert!(
+            rows[3].subtotal,
+            "社保公积金合计是小计（清单里没有的编码也认得出来）"
+        );
+        assert!(is_subtotal(pay_item::DEDUCTION_TOTAL) && is_subtotal(pay_item::AFTER_TAX));
+        assert!(!is_subtotal(pay_item::INCOME_TAX) && !is_subtotal(pay_item::UNION_FEE));
+    }
+
+    /// 社保明细的合计：只加算得出来的险种；一格都没有时是 `None`（画"—"，不画 0.00）。
+    #[test]
+    fn social_totals_add_the_computable_kinds_only() {
+        let mut row = fact((2026, 11), true);
+        let kind = |person: Option<i64>, unit: Option<i64>| SocialFact {
+            kind: "pension".to_string(),
+            kind_name: "养老保险".to_string(),
+            base_cents: Some(800_000),
+            person_cents: person,
+            unit_cents: unit,
+            illness_cents: None,
+            other_unit: false,
+        };
+        row.social = vec![
+            kind(Some(64_000), Some(128_000)),
+            kind(Some(16_000), None),
+            kind(None, None),
+        ];
+        assert_eq!(social_totals(&row), (Some(80_000), Some(128_000)));
+        row.social = vec![kind(None, None)];
+        assert_eq!(social_totals(&row), (None, None));
     }
 
     /// 合计块一行排几对：默认宽度的分栏（可用 328px）一行一对，分栏拖到能放下

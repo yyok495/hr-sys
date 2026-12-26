@@ -1,6 +1,7 @@
 //! "工资及社保报表"页的界面测试：默认按部门出汇总、合计能和工资表逐月相加对上、
 //! 逐人维度多"部门"列并能跳到档案、分月模式摆月份列、只看已封账、起止颠倒要报错、
-//! 组织范围收窄结果、导出写文件、空库给引导。
+//! 组织范围收窄结果、导出写文件、空库给引导；评审后补的：点表头排序（合计留在最后）、
+//! 逐人表的"计发月数"、缺月份的格、口径说明对话框。
 //!
 //! 每个用例在自己的临时目录里建服务（编造示例库或空库），导出的文件也写在临时目录里。
 
@@ -14,7 +15,7 @@ use gpui_kit::{AnyWindowHandle, App, AppContext, ElementId, Entity, Role, TestAp
 use hr_app::HrService;
 use hr_domain::dates::YearMonth;
 use hr_domain::pay_model::{PayMonth, codes::pay_item};
-use hr_domain::report::{ReportCell, ReportDimension, col};
+use hr_domain::report::{ReportCell, ReportDimension, ReportTable, col, sort_rows};
 use hr_ui::pages::pay_report::PayReportPage;
 use hr_ui::{AppShell, Page};
 
@@ -108,6 +109,51 @@ fn sample_month(year: i16, month: i8) -> PayMonth {
     PayMonth(YearMonth::new(year, month).expect("测试月份有效"))
 }
 
+/// 结果表各行第一格的文字（看行序用；合计行是"合计"）。
+fn labels_of(table: &ReportTable) -> Vec<String> {
+    table
+        .rows
+        .iter()
+        .map(|row| match row.cells.first() {
+            Some(ReportCell::Text(text)) => text.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+/// 结果表里某一列的下标（按列编码找）。
+fn column_ix(page: &Entity<PayReportPage>, cx: &mut TestAppContext, key: &str) -> usize {
+    state(page, cx, |page, _| {
+        page.table()
+            .expect("应有结果表")
+            .columns
+            .iter()
+            .position(|column| column.key == key)
+            .unwrap_or_else(|| panic!("结果表里应有 {key} 列"))
+    })
+}
+
+/// 点一下某一列表头右端的排序图标。组件库只把点击挂在图标上（编号 `("icon-sort", 列号)`），
+/// 点表头的文字不排序——所以按图标点，和真人一样。
+fn click_sort_icon(
+    window: AnyWindowHandle,
+    page: &Entity<PayReportPage>,
+    cx: &mut TestAppContext,
+    key: &str,
+) {
+    let ix = column_ix(page, cx, key);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(ElementId::from(("icon-sort", ix)), cx);
+    });
+    cx.executor().run_until_parked();
+    let _unused = cx.update_window(window, |_, window, cx| {
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+    });
+}
+
 /// 三个示例月份里，`included` 行某工资项目的金额之和（测试独立算一份，和页面合计对）。
 fn sum_over_sample_months(service: &HrService, code: &str) -> i64 {
     [(2026, 8), (2026, 11), (2026, 12)]
@@ -161,19 +207,52 @@ fn default_view_shows_the_department_summary(cx: &mut TestAppContext) {
         let table = service
             .pay_report(filter, ReportDimension::Department, None)
             .expect("服务层能出这张表");
-        (table.rows.len() - 1, table.title.clone())
+        (table.rows.len() - 1, table.caption.clone())
     });
     let rows = state(&page, cx, |page, _| page.row_count());
     assert_eq!(rows, expected.0, "数据行数应等于服务层结果的行数 − 1");
 
-    // 说明行的文字 = 服务层给的标题
-    let title = state(&page, cx, |page, _| {
-        page.table().expect("应有结果表").title.clone()
+    // 结果行的短标题来自服务层（"汇总（2026-08 至 2026-12，按部门）"）
+    let caption = state(&page, cx, |page, _| {
+        page.table().expect("应有结果表").caption.clone()
     });
-    assert_eq!(title, expected.1, "说明行的标题应是服务层给的");
+    assert_eq!(caption, expected.1, "结果行的短标题应是服务层给的");
+    assert!(
+        caption.starts_with("汇总（2026-08 至 2026-12，按部门）"),
+        "短标题应带期间和维度：{caption}"
+    );
+
+    // 期间里有编辑中的月份（示例库的 2026-12）：结果行带标签；"只看已封账"和"口径说明"也在这一行
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pay-report-open-months").is_some(),
+            "有编辑中的月份时应画出标签"
+        );
+        assert!(
+            window.try_find("pay-report-closed-only").is_some(),
+            "'只看已封账的月份'应在结果行"
+        );
+        assert!(
+            window.try_find("pay-report-notes").is_some(),
+            "'口径说明'按钮应画出来"
+        );
+        assert!(
+            window.try_find("pay-report-note").is_some(),
+            "缺月份的说明应画出来"
+        );
+    })
+    .expect("读界面");
+    let missing = state(&page, cx, |page, _| page.missing_months_text());
+    assert_eq!(
+        missing.as_deref(),
+        Some("2026-09、2026-10 没有工资表，表里画“—”。"),
+        "示例库 9、10 月没有工资表"
+    );
 
     // 导出按钮可用（有结果）
-    cx.update_window(window, |_, window, _| {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
         let button = window.find("pay-report-export");
         assert!(button.disabled() != Some(true), "有结果时导出按钮应可用");
     })
@@ -471,6 +550,192 @@ fn export_writes_the_file(cx: &mut TestAppContext) {
         assert!(!page.read(cx).busy(), "导出完成后不该还在忙");
     });
     assert!(target.exists(), "导出的文件应存在：{}", target.display());
+}
+
+/// 点表头排序（评审：逐人表三十多行原来不能排）：点"应发工资"表头一次从大到小、
+/// 再点一次从小到大、第三次回到默认顺序；合计行始终在最后；行序和领域层的 `sort_rows` 一致。
+#[gpui_kit::test]
+fn clicking_a_header_sorts_the_rows_and_keeps_the_total_last(cx: &mut TestAppContext) {
+    let (window, shell, page) = open_report(cx);
+    let service = cx.update(|cx| shell.read(cx).service().clone());
+    act(window, &page, cx, |page, window, cx| {
+        page.pick_dimension("employee", window, cx)
+    });
+
+    // 期望值：服务层的结果按领域层的排序规则排
+    let (default_order, descending, ascending) = state(&page, cx, |page, _| {
+        let table = service
+            .pay_report(page.filter(), ReportDimension::Employee, None)
+            .expect("服务层能出这张表");
+        let ix = table
+            .columns
+            .iter()
+            .position(|column| column.key == col::GROSS)
+            .expect("应有应发工资列");
+        let default_order = labels_of(&table);
+        let mut sorted = table.clone();
+        sort_rows(&mut sorted, ix, true);
+        let descending = labels_of(&sorted);
+        sort_rows(&mut sorted, ix, false);
+        let ascending = labels_of(&sorted);
+        (default_order, descending, ascending)
+    });
+    assert!(default_order.len() > 3, "逐人表应有不少行");
+    assert!(
+        default_order.last().is_some_and(|label| label == "合计"),
+        "合计行在最后"
+    );
+    assert_ne!(descending, default_order, "按应发工资排序应改变行序");
+
+    let shown = state(&page, cx, |page, cx| page.displayed_labels(cx));
+    assert_eq!(shown, default_order, "默认按工号排");
+
+    click_sort_icon(window, &page, cx, col::GROSS);
+    let shown = state(&page, cx, |page, cx| page.displayed_labels(cx));
+    assert_eq!(shown, descending, "点一次排序图标应按应发工资从大到小");
+
+    click_sort_icon(window, &page, cx, col::GROSS);
+    let shown = state(&page, cx, |page, cx| page.displayed_labels(cx));
+    assert_eq!(shown, ascending, "再点一次应从小到大");
+
+    click_sort_icon(window, &page, cx, col::GROSS);
+    let shown = state(&page, cx, |page, cx| page.displayed_labels(cx));
+    assert_eq!(shown, default_order, "第三次应回到默认顺序");
+}
+
+/// 按列编码读画出来的表头文字。
+fn header_of(
+    window: AnyWindowHandle,
+    page: &Entity<PayReportPage>,
+    cx: &mut TestAppContext,
+    key: &str,
+) -> String {
+    let ix = column_ix(page, cx, key);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find_all_by_role(Role::ColumnHeader)
+            .get(ix)
+            .and_then(|header| header.label())
+            .map(|label| label.to_string())
+            .unwrap_or_default()
+    })
+    .expect("读界面")
+}
+
+/// 逐人表的第三列是"计发月数"（评审：原来每人恒为 1 的"人数"没有信息量），合计是人月数；
+/// 按部门汇总时这一列仍是"人数"。
+#[gpui_kit::test]
+fn employee_rows_show_paid_months_instead_of_headcount(cx: &mut TestAppContext) {
+    let (window, _shell, page) = open_report(cx);
+    assert_eq!(
+        header_of(window, &page, cx, col::HEADCOUNT),
+        "人数",
+        "按部门时是人数"
+    );
+
+    act(window, &page, cx, |page, window, cx| {
+        page.pick_dimension("employee", window, cx)
+    });
+    assert_eq!(
+        header_of(window, &page, cx, col::HEADCOUNT),
+        "计发月数",
+        "逐人时是计发月数"
+    );
+
+    let (rows, months) = state(&page, cx, |page, cx| {
+        let months = match total_cell(page, col::HEADCOUNT, cx) {
+            ReportCell::Count(count) => count,
+            other => panic!("计发月数的合计应是人数格：{other:?}"),
+        };
+        (page.row_count(), months)
+    });
+    assert!(
+        months > rows as u32,
+        "合计行是人月数（{months}），示例库有三个工资月份，应大于人数 {rows}"
+    );
+}
+
+/// 分月表里没有工资表的月份（示例库的 2026-09、2026-10）：格是空的（表格里画成"—"，
+/// 规则的单元测试在页面文件里），不是 0；有工资表的月份是金额。
+#[gpui_kit::test]
+fn months_without_payroll_are_blank_not_zero(cx: &mut TestAppContext) {
+    let (window, _shell, page) = open_report(cx);
+    act(window, &page, cx, |page, window, cx| {
+        page.pick_mode("monthly", window, cx)
+    });
+
+    let (missing, blank_rows, filled_rows) = state(&page, cx, |page, _| {
+        let table = page.table().expect("应有结果表");
+        let column = |label: &str| {
+            table
+                .columns
+                .iter()
+                .position(|column| column.label == label)
+                .unwrap_or_else(|| panic!("应有 {label} 列"))
+        };
+        let (absent, present) = (column("2026-09"), column("2026-08"));
+        let data_rows = table.rows.iter().filter(|row| !row.is_total);
+        let blank_rows = data_rows
+            .clone()
+            .filter(|row| row.cells[absent] == ReportCell::Text(String::new()))
+            .count();
+        // 有工资表的月份：指标默认是人数，格是人数；换成金额也是同一个道理（不是空文字）
+        let filled_rows = data_rows
+            .filter(|row| !matches!(row.cells[present], ReportCell::Text(_)))
+            .count();
+        (table.months_without_facts.clone(), blank_rows, filled_rows)
+    });
+    assert_eq!(missing.len(), 2, "缺的月份是 9、10 月：{missing:?}");
+    assert_eq!(
+        blank_rows, filled_rows,
+        "每个数据行在缺的月份都是空格、在 8 月有数"
+    );
+    assert!(blank_rows > 0);
+}
+
+/// "口径说明"按钮：打开对话框，内容是各个口径的大白话解释；"关闭"能关掉，关闭按钮在窗口之内。
+#[gpui_kit::test]
+fn the_notes_button_opens_the_definitions_dialog(cx: &mut TestAppContext) {
+    let (window, _shell, _page) = open_report(cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pay-report-notes", cx);
+    });
+    cx.executor().run_until_parked();
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let body = window.find("pay-report-notes-body");
+        let text = body
+            .label()
+            .map(|label| label.to_string())
+            .unwrap_or_default();
+        for wanted in [
+            "费用合计：应发工资 + 社保公积金（单位）。",
+            "计发月数",
+            "不是 0",
+        ] {
+            assert!(text.contains(wanted), "口径说明里应有「{wanted}」");
+        }
+        let close = window.find("pay-report-notes-close").bounds();
+        assert!(
+            f32::from(close.bottom()) <= f32::from(window.bounds().size.height),
+            "关闭按钮应在窗口之内"
+        );
+        assert!(
+            f32::from(body.bounds().bottom()) <= f32::from(close.top()) + 1.,
+            "内容区不应压到关闭按钮"
+        );
+        window.click("pay-report-notes-close", cx);
+    });
+    cx.executor().run_until_parked();
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pay-report-notes-body").is_none(),
+            "点关闭后对话框应消失"
+        );
+    });
 }
 
 /// 空库：一个工资月份都没有时给引导，不画表格。

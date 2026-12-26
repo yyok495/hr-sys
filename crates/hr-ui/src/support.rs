@@ -272,6 +272,12 @@ pub fn text_field(
 /// 对话框的标题、底部按钮和上下边距合起来大约占这么多；表单内容区的最大高度按它从窗口高度里扣。
 const DIALOG_CHROME_HEIGHT: f32 = 180.;
 
+/// 对话框内容区的高度上限（窗口高度扣掉标题、底部按钮和边距）。自己拼的说明性对话框
+/// （内容可能比窗口高）用它限高滚动；[`form_dialog`] 内部也是这么算的。
+pub fn dialog_body_max_height(window: &Window) -> Pixels {
+    window.bounds().size.height - px(DIALOG_CHROME_HEIGHT)
+}
+
 /// 带表单的对话框：标题、内容（一个视图实体）、右下角"取消"和一个确认按钮。
 ///
 /// 点确认不会自动关对话框：保存成不成功由调用方决定，有问题时留在对话框里就地提示，
@@ -302,7 +308,7 @@ pub fn form_dialog<F: Render>(
             }
         });
         // 给对话框的标题、底部按钮和上下的边距留出的高度
-        let body_max_height = window.bounds().size.height - px(DIALOG_CHROME_HEIGHT);
+        let body_max_height = dialog_body_max_height(window);
         dialog
             .title(title.clone())
             .w(width)

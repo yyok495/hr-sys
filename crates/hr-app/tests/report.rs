@@ -539,11 +539,7 @@ fn export_report_writes_an_excel_that_reads_back() {
     let mut workbook = open_workbook_auto(&path).expect("打开导出的工作簿");
     let names = workbook.sheet_names().to_vec();
     assert_eq!(names.len(), 1, "一个工作表");
-    let expected_sheet: String = table.title.chars().take(31).collect();
-    assert_eq!(
-        names[0], expected_sheet,
-        "工作表名 = 报表标题（截到 31 字）"
-    );
+    assert_eq!(names[0], "工资及社保汇总_部门", "工作表名是短名，不截标题");
     let range = workbook.worksheet_range(&names[0]).expect("读到工作表");
     assert_eq!(
         range.get((0usize, 0usize)).map(Data::to_string),
@@ -558,11 +554,17 @@ fn export_report_writes_an_excel_that_reads_back() {
             column.label
         );
     }
-    // 合计行在最后，行数 = 数据行 + 合计 + 标题 + 表头
+    // 合计行在最后，行数 = 数据行 + 合计 + 标题 + 表头；之后空一行、一行脚注
+    // （示例里 2026-12 还在编辑，标题带着"含编辑中的月份"）
     assert_eq!(
         range.height() as usize,
-        table.rows.len() + 2,
-        "标题、表头之外应有一行数据"
+        table.rows.len() + 4,
+        "标题、表头之外应有数据行、合计行和一行脚注"
+    );
+    assert_eq!(
+        range.get((table.rows.len() + 3, 0)).map(Data::to_string),
+        Some("注：含编辑中的月份，这些月份的数字还会变。".to_string()),
+        "表下的脚注说明编辑中的月份"
     );
     // 导出记了一条操作日志（不含金额、不含路径）
     let logged = service
@@ -576,6 +578,96 @@ fn export_report_writes_an_excel_that_reads_back() {
                 && !entry.summary.contains("分")
         });
     assert!(logged, "导出应记操作日志");
+}
+
+/// 表下的脚注：给了区间时没有工资表的月份逐个点名；逐人表解释"计发月数"。
+/// （表头的自动筛选读取库读不到，没在这里断言。）
+#[test]
+fn export_report_names_the_months_without_payroll_in_a_footnote() {
+    let (service, dir) = open_sample("export_notes");
+    let filter = ReportFilter {
+        from: Some(year_month((2026, 8))),
+        to: Some(year_month((2026, 12))),
+        ..ReportFilter::default()
+    };
+    let by_dept = service
+        .pay_report(filter.clone(), ReportDimension::Department, None)
+        .expect("按部门汇总");
+    assert_eq!(
+        by_dept.months_without_facts,
+        vec![year_month((2026, 9)), year_month((2026, 10))],
+        "示例库 9、10 月没有工资表"
+    );
+    let path = dir.path().join("按部门");
+    service.export_report(&by_dept, &path).expect("导出");
+    let mut workbook = open_workbook_auto(path.with_extension("xlsx")).expect("打开导出的工作簿");
+    assert_eq!(
+        workbook.sheet_names()[0],
+        "工资及社保汇总_部门",
+        "汇总表的工作表名"
+    );
+    let name = workbook.sheet_names()[0].to_string();
+    let range = workbook.worksheet_range(&name).expect("读到工作表");
+    let footnote = |row: usize| range.get((row, 0)).map(Data::to_string);
+    assert_eq!(
+        footnote(by_dept.rows.len() + 3),
+        Some("注：含编辑中的月份，这些月份的数字还会变。".to_string())
+    );
+    assert_eq!(
+        footnote(by_dept.rows.len() + 4),
+        Some("注：2026-09、2026-10 没有工资表，表里留空。".to_string())
+    );
+
+    let by_person = service
+        .pay_report(filter, ReportDimension::Employee, None)
+        .expect("逐人汇总");
+    let count = by_person
+        .columns
+        .iter()
+        .position(|column| column.key == "headcount")
+        .expect("有计发月数列");
+    assert_eq!(by_person.columns[count].label, "计发月数");
+    let path = dir.path().join("逐人");
+    service.export_report(&by_person, &path).expect("导出");
+    let mut workbook = open_workbook_auto(path.with_extension("xlsx")).expect("打开导出的工作簿");
+    assert_eq!(
+        workbook.sheet_names()[0],
+        "工资及社保汇总_姓名",
+        "逐人表的工作表名带维度"
+    );
+    let name = workbook.sheet_names()[0].to_string();
+    let range = workbook.worksheet_range(&name).expect("读到工作表");
+    assert_eq!(
+        range
+            .get((by_person.rows.len() + 5, 0))
+            .map(Data::to_string),
+        Some(
+            "注：“计发月数”是这个人在期间内计发工资的月份数；合计行是各月计发人数之和（人月数）。"
+                .to_string()
+        ),
+        "逐人表的第三条脚注解释计发月数"
+    );
+
+    // 分月表：有“合计”列，工作表名的前半是“分月”
+    let monthly = service
+        .pay_report(
+            ReportFilter {
+                from: Some(year_month((2026, 8))),
+                to: Some(year_month((2026, 12))),
+                ..ReportFilter::default()
+            },
+            ReportDimension::Department,
+            Some(ReportMeasure::Gross),
+        )
+        .expect("分月");
+    let path = dir.path().join("分月");
+    service.export_report(&monthly, &path).expect("导出");
+    let workbook = open_workbook_auto(path.with_extension("xlsx")).expect("打开导出的工作簿");
+    assert_eq!(
+        workbook.sheet_names()[0],
+        "工资及社保分月_部门",
+        "分月表的工作表名"
+    );
 }
 
 #[test]

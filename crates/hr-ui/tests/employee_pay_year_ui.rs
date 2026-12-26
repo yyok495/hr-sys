@@ -254,6 +254,76 @@ fn clicking_a_row_shows_that_month(cx: &mut TestAppContext) {
     });
 }
 
+/// 社保明细是一张小表（险种 | 缴费基数 | 个人 | 单位）：每个险种的个人、单位两格和事实一致，
+/// 末行的"合计"等于各险种算得出来的加起来（评审：原来每个险种占三行，五个险种要滚很久才看完）。
+#[gpui_kit::test]
+fn the_social_table_adds_up_to_its_total_row(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(PREFIX, cx);
+    let id = cx.update(|cx| employee_named(&shell, cx, "张三丰"));
+    let page = cx.update(|cx| employees_page(&shell, cx));
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        page.update(cx, |page, cx| page.open(id, DetailTab::Pay, cx));
+    });
+    // 内容比可视区高：先滚进来（AGENTS 第 10 节）
+    scroll_body(window, cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let pane = pay_year_pane(&page, cx);
+        let (selected, fact) = {
+            let pane = pane.read(cx);
+            let selected = pane.selected_month().expect("默认选中一个月");
+            let fact = pane
+                .facts()
+                .iter()
+                .find(|fact| fact.month == selected)
+                .expect("选中的月份有事实")
+                .clone();
+            (selected, fact)
+        };
+        assert!(
+            !fact.social.is_empty(),
+            "张三丰 {} 应有参保事实",
+            selected.display()
+        );
+        let shown = |window: &mut Window, cell: &str| -> String {
+            label_within(window, "employee-pay-social", cell.to_string())
+        };
+        let mut person_total = 0;
+        let mut unit_total = 0;
+        for (ix, social) in fact.social.iter().enumerate() {
+            let person = social
+                .person_cents
+                .map_or_else(|| "—".to_string(), format_cents);
+            let unit = social
+                .unit_cents
+                .map_or_else(|| "—".to_string(), format_cents);
+            assert_eq!(
+                shown(window, &format!("employee-pay-social-{ix}-person")),
+                person,
+                "第 {ix} 个险种的个人一格"
+            );
+            assert_eq!(
+                shown(window, &format!("employee-pay-social-{ix}-unit")),
+                unit,
+                "第 {ix} 个险种的单位一格"
+            );
+            person_total += social.person_cents.unwrap_or(0);
+            unit_total += social.unit_cents.unwrap_or(0);
+        }
+        assert_eq!(
+            shown(window, "employee-pay-social-total-person"),
+            format_cents(person_total),
+            "合计行的个人 = 各险种相加"
+        );
+        assert_eq!(
+            shown(window, "employee-pay-social-total-unit"),
+            format_cents(unit_total),
+            "合计行的单位 = 各险种相加"
+        );
+    });
+}
+
 /// 换到不计发的人（魏二十五，借调）：标题写"不计发"、合计是 0、
 /// 三个月的事实都没有工资数（金额格画"—"的画法在 `pay_year.rs` 的单元测试里核对）。
 #[gpui_kit::test]

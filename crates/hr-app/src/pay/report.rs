@@ -24,7 +24,7 @@ use hr_domain::pay_model::{
 };
 use hr_domain::report::{
     MonthFacts, PersonStatRow, ReportCell, ReportDimension, ReportFilter, ReportMeasure,
-    ReportTable, SocialFact, by_month, summarize,
+    ReportTable, SocialFact, by_month, col, order_rows_by_department, summarize,
 };
 use hr_domain::roster::RosterContext as _;
 use hr_storage::repo;
@@ -235,10 +235,20 @@ impl HrService {
                 .ok_or_else(|| AppError::message("还没有工资数据，不能生成报表"))?,
         };
         let facts = self.pay_facts(from, to)?;
-        let table = match measure {
+        let mut table = match measure {
             Some(measure) => by_month(&facts, dimension, measure, &filter)?,
             None => summarize(&facts, dimension, &filter)?,
         };
+        // 部门维度的行按组织树的先后排（重排的算法在领域层，树里的顺序只有这里知道）；
+        // 读不到部门清单时保持按名称的顺序
+        if dimension == ReportDimension::Department {
+            let order: Vec<DepartmentId> = self
+                .department_options()
+                .into_iter()
+                .map(|option| option.id)
+                .collect();
+            order_rows_by_department(&mut table, &order);
+        }
         Ok(table)
     }
 
@@ -511,9 +521,8 @@ fn write_report_workbook(table: &ReportTable, path: &Path) -> Result<(), AppErro
     let formats = ReportFormats::new();
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
-    // 工作表名最长 31 个字符；标题里没有 Excel 禁止的字符（全角括号、逗号都合法）
-    let name: String = table.title.chars().take(31).collect();
-    sheet.set_name(&name).map_err(xlsx_error)?;
+    // 工作表名最长 31 个字符，完整标题放不下；取“模式 + 首列表头”的短名，完整标题仍在第 1 行
+    sheet.set_name(sheet_name(table)).map_err(xlsx_error)?;
     sheet
         .merge_range(0, 0, 0, last_col, &table.title, &formats.title)
         .map_err(xlsx_error)?;
@@ -594,11 +603,78 @@ fn write_report_workbook(table: &ReportTable, path: &Path) -> Result<(), AppErro
             }
         }
     }
+    // 表头行加自动筛选：拿到表的人要先按金额筛、排序。合计行不放进筛选范围，
+    // 免得在 Excel 里排序时被卷进数据行中间
+    let data_rows = table.rows.iter().filter(|row| !row.is_total).count();
+    if data_rows > 0 {
+        sheet
+            .autofilter(1, 0, (data_rows + 1) as u32, last_col)
+            .map_err(xlsx_error)?;
+    }
+    // 表下的脚注：编辑中的月份、没有工资表的月份、逐人表的"计发月数"
+    let notes = report_notes(table);
+    if !notes.is_empty() {
+        // 数据之后空一行再写
+        for (offset, note) in notes.iter().enumerate() {
+            sheet
+                .write_string((table.rows.len() + 3 + offset) as u32, 0, note)
+                .map_err(xlsx_error)?;
+        }
+    }
     sheet.set_freeze_panes(2, 0).map_err(xlsx_error)?;
     workbook.save(path).map_err(|err| {
         AppError::message(format!("保存导出文件失败（{}）：{err}", path.display()))
     })?;
     Ok(())
+}
+
+/// 工作表名。Excel 限 31 个字符，完整标题截到第 31 个字正好停在半截话上
+/// （“工资及社保汇总（2026-08 至 2026-12，按部门，含”），所以取“模式 + 首列表头”的短名：
+/// “工资及社保汇总_部门”“工资及社保分月_姓名”。首列表头是维度名，没有 Excel 禁止的字符。
+fn sheet_name(table: &ReportTable) -> String {
+    // 分月表有“合计”列（各月之后），汇总表只有合计行、没有这一列
+    let mode = if table
+        .columns
+        .iter()
+        .any(|column| column.key == hr_domain::report::col::TOTAL)
+    {
+        "分月"
+    } else {
+        "汇总"
+    };
+    let first = table
+        .columns
+        .first()
+        .map(|column| column.label.as_str())
+        .unwrap_or("报表");
+    format!("工资及社保{mode}_{first}")
+}
+
+/// 表下的脚注，各一句：有编辑中的月份、有整月没有工资表、逐人表的"计发月数"；都没有时是空的。
+fn report_notes(table: &ReportTable) -> Vec<String> {
+    let mut notes = Vec::new();
+    if table.title.contains("含编辑中的月份") {
+        notes.push("注：含编辑中的月份，这些月份的数字还会变。".to_string());
+    }
+    if !table.months_without_facts.is_empty() {
+        let months: Vec<String> = table
+            .months_without_facts
+            .iter()
+            .map(|month| month.display())
+            .collect();
+        notes.push(format!("注：{} 没有工资表，表里留空。", months.join("、")));
+    }
+    if table
+        .columns
+        .iter()
+        .any(|column| column.key == col::HEADCOUNT && column.label == "计发月数")
+    {
+        notes.push(
+            "注：“计发月数”是这个人在期间内计发工资的月份数；合计行是各月计发人数之和（人月数）。"
+                .to_string(),
+        );
+    }
+    notes
 }
 
 /// 文字的显示宽度：汉字和全角标点按 2、其余按 1（列宽估算法同名册导出）。
