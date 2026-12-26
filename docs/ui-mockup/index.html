@@ -1,0 +1,993 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HR_SYS 界面样稿（第 1 期）</title>
+<!--
+  HR_SYS 第 1 期界面样稿：用于确认布局、风格、配色。
+  风格按使用者 2026-12-18 提供的参考截图重做：蓝灰底 + 薄荷绿强调色、圆角卡片、带应用名的标题栏、面包屑、"小标题 + 大标题"的页头。
+  深色模式的颜色取自参考截图的实测值；浅色模式沿用同一色系，但把对比度提高到适合阅读表格的程度
+  （参考图的浅色面色偏灰，实测约为 #E1E3E5 / #E4E6E8，卡片与底色几乎分不开）。
+  示例数据均为编造。本文件不依赖任何外部资源，双击即可打开。
+-->
+<style>
+  :root {
+    --font: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    --mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Courier New", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    font-family: var(--font); font-size: 14px; color: #e5e9ef;
+    background:
+      radial-gradient(1100px 620px at 12% -4%, #17434a 0%, rgba(23, 67, 74, 0) 62%),
+      radial-gradient(900px 620px at 104% 104%, #33235c 0%, rgba(51, 35, 92, 0) 62%),
+      #12161d;
+  }
+
+  /* ---------- 样稿工具条（不属于应用界面） ---------- */
+  .mockbar {
+    position: sticky; top: 0; z-index: 20; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 24px;
+    padding: 10px 24px; background: rgba(15, 19, 26, .94); color: #c9d1dc; font-size: 13px; backdrop-filter: blur(6px);
+  }
+  .mb-title { display: flex; align-items: baseline; gap: 10px; }
+  .mb-title strong { font-size: 14px; color: #fff; }
+  .mb-title span { color: #8a96a8; }
+  .mb-group { display: flex; align-items: center; gap: 8px; }
+  .mb-label { color: #8a96a8; }
+  .seg { display: inline-flex; padding: 2px; background: #232d3d; border-radius: 8px; }
+  .seg button {
+    height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: #c0c9d6;
+    font: inherit; cursor: pointer; white-space: nowrap;
+  }
+  .seg button.active { background: #87d2c2; color: #0f1f2a; font-weight: 600; }
+  .mb-note { margin-left: auto; color: #8a96a8; }
+
+  .desk { padding: 24px 24px 32px; overflow: auto; }
+
+  /* ---------- 应用窗口 ---------- */
+  .window {
+    width: 1366px; height: 768px; margin: 0 auto; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--fg); border-radius: 12px; overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, .09); box-shadow: 0 30px 80px rgba(0, 0, 0, .45), 0 2px 8px rgba(0, 0, 0, .25);
+  }
+  /* 深色：以下面色取自参考截图实测值（窗口底 #1B212D、侧栏 #1F2735、卡片 #232D3D、输入框 #232F40、强调色 #87D2C2） */
+  .window[data-mode="dark"] {
+    --bg: #1b212d; --sidebar: #1f2735; --card: #232d3d; --card-2: #2c3546; --field: #232f40; --field-2: #1f2735;
+    --hover: rgba(255, 255, 255, .045); --zebra: rgba(255, 255, 255, .022);
+    --border: rgba(255, 255, 255, .07); --border-2: rgba(255, 255, 255, .13);
+    --fg: #eef2f7; --fg-2: #c0c9d6; --fg-3: #8a96a8;
+    --accent: #87d2c2; --accent-hover: #9adcdc; --accent-fg: #0f1f2a; --accent-text: #a9e6da;
+    --accent-soft: rgba(135, 210, 194, .14); --accent-border: rgba(135, 210, 194, .42); --accent-bar: #2e9c8c;
+    --danger-fill: #e7847c; --danger-fill-fg: #1b1420; --danger-text: #f3a79f; --danger-soft: #2d2a34; --danger-border: rgba(231, 132, 124, .32);
+    --warn-text: #f5b86e; --warn-soft: rgba(245, 184, 110, .10); --warn-border: rgba(245, 184, 110, .30);
+    --success-text: #8cd9a5; --success-soft: rgba(140, 217, 165, .12);
+    --info-text: #93bef7; --info-soft: rgba(147, 190, 247, .12);
+    --sel: rgba(135, 210, 194, .13); --sel-border: #87d2c2; --scroll-thumb: #3b4658;
+  }
+  /* 浅色：同一色系，强调色取参考截图实测的深青绿 #307C6F */
+  .window[data-mode="light"] {
+    --bg: #edf0f4; --sidebar: #f4f6f9; --card: #ffffff; --card-2: #f3f5f9; --field: #f4f6f9; --field-2: #f3f5f9;
+    --hover: rgba(28, 36, 48, .05); --zebra: #f8fafc;
+    --border: #e1e6ed; --border-2: #cbd4df;
+    --fg: #1c2430; --fg-2: #4a5567; --fg-3: #7b8798;
+    --accent: #307c6f; --accent-hover: #2a6d61; --accent-fg: #ffffff; --accent-text: #286c5f;
+    --accent-soft: #dcf0ea; --accent-border: #aeddd2; --accent-bar: #ffffff;
+    --danger-fill: #b14b47; --danger-fill-fg: #ffffff; --danger-text: #b14b47; --danger-soft: #fbedeb; --danger-border: #ebc9c6;
+    --warn-text: #a8620b; --warn-soft: #fdf3e2; --warn-border: #f0d9b0;
+    --success-text: #1e7f46; --success-soft: #e6f5eb;
+    --info-text: #2563a8; --info-soft: #e8f1fb;
+    --sel: #dcf0ea; --sel-border: #307c6f; --scroll-thumb: #c2cad5;
+  }
+
+  .ic { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .window ::-webkit-scrollbar { width: 10px; height: 10px; }
+  .window ::-webkit-scrollbar-track { background: transparent; }
+  .window ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 5px; border: 3px solid transparent; background-clip: content-box; }
+
+  /* ---------- 标题栏 ---------- */
+  .titlebar { height: 40px; flex: none; display: flex; align-items: center; gap: 8px; padding-left: 14px; background: var(--bg); }
+  .titlebar .app-ic { width: 16px; height: 16px; color: var(--accent-text); }
+  .titlebar .app-name { font-size: 13px; font-weight: 700; }
+  .titlebar .app-sub { font-size: 12px; color: var(--fg-3); }
+  .titlebar .right { margin-left: auto; display: flex; align-items: center; }
+  .winctl { display: flex; margin-left: 6px; }
+  .winctl span { width: 46px; height: 40px; display: grid; place-items: center; color: var(--fg-2); font-size: 12px; }
+
+  /* ---------- 主体 ---------- */
+  .shell { flex: 1; display: flex; min-height: 0; }
+  .sidebar {
+    width: 232px; flex: none; display: flex; flex-direction: column; background: var(--sidebar);
+    border-right: 1px solid var(--border); overflow: hidden;
+  }
+  .brand { flex: none; display: flex; align-items: center; gap: 10px; padding: 16px 14px 10px; }
+  .brand-logo { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 9px; background: var(--accent-soft); color: var(--accent-text); }
+  .brand-logo .ic { width: 18px; height: 18px; }
+  .brand-txt { flex: 1; min-width: 0; white-space: nowrap; }
+  .brand-name { font-size: 17px; line-height: 20px; font-weight: 700; }
+  .brand-sub { margin-top: 2px; font-size: 10px; letter-spacing: .12em; color: var(--fg-3); }
+  .collapse-btn {
+    width: 28px; height: 28px; flex: none; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 7px;
+    background: transparent; color: var(--fg-3); cursor: pointer;
+  }
+  .collapse-btn:hover { background: var(--hover); color: var(--fg); }
+  .nav { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 4px 10px 12px; }
+  .nav-group { display: flex; align-items: center; height: 22px; margin-top: 6px; padding: 0 8px; font-size: 12px; color: var(--fg-3); white-space: nowrap; }
+  .nav-item {
+    position: relative; display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px; border-radius: 8px;
+    color: var(--fg-2); font-size: 13px; cursor: pointer; user-select: none; white-space: nowrap;
+  }
+  .nav-item .ic { width: 16px; height: 16px; color: var(--fg-3); }
+  .nav-item:hover { background: var(--hover); color: var(--fg); }
+  .nav-item.active { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+  .nav-item.active .ic { color: var(--accent-fg); }
+  .nav-item.active::before { content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px; border-radius: 2px; background: var(--accent-bar); }
+  .nav-tag { margin-left: auto; padding: 1px 6px; border-radius: 5px; background: var(--hover); font-size: 10px; color: var(--fg-3); }
+  .nav-badge {
+    margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger-soft);
+    color: var(--danger-text); font-size: 11px; line-height: 18px; text-align: center; font-weight: 600;
+  }
+  .nav-item.active .nav-badge { background: rgba(0, 0, 0, .12); color: var(--accent-fg); }
+  /* 侧栏折叠：只留图标 */
+  .window.collapsed .sidebar { width: 64px; }
+  .window.collapsed .brand { flex-direction: column; gap: 8px; padding: 14px 0 8px; }
+  .window.collapsed .brand-txt, .window.collapsed .nav-item .lbl, .window.collapsed .nav-tag, .window.collapsed .nav-badge, .window.collapsed .nav-group { display: none; }
+  .window.collapsed .nav { padding: 6px; }
+  .window.collapsed .nav-item { justify-content: center; padding: 0; height: 34px; }
+  .window.collapsed .nav-item .ic { width: 18px; height: 18px; }
+
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  /* 面包屑栏：左边是当前位置，右边是全局搜索、提醒、操作人 */
+  .headerbar { height: 52px; flex: none; display: flex; align-items: center; gap: 14px; padding: 0 20px; border-bottom: 1px solid var(--border); }
+  .crumbs { display: flex; align-items: center; gap: 8px; font-size: 13px; white-space: nowrap; }
+  .crumbs .c1 { color: var(--fg-3); cursor: pointer; }
+  .crumbs .c1:hover { color: var(--fg); }
+  .crumbs .sep { color: var(--fg-3); }
+  .crumbs .c2 { color: var(--fg); font-weight: 600; }
+  .hsearch {
+    margin-left: auto; width: 260px; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+    border-radius: 8px; border: 1px solid var(--border); background: var(--field); color: var(--fg-3); font-size: 13px; cursor: text;
+  }
+  .hsearch .ph { flex: 1; }
+  .kbd { padding: 1px 6px; border: 1px solid var(--border-2); border-radius: 5px; font-family: var(--mono); font-size: 11px; color: var(--fg-3); }
+  .icon-btn {
+    position: relative; width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: 8px;
+    background: transparent; color: var(--fg-2); cursor: pointer;
+  }
+  .icon-btn:hover { background: var(--hover); color: var(--fg); }
+  .icon-btn .dot {
+    position: absolute; top: 3px; right: 2px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px;
+    background: var(--danger-fill); color: var(--danger-fill-fg); font-size: 10px; line-height: 15px; text-align: center; font-weight: 700;
+  }
+  .huser { display: flex; align-items: center; gap: 8px; margin-left: 6px; font-size: 13px; color: var(--fg-2); white-space: nowrap; }
+  .avatar { border-radius: 50%; display: grid; place-items: center; background: #f2c9a8; color: #5a3a22; font-weight: 700; flex: none; }
+  .avatar.sm { width: 28px; height: 28px; font-size: 12px; }
+  .avatar.lg { width: 44px; height: 44px; font-size: 18px; }
+
+  .tabbar { height: 34px; flex: none; display: flex; align-items: stretch; gap: 2px; padding: 0 14px; border-bottom: 1px solid var(--border); }
+  .tab { position: relative; display: flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--fg-3); font-size: 13px; cursor: pointer; user-select: none; white-space: nowrap; }
+  .tab:hover { color: var(--fg); }
+  .tab.active { color: var(--fg); font-weight: 600; }
+  .tab.active::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; border-radius: 1px; background: var(--accent-text); }
+  .tab .x { width: 16px; height: 16px; display: grid; place-items: center; border-radius: 4px; color: var(--fg-3); }
+  .tab .x:hover { background: var(--hover); color: var(--fg); }
+
+  .pages { flex: 1; min-height: 0; position: relative; }
+  .page { position: absolute; inset: 0; display: none; flex-direction: column; padding: 16px 20px 14px; overflow: hidden; }
+  .page.active { display: flex; }
+
+  .statusbar {
+    height: 26px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 20px;
+    background: var(--bg); border-top: 1px solid var(--border); color: var(--fg-3); font-size: 12px; white-space: nowrap;
+  }
+  .statusbar .sep { width: 1px; height: 12px; background: var(--border-2); }
+  .statusbar .right { margin-left: auto; display: flex; gap: 16px; }
+  .ok { color: var(--success-text); display: inline-flex; align-items: center; gap: 4px; }
+
+  /* ---------- 页头：小标题 + 大标题 + 说明 ---------- */
+  .page-head { flex: none; display: flex; align-items: flex-end; gap: 16px; padding-bottom: 14px; }
+  .eyebrow { font-size: 11px; line-height: 14px; letter-spacing: .14em; color: var(--accent-text); font-weight: 600; text-transform: uppercase; }
+  .ptitle { margin: 2px 0 0; font-size: 22px; line-height: 28px; font-weight: 700; }
+  .pdesc { margin-top: 4px; font-size: 13px; line-height: 18px; color: var(--fg-3); }
+  .pact { margin-left: auto; display: flex; align-items: center; gap: 8px; padding-bottom: 2px; }
+
+  /* ---------- 提示条（同参考图"正在录制"一条） ---------- */
+  .banner {
+    flex: none; display: flex; align-items: center; gap: 12px; min-height: 58px; padding: 10px 18px; margin-bottom: 12px;
+    border-radius: 12px; border: 1px solid transparent;
+  }
+  .banner .b-ic { width: 20px; height: 20px; flex: none; }
+  .banner .b-t { font-weight: 600; }
+  .banner .b-s { margin-top: 2px; font-size: 12px; color: var(--fg-3); }
+  .banner .b-r { margin-left: auto; font-family: var(--mono); font-size: 15px; letter-spacing: .02em; white-space: nowrap; }
+  .banner .b-a { margin-left: 14px; white-space: nowrap; }
+  .banner.danger { background: var(--danger-soft); border-color: var(--danger-border); }
+  .banner.danger .b-ic, .banner.danger .b-r { color: var(--danger-text); }
+  .banner.warn { background: var(--warn-soft); border-color: var(--warn-border); }
+  .banner.warn .b-ic, .banner.warn .b-r { color: var(--warn-text); }
+
+  /* ---------- 卡片与通用控件 ---------- */
+  .card { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-radius: 12px; border: 1px solid var(--border); background: var(--card); overflow: hidden; }
+  .card-head { flex: none; display: flex; align-items: center; gap: 10px; padding: 14px 18px 12px; flex-wrap: wrap; }
+  .card-title { font-size: 15px; font-weight: 700; white-space: nowrap; }
+  .card-sub { font-size: 12px; color: var(--fg-3); white-space: nowrap; }
+  .spacer { flex: 1; }
+  .muted { color: var(--fg-3); }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+
+  /* 输入框 / 下拉：说明文字在左上角、值在下方，同参考图的字段样式 */
+  .field {
+    position: relative; display: inline-flex; flex-direction: column; justify-content: center; height: 46px; padding: 0 34px 0 14px;
+    border-radius: 9px; border: 1px solid var(--border); background: var(--field); white-space: nowrap; cursor: pointer;
+  }
+  .field .f-label { font-size: 11px; line-height: 13px; color: var(--fg-3); }
+  .field .f-value { font-size: 13px; line-height: 18px; color: var(--fg); }
+  .field .f-chev { position: absolute; right: 12px; top: 50%; margin-top: -8px; color: var(--fg-3); }
+  .field.f-text { cursor: text; }
+  .field.f-text .f-value { color: var(--fg-3); }
+  .fmini { height: 38px; padding: 0 30px 0 12px; border-radius: 8px; }
+  .fmini .f-label { font-size: 10px; line-height: 11px; }
+  .fmini .f-value { font-size: 13px; line-height: 16px; }
+  .fmini .f-chev { right: 10px; }
+
+  .btn {
+    height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 14px; border-radius: 8px;
+    border: 1px solid var(--border-2); background: transparent; color: var(--fg); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn-primary { border-color: transparent; background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-ghost { border-color: transparent; color: var(--fg-2); }
+  .btn-ghost:hover { color: var(--fg); }
+  .btn-danger { border-color: var(--danger-border); color: var(--danger-text); }
+  .btn-danger:hover { background: var(--danger-soft); }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+  .btn-icon { width: 34px; padding: 0; }
+  .btn-icon.btn-sm { width: 28px; }
+  .link { color: var(--accent-text); cursor: pointer; font-weight: 500; white-space: nowrap; }
+
+  .tag { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 500; white-space: nowrap; vertical-align: middle; }
+  .tag-muted { background: var(--card-2); color: var(--fg-2); }
+  .tag-success { background: var(--success-soft); color: var(--success-text); }
+  .tag-warn { background: var(--warn-soft); color: var(--warn-text); }
+  .tag-danger { background: var(--danger-soft); color: var(--danger-text); }
+  .tag-accent { background: var(--accent-soft); color: var(--accent-text); }
+
+  /* ---------- 表格 ---------- */
+  .scroll { flex: 1; min-height: 0; overflow: auto; }
+  /* 列宽自动分配：colgroup 只作建议值，内容放不下时由浏览器加宽，避免出现横向滚动条 */
+  table.grid { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: auto; }
+  table.grid th {
+    position: sticky; top: 0; z-index: 1; height: 34px; padding: 0 12px; text-align: left; font-weight: 500; font-size: 12px;
+    color: var(--fg-3); background: var(--card); border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  table.grid td { height: 40px; padding: 0 12px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; line-height: 20px; }
+  table.grid tbody tr:last-child td { border-bottom: 0; }
+  table.grid tbody tr:nth-child(even) td { background: var(--zebra); }
+  table.grid tbody tr:hover td { background: var(--hover); }
+  table.grid tbody tr.selected td { background: var(--sel); }
+  table.grid tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--sel-border); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.grid th.num { text-align: right; }
+  .due { display: inline-flex; align-items: center; gap: 6px; }
+  .due-warn { color: var(--warn-text); font-weight: 600; }
+  .due-danger { color: var(--danger-text); font-weight: 600; }
+  .table-foot { flex: none; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 18px; border-top: 1px solid var(--border); color: var(--fg-3); font-size: 12px; }
+  .toolbar { flex: none; display: flex; align-items: center; gap: 10px; padding: 0 18px 12px; flex-wrap: wrap; }
+
+  /* ---------- 员工档案：左列表、右详情 ---------- */
+  .split { flex: 1; min-height: 0; display: flex; gap: 12px; }
+  .table-card { flex: 1; min-width: 0; }
+  .detail { width: 392px; flex: none; }
+  #page-employees[data-detail="page"] .table-card { display: none; }
+  #page-employees[data-detail="page"] .detail { width: auto; flex: 1; }
+  #page-employees[data-detail="page"] .back { display: inline-flex; }
+  .back { display: none; margin-left: -8px; }
+  .detail-head { flex: none; display: flex; align-items: center; gap: 12px; padding: 14px 16px 10px; flex-wrap: wrap; }
+  .who { flex: 1; min-width: 0; }
+  .who .name { display: flex; align-items: center; gap: 8px; font-size: 18px; line-height: 24px; font-weight: 700; white-space: nowrap; }
+  .who .meta { margin-top: 3px; font-size: 12px; line-height: 17px; color: var(--fg-3); white-space: nowrap; }
+  .dtabs { flex: none; display: flex; gap: 4px; padding: 0 9px; border-bottom: 1px solid var(--border); overflow: hidden; }
+  .dtab {
+    position: relative; height: 36px; display: inline-flex; align-items: center; padding: 0 7px; font-size: 13px; color: var(--fg-3);
+    cursor: pointer; white-space: nowrap; user-select: none;
+  }
+  .dtab:hover { color: var(--fg); }
+  .dtab.active { color: var(--fg); font-weight: 600; }
+  .dtab.active::after { content: ""; position: absolute; left: 6px; right: 6px; bottom: -1px; height: 2px; border-radius: 1px; background: var(--accent-text); }
+  .dbody { flex: 1; min-height: 0; overflow: auto; padding: 14px 16px; }
+  .dpane { display: none; }
+  .dpane.active { display: block; }
+  .callout { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 9px; margin-bottom: 12px; font-size: 13px; border: 1px solid transparent; }
+  .callout a { margin-left: auto; color: var(--accent-text); font-weight: 600; cursor: pointer; white-space: nowrap; }
+  .callout.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-text); }
+  .callout.info { background: var(--info-soft); border-color: var(--border); color: var(--info-text); }
+  .callout .cx { color: var(--fg); }
+  .sect { margin: 14px 0 8px; font-size: 12px; font-weight: 600; letter-spacing: .04em; color: var(--fg-3); }
+  .dsect > .sect:first-child { margin-top: 0; }
+  .dl { display: grid; grid-template-columns: 92px 1fr; row-gap: 9px; column-gap: 10px; align-items: baseline; font-size: 13px; }
+  .dl dt { color: var(--fg-3); }
+  .dl dd { margin: 0; }
+  .reveal { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; color: var(--accent-text); font-weight: 600; cursor: pointer; }
+  .derived { color: var(--fg-3); font-size: 12px; }
+  .dfoot { flex: none; display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); }
+  .timeline { position: relative; padding-left: 18px; }
+  .timeline::before { content: ""; position: absolute; left: 5px; top: 6px; bottom: 6px; width: 2px; background: var(--border-2); border-radius: 1px; }
+  .tl-item { position: relative; padding: 0 0 14px; }
+  .tl-item::before { content: ""; position: absolute; left: -17px; top: 5px; width: 8px; height: 8px; border-radius: 50%; background: var(--fg-3); }
+  .tl-item:first-child::before { background: var(--accent-text); }
+  .tl-item .t { font-size: 12px; color: var(--fg-3); font-family: var(--mono); }
+  .tl-item .h { font-weight: 600; margin: 1px 0 2px; }
+  .tl-item .d { color: var(--fg-2); font-size: 13px; }
+  .mini { width: 100%; border-collapse: separate; border-spacing: 0; }
+  .mini th { padding: 7px 10px; text-align: left; font-weight: 500; font-size: 12px; color: var(--fg-3); background: var(--field-2); border-bottom: 1px solid var(--border); white-space: nowrap; }
+  .mini th:first-child { border-radius: 8px 0 0 0; } .mini th:last-child { border-radius: 0 8px 0 0; }
+  .mini td { padding: 9px 10px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .mini tr:last-child td { border-bottom: 0; }
+  .note { color: var(--fg-3); font-size: 13px; line-height: 20px; margin: 10px 0 0; }
+  /* 整页模式下基本信息分三栏排布 */
+  #page-employees[data-detail="page"] .dpane.active[data-pane="basic"] { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 32px; align-items: start; }
+  #page-employees[data-detail="page"] .dpane[data-pane="basic"] .callout { grid-column: 1 / -1; }
+
+  /* ---------- 两栏页面（组织与岗位、数据字典） ---------- */
+  .twopane { flex: 1; min-height: 0; display: flex; gap: 12px; }
+  .side-card { width: 260px; flex: none; }
+  .searchbox {
+    display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--field); color: var(--fg-3); font-size: 13px; white-space: nowrap;
+  }
+  .searchbox.grow { flex: 1; min-width: 0; }
+  .list { padding: 6px 8px 10px; }
+  .group-row { display: flex; align-items: center; gap: 8px; height: 32px; margin: 6px 0 2px; padding: 0 10px; border-radius: 8px; background: var(--field-2); font-size: 12px; font-weight: 600; color: var(--fg-2); cursor: pointer; white-space: nowrap; }
+  .group-row .ic { width: 14px; height: 14px; color: var(--fg-3); }
+  .group-row .cnt { margin-left: auto; font-weight: 400; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+  .list-item { display: flex; align-items: center; gap: 8px; height: 32px; margin-top: 2px; padding: 0 10px; border-radius: 8px; color: var(--fg-2); font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .list-item:hover { background: var(--hover); color: var(--fg); }
+  .list-item.active { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+  .list-item .cnt { margin-left: auto; font-size: 12px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+  .list-item.active .cnt { color: var(--accent-fg); }
+  .list-item.l2 { padding-left: 30px; position: relative; }
+  .list-item.l2::before { content: ""; position: absolute; left: 16px; top: 50%; width: 6px; height: 1px; background: var(--border-2); }
+  .main-card { flex: 1; min-width: 0; }
+  .rowact { display: inline-flex; gap: 10px; }
+  .rowact .danger { color: var(--danger-text); }
+  .cardtabs { display: flex; gap: 4px; }
+  .cardtab { position: relative; height: 30px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 7px; color: var(--fg-3); font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .cardtab:hover { color: var(--fg); background: var(--hover); }
+  .cardtab.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+
+  /* ---------- 报表 / 提醒 / 导入 / 占位 ---------- */
+  .config { flex: none; padding: 18px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 16px; }
+  .config .row { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+  .stats { flex: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 12px; }
+  .stat { padding: 14px 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--card); display: flex; flex-direction: column; gap: 2px; }
+  .stat .k { color: var(--fg-3); font-size: 12px; }
+  .stat .v { font-size: 26px; line-height: 32px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .stat .s { color: var(--fg-3); font-size: 12px; }
+  .stat.danger .v { color: var(--danger-text); } .stat.warn .v { color: var(--warn-text); } .stat.info .v { color: var(--accent-text); }
+  .stepper { display: flex; align-items: center; padding: 16px 18px; }
+  .step { display: flex; align-items: center; gap: 8px; color: var(--fg-3); font-size: 13px; white-space: nowrap; }
+  .step .n { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; border: 1px solid var(--border-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .step.done { color: var(--fg-2); }
+  .step.done .n { background: var(--accent); border-color: transparent; color: var(--accent-fg); }
+  .step.active { color: var(--fg); font-weight: 600; }
+  .step.active .n { border-color: var(--accent-text); color: var(--accent-text); }
+  .step-line { flex: 1; min-width: 24px; height: 1px; margin: 0 12px; background: var(--border-2); }
+  .empty { flex: 1; display: grid; place-items: center; color: var(--fg-3); text-align: center; }
+  .empty .box { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .empty .box .ic { width: 28px; height: 28px; margin-bottom: 4px; }
+  .empty .box b { color: var(--fg-2); font-size: 15px; }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></symbol>
+  <symbol id="i-cols" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14L21 3"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+  <symbol id="i-org" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6M16 13H8M16 17H8"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+  <symbol id="i-report" viewBox="0 0 24 24"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9M13 17V5M8 17v-3"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24" stroke-width="2.6"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
+</svg>
+
+<div class="mockbar">
+  <div class="mb-title"><strong>HR_SYS 界面样稿</strong><span>第 1 期 · 1366 × 768 · 示例数据均为编造</span></div>
+  <div class="mb-group"><span class="mb-label">模式</span>
+    <div class="seg" id="seg-mode"><button data-v="dark" class="active">深色</button><button data-v="light">浅色</button></div>
+  </div>
+  <div class="mb-group"><span class="mb-label">员工详情</span>
+    <div class="seg" id="seg-detail"><button data-v="split" class="active">右侧分栏</button><button data-v="page">整页</button></div>
+  </div>
+  <div class="mb-note">左侧导航、详情页签、标题栏的太阳/月亮图标都可以点击</div>
+</div>
+
+<div class="desk">
+<div class="window" id="window" data-mode="dark">
+
+  <header class="titlebar">
+    <svg class="ic app-ic"><use href="#i-users"/></svg>
+    <span class="app-name">HR_SYS</span><span class="app-sub">人事管理系统</span>
+    <div class="right">
+      <button class="icon-btn" id="theme-toggle" title="切换深浅色"><svg class="ic"><use href="#i-sun" id="theme-ic"/></svg></button>
+      <div class="winctl"><span>—</span><span>☐</span><span>✕</span></div>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-logo"><svg class="ic"><use href="#i-users"/></svg></div>
+        <div class="brand-txt">
+          <div class="brand-name">HR_SYS</div>
+          <div class="brand-sub">示例公司</div>
+        </div>
+        <button class="collapse-btn" id="collapse-btn" title="折叠 / 展开侧栏"><svg class="ic"><use href="#i-panel"/></svg></button>
+      </div>
+      <div class="nav">
+        <div class="nav-group">人员信息</div>
+        <a class="nav-item" data-page="employees"><svg class="ic"><use href="#i-users"/></svg><span class="lbl">员工档案</span></a>
+        <a class="nav-item" data-page="org"><svg class="ic"><use href="#i-org"/></svg><span class="lbl">组织与岗位</span></a>
+        <a class="nav-item" data-page="employees" data-title="劳动合同" data-dtab="contract"><svg class="ic"><use href="#i-file"/></svg><span class="lbl">劳动合同</span></a>
+        <a class="nav-item" data-page="employees" data-title="状态变动" data-dtab="history"><svg class="ic"><use href="#i-history"/></svg><span class="lbl">状态变动</span></a>
+        <a class="nav-item" data-page="reminders"><svg class="ic"><use href="#i-clock"/></svg><span class="lbl">到期提醒</span><span class="nav-badge">3</span></a>
+        <div class="nav-group">工资<span class="nav-tag">第 2 期</span></div>
+        <div class="nav-group">社保<span class="nav-tag">第 2 期</span></div>
+        <div class="nav-group">报表</div>
+        <a class="nav-item" data-page="roster" data-title="在职人员名册"><svg class="ic"><use href="#i-report"/></svg><span class="lbl">在职人员名册</span></a>
+        <a class="nav-item" data-page="roster" data-title="离职人员花名册"><svg class="ic"><use href="#i-report"/></svg><span class="lbl">离职人员花名册</span></a>
+        <a class="nav-item" data-page="roster" data-title="内退人员花名册"><svg class="ic"><use href="#i-report"/></svg><span class="lbl">内退人员花名册</span></a>
+        <a class="nav-item" data-page="roster" data-title="未正式入职人员花名册"><svg class="ic"><use href="#i-report"/></svg><span class="lbl">未正式入职人员花名册</span></a>
+        <a class="nav-item" data-page="placeholder" data-title="我的视图"><svg class="ic"><use href="#i-filter"/></svg><span class="lbl">我的视图</span></a>
+        <div class="nav-group">系统管理</div>
+        <a class="nav-item" data-page="dictionary"><svg class="ic"><use href="#i-book"/></svg><span class="lbl">数据字典</span></a>
+        <a class="nav-item" data-page="placeholder" data-title="系统参数"><svg class="ic"><use href="#i-sliders"/></svg><span class="lbl">系统参数</span></a>
+        <a class="nav-item" data-page="importer"><svg class="ic"><use href="#i-up"/></svg><span class="lbl">数据导入</span></a>
+        <a class="nav-item" data-page="placeholder" data-title="备份与恢复"><svg class="ic"><use href="#i-database"/></svg><span class="lbl">备份与恢复</span></a>
+        <a class="nav-item" data-page="placeholder" data-title="操作日志"><svg class="ic"><use href="#i-list"/></svg><span class="lbl">操作日志</span></a>
+      </div>
+    </nav>
+
+    <main class="main">
+      <div class="headerbar">
+        <div class="crumbs"><span class="c1" id="crumb-group">人员信息</span><span class="sep">/</span><span class="c2" id="crumb-page">员工档案</span></div>
+        <div class="hsearch"><svg class="ic"><use href="#i-search"/></svg><span class="ph">搜索姓名、工号或报表</span><span class="kbd">Ctrl K</span></div>
+        <button class="icon-btn" title="到期提醒"><svg class="ic"><use href="#i-bell"/></svg><span class="dot">3</span></button>
+        <div class="huser"><div class="avatar sm">示</div><span>示例用户</span></div>
+      </div>
+      <div class="tabbar" id="tabbar"></div>
+      <div class="pages">
+
+        <!-- 员工档案 -->
+        <section class="page" id="page-employees" data-detail="split">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Employees</div>
+              <h1 class="ptitle" id="employees-title">员工档案</h1>
+              <div class="pdesc">全部人员只维护这一份档案，四张花名册由它按截止日生成。</div>
+            </div>
+            <div class="pact">
+              <button class="btn"><svg class="ic"><use href="#i-down"/></svg>导出</button>
+              <button class="btn btn-primary"><svg class="ic"><use href="#i-plus"/></svg>登记新员工</button>
+            </div>
+          </div>
+          <div class="split">
+            <div class="card table-card">
+              <div class="card-head">
+                <span class="card-title">员工列表</span><span class="card-sub">共 34 人 · 在岗 34 人</span>
+                <div class="spacer"></div>
+                <button class="btn btn-ghost btn-sm"><svg class="ic"><use href="#i-cols"/></svg>选择列</button>
+              </div>
+              <div class="toolbar">
+                <div class="field fmini" style="width:128px"><span class="f-label">部门</span><span class="f-value">全部部门</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+                <div class="field fmini" style="width:104px"><span class="f-label">状态</span><span class="f-value">在岗</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+                <div class="field fmini" style="width:112px"><span class="f-label">类别</span><span class="f-value">全部类别</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+                <div class="field fmini f-text" style="width:150px"><span class="f-label">关键字</span><span class="f-value">姓名 / 工号</span></div>
+              </div>
+              <div class="scroll">
+                <table class="grid" id="emp-table">
+                  <colgroup><col style="width:86px"><col style="width:76px"><col style="width:92px"><col style="width:84px"><col style="width:94px"><col style="width:56px"><col style="width:96px"><col style="width:100px"></colgroup>
+                  <thead><tr>
+                    <th>工号</th><th>姓名</th><th>部门</th><th>职务</th><th>职级</th><th>类别</th><th class="num">进入本公司</th><th>合同到期</th>
+                  </tr></thead>
+                  <tbody>
+                    <tr><td class="mono">E2018001</td><td>张三丰</td><td>总经办</td><td>总经理</td><td>R11</td><td>高管</td><td class="num">2018-03-01</td><td><span class="muted">无固定期限</span></td></tr>
+                    <tr><td class="mono">E2019007</td><td>李四方</td><td>投资部</td><td>部门经理</td><td>R7（管理）</td><td>中层</td><td class="num">2019-07-15</td><td><span class="muted">2027-06-30</span></td></tr>
+                    <tr class="selected"><td class="mono">E2021012</td><td>王小五</td><td>财务部</td><td>部门经理</td><td>R7（管理）</td><td>中层</td><td class="num">2021-02-01</td><td><span class="due due-warn">44 天后</span></td></tr>
+                    <tr><td class="mono">E2021015</td><td>赵六</td><td>财务部</td><td>主管</td><td>R5</td><td>员工</td><td class="num">2021-05-10</td><td><span class="muted">无固定期限</span></td></tr>
+                    <tr><td class="mono">E2022003</td><td>钱七</td><td>人力资源部</td><td>主管</td><td>R5</td><td>员工</td><td class="num">2022-03-15</td><td><span class="muted">2027-05-14</span></td></tr>
+                    <tr><td class="mono">E2022019</td><td>孙八</td><td>投资部</td><td>专员</td><td>R3</td><td>员工</td><td class="num">2022-09-01</td><td><span class="due due-danger">10 天后</span></td></tr>
+                    <tr><td class="mono">E2023005</td><td>周九</td><td>风控部</td><td>专员</td><td>R3</td><td>员工</td><td class="num">2023-04-17</td><td><span class="muted">2028-04-16</span></td></tr>
+                    <tr><td class="mono">E2023022</td><td>吴十</td><td>行政部</td><td>助理</td><td>R2</td><td>员工</td><td class="num">2023-11-06</td><td><span class="due due-danger">2 天后</span></td></tr>
+                    <tr><td class="mono">E2024011</td><td>郑一一</td><td>投资部</td><td>专员</td><td>R3</td><td>员工</td><td class="num">2024-07-01</td><td><span class="muted">2027-06-30</span></td></tr>
+                    <tr><td class="mono">E2024030</td><td>何二二</td><td>风控部</td><td>专员</td><td>R1</td><td>员工</td><td class="num">2024-10-14</td><td><span class="muted">2027-10-13</span></td></tr>
+                    <tr><td class="mono">E2017012</td><td>陈三七</td><td>行政部</td><td>主管</td><td>R5</td><td>员工</td><td class="num">2017-01-09</td><td><span class="muted">无固定期限</span></td></tr>
+                    <tr><td class="mono">E2020028</td><td>卜四八</td><td>财务部</td><td>专员</td><td>R4</td><td>员工</td><td class="num">2020-08-03</td><td><span class="muted">—</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="table-foot"><span>显示 12 / 34 人</span><div class="spacer"></div><span>合同 30 天内到期标红，60 天内标橙</span></div>
+            </div>
+
+            <aside class="card detail">
+              <div class="detail-head">
+                <button class="btn btn-ghost btn-sm back"><svg class="ic"><use href="#i-left"/></svg>返回列表</button>
+                <div class="avatar lg">王</div>
+                <div class="who">
+                  <div class="name">王小五 <span class="tag tag-success">在岗</span></div>
+                  <div class="meta"><span class="mono">E2021012</span> · 财务部 · 部门经理<br>R7（管理） · 中层</div>
+                </div>
+                <button class="btn btn-ghost btn-icon btn-sm" title="更多"><svg class="ic"><use href="#i-more"/></svg></button>
+              </div>
+              <div class="dtabs" id="dtabs">
+                <a class="dtab active" data-pane="basic">基本信息</a>
+                <a class="dtab" data-pane="contract">合同</a>
+                <a class="dtab" data-pane="edu">教育</a>
+                <a class="dtab" data-pane="qual">职称</a>
+                <a class="dtab" data-pane="history">履历</a>
+                <a class="dtab" data-pane="assess">考核</a>
+                <a class="dtab" data-pane="leave">离职内退</a>
+              </div>
+              <div class="dbody">
+                <div class="dpane active" data-pane="basic">
+                  <div class="callout warn"><svg class="ic"><use href="#i-alert"/></svg><span class="cx">劳动合同 44 天后到期（2027-01-31）</span><a>办理续签</a></div>
+                  <div class="dsect">
+                    <div class="sect">身份信息</div>
+                    <dl class="dl">
+                      <dt>性别</dt><dd>男</dd>
+                      <dt>民族</dt><dd>汉族</dd>
+                      <dt>籍贯</dt><dd>江苏南京</dd>
+                      <dt>出生日期</dt><dd>1988-04-12 <span class="derived">38 岁</span></dd>
+                      <dt>身份证号</dt><dd>3201**********0018<span class="reveal"><svg class="ic" style="width:14px;height:14px"><use href="#i-eye"/></svg>显示</span></dd>
+                      <dt>政治面貌</dt><dd>中共党员</dd>
+                    </dl>
+                  </div>
+                  <div class="dsect">
+                    <div class="sect">工龄（截至 2026-11-30）</div>
+                    <dl class="dl">
+                      <dt>参加工作时间</dt><dd>2010-07</dd>
+                      <dt>工龄</dt><dd>16 年零 4 个月</dd>
+                      <dt>进入上级体系</dt><dd>2014-09 <span class="derived">12 年零 2 个月</span></dd>
+                      <dt>进入本公司</dt><dd>2021-02-01 <span class="derived">5 年零 9 个月</span></dd>
+                    </dl>
+                  </div>
+                  <div class="dsect">
+                    <div class="sect">联系</div>
+                    <dl class="dl">
+                      <dt>联系地址</dt><dd>某市某区示例路 1 号</dd>
+                      <dt>紧急联系人</dt><dd>王某某 · 父子 · 138****0000</dd>
+                      <dt>备注</dt><dd class="muted">无</dd>
+                    </dl>
+                  </div>
+                </div>
+                <div class="dpane" data-pane="contract">
+                  <div class="callout warn"><svg class="ic"><use href="#i-alert"/></svg><span class="cx">现行合同 44 天后到期（2027-01-31）</span><a>办理续签</a></div>
+                  <table class="mini">
+                    <thead><tr><th>次序</th><th>类型</th><th>起止日期</th><th>状态</th></tr></thead>
+                    <tbody>
+                      <tr><td>首次</td><td>固定期限</td><td>2021-02-01 至 2023-01-31</td><td><span class="tag tag-muted">已到期</span></td></tr>
+                      <tr><td>第一次续签</td><td>固定期限</td><td>2023-02-01 至 2027-01-31</td><td><span class="tag tag-warn">即将到期</span></td></tr>
+                    </tbody>
+                  </table>
+                  <p class="note">续签时系统提示：已连续订立两次固定期限合同。</p>
+                </div>
+                <div class="dpane" data-pane="edu">
+                  <table class="mini">
+                    <thead><tr><th>形式</th><th>学历</th><th>学位</th><th>院校</th><th>专业</th></tr></thead>
+                    <tbody><tr><td>全日制</td><td>大学本科</td><td>管理学学士</td><td>示例大学</td><td>会计学</td></tr></tbody>
+                  </table>
+                </div>
+                <div class="dpane" data-pane="qual">
+                  <table class="mini">
+                    <thead><tr><th>类别</th><th>名称</th><th>级别</th><th>取得日期</th></tr></thead>
+                    <tbody><tr><td>职称</td><td>中级会计师</td><td>中级</td><td>2019-12</td></tr></tbody>
+                  </table>
+                </div>
+                <div class="dpane" data-pane="history">
+                  <div class="timeline">
+                    <div class="tl-item"><div class="t">2023-02-01</div><div class="h">第一次续签劳动合同</div><div class="d">固定期限，至 2027-01-31 · 经办人：示例用户</div></div>
+                    <div class="tl-item"><div class="t">2022-04-01</div><div class="h">职务调整</div><div class="d">主管 → 部门经理 · 经办人：示例用户</div></div>
+                    <div class="tl-item"><div class="t">2021-02-01</div><div class="h">入职</div><div class="d">财务部 · 主管 · R5</div></div>
+                  </div>
+                </div>
+                <div class="dpane" data-pane="assess">
+                  <table class="mini">
+                    <thead><tr><th>年度</th><th>考核等次</th></tr></thead>
+                    <tbody><tr><td>2025</td><td>合格</td></tr><tr><td>2024</td><td>优秀</td></tr><tr><td>2023</td><td>合格</td></tr></tbody>
+                  </table>
+                  <p class="note">考核等次的取值由数据字典「年度考核等次」维护。</p>
+                </div>
+                <div class="dpane" data-pane="leave">
+                  <p class="note">该员工为在岗状态，没有离职或内退信息。办理离职后，这里显示离职日期、原因、经济补偿；内退人员显示内退时间和月生活费。</p>
+                </div>
+              </div>
+              <div class="dfoot"><button class="btn">导出此人档案</button><button class="btn">状态变动</button><button class="btn btn-primary">编辑</button></div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- 组织与岗位 -->
+        <section class="page" id="page-org">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Organization</div>
+              <h1 class="ptitle">组织与岗位</h1>
+              <div class="pdesc">部门可增改、排序、作废；职务与职级是基础档案，在这里单独维护。</div>
+            </div>
+            <div class="pact"><button class="btn btn-primary"><svg class="ic"><use href="#i-plus"/></svg>新增部门</button></div>
+          </div>
+          <div class="twopane">
+            <div class="card side-card">
+              <div class="card-head"><span class="card-title">部门</span><span class="card-sub">6 个</span><div class="spacer"></div><button class="btn btn-ghost btn-icon btn-sm" title="更多"><svg class="ic"><use href="#i-more"/></svg></button></div>
+              <div class="scroll list">
+                <div class="list-item">示例公司<span class="cnt">41</span></div>
+                <div class="list-item l2">总经办<span class="cnt">3</span></div>
+                <div class="list-item l2 active">财务部<span class="cnt">6</span></div>
+                <div class="list-item l2">人力资源部<span class="cnt">4</span></div>
+                <div class="list-item l2">投资部<span class="cnt">14</span></div>
+                <div class="list-item l2">风控部<span class="cnt">8</span></div>
+                <div class="list-item l2">行政部<span class="cnt">6</span></div>
+              </div>
+            </div>
+            <div class="card main-card">
+              <div class="card-head">
+                <div class="cardtabs"><span class="cardtab active">职务</span><span class="cardtab">职级</span></div>
+                <span class="card-sub">被 34 人引用</span>
+                <div class="spacer"></div>
+                <button class="btn btn-sm btn-primary"><svg class="ic"><use href="#i-plus"/></svg>新增职务</button>
+              </div>
+              <div class="scroll">
+                <table class="grid">
+                  <colgroup><col style="width:160px"><col style="width:90px"><col style="width:110px"><col><col style="width:96px"></colgroup>
+                  <thead><tr><th>名称</th><th>排序</th><th class="num">在职人数</th><th>说明</th><th>状态</th></tr></thead>
+                  <tbody>
+                    <tr><td>总经理</td><td>1</td><td class="num">1</td><td class="muted">—</td><td><span class="tag tag-success">启用</span></td></tr>
+                    <tr><td>部门经理</td><td>2</td><td class="num">6</td><td>含主持工作的副经理</td><td><span class="tag tag-success">启用</span></td></tr>
+                    <tr><td>主管</td><td>3</td><td class="num">8</td><td class="muted">—</td><td><span class="tag tag-success">启用</span></td></tr>
+                    <tr><td>专员</td><td>4</td><td class="num">20</td><td class="muted">—</td><td><span class="tag tag-success">启用</span></td></tr>
+                    <tr><td>助理</td><td>5</td><td class="num">2</td><td class="muted">—</td><td><span class="tag tag-success">启用</span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 到期提醒 -->
+        <section class="page" id="page-reminders">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Reminders</div>
+              <h1 class="ptitle">到期提醒</h1>
+              <div class="pdesc">按今天 2026-12-18 计算；提前天数在「系统参数」里设置。</div>
+            </div>
+            <div class="pact"><button class="btn"><svg class="ic"><use href="#i-down"/></svg>导出提醒清单</button></div>
+          </div>
+          <div class="banner danger">
+            <svg class="ic b-ic"><use href="#i-clock"/></svg>
+            <div><div class="b-t">2 人的劳动合同将在 30 天内到期</div><div class="b-s">最近的一人：吴十（行政部）· 合同到期后无法补签，请尽快办理续签</div></div>
+            <span class="b-r">剩 02 天</span><span class="link b-a">去处理</span>
+          </div>
+          <div class="stats">
+            <div class="stat danger"><span class="k">合同 30 天内到期</span><span class="v">2</span><span class="s">需要尽快办理续签</span></div>
+            <div class="stat warn"><span class="k">合同 60 天内到期</span><span class="v">1</span><span class="s">另含 30 天内的 2 人</span></div>
+            <div class="stat info"><span class="k">12 个月内到达法定退休年龄</span><span class="v">0</span><span class="s">按退休年龄参数表计算</span></div>
+          </div>
+          <div class="card table-card">
+            <div class="card-head"><span class="card-title">提醒明细</span><span class="card-sub">3 条</span></div>
+            <div class="scroll">
+              <table class="grid">
+                <colgroup><col style="width:110px"><col style="width:80px"><col style="width:110px"><col style="width:110px"><col style="width:210px"><col><col style="width:110px"></colgroup>
+                <thead><tr><th>工号</th><th>姓名</th><th>部门</th><th>提醒类型</th><th class="num">关键日期</th><th>说明</th><th>操作</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">E2023022</td><td>吴十</td><td>行政部</td><td>合同到期</td><td class="num"><span class="due due-danger">2026-12-20 · 2 天后</span></td><td class="muted">固定期限，首次签订</td><td><span class="link">办理续签</span></td></tr>
+                  <tr><td class="mono">E2022019</td><td>孙八</td><td>投资部</td><td>合同到期</td><td class="num"><span class="due due-danger">2026-12-28 · 10 天后</span></td><td class="muted">固定期限，首次签订</td><td><span class="link">办理续签</span></td></tr>
+                  <tr><td class="mono">E2021012</td><td>王小五</td><td>财务部</td><td>合同到期</td><td class="num"><span class="due due-warn">2027-01-31 · 44 天后</span></td><td class="muted">固定期限，已续签一次</td><td><span class="link">办理续签</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 报表：花名册 -->
+        <section class="page" id="page-roster">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Roster</div>
+              <h1 class="ptitle" id="roster-title">在职人员名册</h1>
+              <div class="pdesc">选口径和截止日，系统按员工档案生成；列的顺序和表头与现有花名册一致。</div>
+            </div>
+            <div class="pact"><button class="btn"><svg class="ic"><use href="#i-filter"/></svg>保存为我的视图</button></div>
+          </div>
+          <div class="card config">
+            <div class="row">
+              <div class="field" style="width:190px"><span class="f-label">花名册</span><span class="f-value" id="roster-name">在职人员名册</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+              <div class="field" style="width:150px"><span class="f-label">截止日</span><span class="f-value">2026-11-30</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+              <div class="field" style="width:150px"><span class="f-label">部门范围</span><span class="f-value">全部部门</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+              <div class="field" style="width:210px"><span class="f-label">列</span><span class="f-value">与现有花名册一致（12 列）</span><svg class="ic f-chev"><use href="#i-chev"/></svg></div>
+              <div class="spacer"></div>
+              <button class="btn"><svg class="ic"><use href="#i-cols"/></svg>选择列</button>
+              <button class="btn btn-primary"><svg class="ic"><use href="#i-down"/></svg>导出 Excel</button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="card-head">
+              <span class="card-title">预览</span><span class="card-sub">在岗 34 人 · 身份证号已掩码</span>
+            </div>
+            <div class="scroll">
+              <table class="grid">
+                <colgroup><col style="width:56px"><col style="width:96px"><col style="width:92px"><col style="width:96px"><col style="width:64px"><col style="width:76px"><col style="width:166px"><col style="width:56px"><col style="width:98px"><col style="width:56px"><col style="width:108px"><col style="width:116px"></colgroup>
+                <thead><tr><th class="num">序号</th><th>部门</th><th>职务</th><th>职级</th><th>类别</th><th>姓名</th><th>身份证号</th><th>性别</th><th>出生日期</th><th class="num">年龄</th><th>参加工作时间</th><th>工龄</th></tr></thead>
+                <tbody>
+                  <tr><td class="num">1</td><td>总经办</td><td>总经理</td><td>R11</td><td>高管</td><td>张三丰</td><td class="mono">5301**********0011</td><td>男</td><td>1985-09-11</td><td class="num">41</td><td>2011-07</td><td>15 年零 4 个月</td></tr>
+                  <tr><td class="num">2</td><td>总经办</td><td>副总经理</td><td>R9</td><td>高管</td><td>李四方</td><td class="mono">5301**********0027</td><td>女</td><td>1988-04-12</td><td class="num">38</td><td>2011-07</td><td>15 年零 4 个月</td></tr>
+                  <tr><td class="num">3</td><td>财务部</td><td>部门经理</td><td>R7（管理）</td><td>中层</td><td>王小五</td><td class="mono">3201**********0018</td><td>男</td><td>1988-04-12</td><td class="num">38</td><td>2010-07</td><td>16 年零 4 个月</td></tr>
+                  <tr><td class="num">4</td><td>财务部</td><td>主管</td><td>R5</td><td>员工</td><td>赵六</td><td class="mono">5301**********0034</td><td>男</td><td>1993-07-02</td><td class="num">33</td><td>2015-07</td><td>11 年零 4 个月</td></tr>
+                  <tr><td class="num">5</td><td>财务部</td><td>专员</td><td>R3</td><td>员工</td><td>钱七</td><td class="mono">5301**********0046</td><td>女</td><td>1999-07-01</td><td class="num">27</td><td>2022-07</td><td>4 年零 4 个月</td></tr>
+                  <tr><td class="num">6</td><td>人力资源部</td><td>主管</td><td>R5</td><td>员工</td><td>孙八</td><td class="mono">5301**********0052</td><td>女</td><td>1990-12-03</td><td class="num">35</td><td>2013-07</td><td>13 年零 4 个月</td></tr>
+                  <tr><td class="num">7</td><td>人力资源部</td><td>专员</td><td>R3</td><td>员工</td><td>周九</td><td class="mono">5301**********0060</td><td>女</td><td>1996-03-18</td><td class="num">30</td><td>2019-07</td><td>7 年零 4 个月</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-foot"><span>共 34 人</span><div class="spacer"></div><span>工龄、年龄按截止日 2026-11-30 计算</span></div>
+          </div>
+        </section>
+
+        <!-- 数据字典 -->
+        <section class="page" id="page-dictionary">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Dictionary</div>
+              <h1 class="ptitle">数据字典</h1>
+              <div class="pdesc">各类取值只在这里维护一处，所有下拉和报表都引用它。</div>
+            </div>
+            <div class="pact">
+              <button class="btn"><svg class="ic"><use href="#i-down"/></svg>导出</button>
+              <button class="btn"><svg class="ic"><use href="#i-up"/></svg>导入</button>
+            </div>
+          </div>
+          <div class="twopane">
+            <div class="card side-card">
+              <div class="card-head">
+                <div class="searchbox grow"><svg class="ic"><use href="#i-search"/></svg><span>搜索字典</span></div>
+              </div>
+              <div class="scroll list">
+                <div class="group-row"><svg class="ic"><use href="#i-chev"/></svg>业务字典<span class="cnt">12 个</span></div>
+                <div class="list-item">在岗状态<span class="cnt">5</span></div>
+                <div class="list-item active">人员类别<span class="cnt">3</span></div>
+                <div class="list-item">离职原因<span class="cnt">7</span></div>
+                <div class="list-item">变动类型<span class="cnt">11</span></div>
+                <div class="list-item">劳动合同类型<span class="cnt">3</span></div>
+                <div class="list-item">年度考核等次<span class="cnt">0</span></div>
+                <div class="group-row"><svg class="ic"><use href="#i-chev"/></svg>国家标准<span class="cnt">5 个</span></div>
+                <div class="list-item">性别<span class="cnt">2</span></div>
+                <div class="list-item">民族<span class="cnt">57</span></div>
+                <div class="group-row"><svg class="ic"><use href="#i-chev"/></svg>系统内置（只读）<span class="cnt">3 个</span></div>
+                <div class="list-item">名册类型<span class="cnt">4</span></div>
+                <div class="list-item">提醒类型<span class="cnt">3</span></div>
+              </div>
+            </div>
+            <div class="card main-card">
+              <div class="card-head">
+                <span class="card-title">人员类别</span><span class="card-sub">用于员工档案和四张花名册</span>
+                <div class="spacer"></div>
+                <button class="btn btn-sm">合并重复项</button>
+                <button class="btn btn-sm btn-primary"><svg class="ic"><use href="#i-plus"/></svg>新增</button>
+              </div>
+              <div class="scroll">
+                <table class="grid">
+                  <colgroup><col style="width:110px"><col style="width:130px"><col style="width:80px"><col><col style="width:100px"><col style="width:96px"><col style="width:112px"></colgroup>
+                  <thead><tr><th>编码</th><th>名称</th><th>排序</th><th>说明</th><th>状态</th><th class="num">被引用</th><th></th></tr></thead>
+                  <tbody>
+                    <tr><td class="mono muted">mgmt</td><td>高管</td><td>1</td><td class="muted">—</td><td><span class="tag tag-success">启用</span></td><td class="num">6 人</td><td><span class="rowact"><span class="link">编辑</span><span class="link danger">停用</span></span></td></tr>
+                    <tr><td class="mono muted">mid</td><td>中层</td><td>2</td><td class="muted">—</td><td><span class="tag tag-success">启用</span></td><td class="num">8 人</td><td><span class="rowact"><span class="link">编辑</span><span class="link danger">停用</span></span></td></tr>
+                    <tr><td class="mono muted">staff</td><td>员工</td><td>3</td><td>已由「职工」合并而来</td><td><span class="tag tag-success">启用</span></td><td class="num">27 人</td><td><span class="rowact"><span class="link">编辑</span><span class="link danger">停用</span></span></td></tr>
+                    <tr><td class="mono muted">temp</td><td>职工</td><td>9</td><td>旧叫法，已并入「员工」</td><td><span class="tag tag-muted">停用</span></td><td class="num">0 人</td><td><span class="rowact"><span class="link">启用</span></span></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="table-foot">编码一经使用不能修改；已被引用的取值只能停用，不能删除。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 数据导入 -->
+        <section class="page" id="page-importer">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Data Import</div>
+              <h1 class="ptitle">数据导入</h1>
+              <div class="pdesc">以导入现有花名册为例：写入前自动备份，默认先校验预览。</div>
+            </div>
+          </div>
+          <div class="card" style="flex:none;margin-bottom:12px">
+            <div class="stepper">
+              <div class="step done"><span class="n"><svg class="ic" style="width:13px;height:13px"><use href="#i-check"/></svg></span>选文件</div><span class="step-line"></span>
+              <div class="step active"><span class="n">2</span>字段对应</div><span class="step-line"></span>
+              <div class="step"><span class="n">3</span>标准化</div><span class="step-line"></span>
+              <div class="step"><span class="n">4</span>校验与预览</div><span class="step-line"></span>
+              <div class="step"><span class="n">5</span>确认写入</div>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div class="card-head">
+              <span class="card-title">字段对应</span><span class="card-sub">示例文件.xlsx · 工作表「在职人员名册」· 按列位置加表头文字自动识别，可手工调整</span>
+              <div class="spacer"></div>
+              <button class="btn btn-sm">上一步</button><button class="btn btn-sm btn-primary">下一步</button>
+            </div>
+            <div class="scroll">
+              <table class="grid">
+                <colgroup><col style="width:70px"><col style="width:240px"><col style="width:260px"><col><col style="width:120px"></colgroup>
+                <thead><tr><th class="num">列</th><th>Excel 表头</th><th>对应到系统</th><th>处理方式</th><th>状态</th></tr></thead>
+                <tbody>
+                  <tr><td class="num mono">B</td><td>部门</td><td>员工 › 部门</td><td class="muted">合并单元格向下补齐</td><td><span class="tag tag-success">已对应</span></td></tr>
+                  <tr><td class="num mono">J</td><td>身份证号</td><td>员工 › 身份证号</td><td class="muted">校验位校验，重复检查</td><td><span class="tag tag-success">已对应</span></td></tr>
+                  <tr><td class="num mono">M</td><td>参加工作 时间</td><td>员工 › 参加工作时间</td><td class="muted">识别「年.月」写法，按月精度保存</td><td><span class="tag tag-success">已对应</span></td></tr>
+                  <tr><td class="num mono">U</td><td>毕业院校和专业</td><td>教育背景 › 院校、专业（全日制）</td><td>一格拆成两项，拆不开的提示手工确认</td><td><span class="tag tag-warn">需确认</span></td></tr>
+                  <tr><td class="num mono">AA</td><td>首次签订劳动合同起止时间</td><td>劳动合同 › 起止日期、类型</td><td class="muted">一段文字拆成起止日期和期限类型</td><td><span class="tag tag-success">已对应</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 占位页 -->
+        <section class="page" id="page-placeholder">
+          <div class="card empty" style="flex:1">
+            <div class="box"><svg class="ic"><use href="#i-file"/></svg><b id="ph-title">系统参数</b><span>这一页的样稿不在本版中，布局沿用其他页面：页头 + 卡片。</span></div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span>在岗 34 人</span><span>已选 1 人</span><span class="sep"></span>
+    <span class="mono">D:\HR_SYS\hr.db</span><span class="ok"><svg class="ic" style="width:12px;height:12px"><use href="#i-check"/></svg>今日 08:30 已备份</span>
+    <div class="right"><span>操作人：示例用户</span><span class="mono">v0.1.0</span></div>
+  </footer>
+
+</div>
+</div>
+
+<script>
+  const PAGES = {
+    employees: { title: '员工档案', group: '人员信息' }, org: { title: '组织与岗位', group: '人员信息' },
+    reminders: { title: '到期提醒', group: '人员信息' }, roster: { title: '在职人员名册', group: '报表' },
+    dictionary: { title: '数据字典', group: '系统管理' }, importer: { title: '数据导入', group: '系统管理' },
+    placeholder: { title: '系统参数', group: '系统管理' },
+  };
+  const win = document.getElementById('window');
+  const tabbar = document.getElementById('tabbar');
+  let tabs = [
+    { key: 'employees|员工档案', page: 'employees', title: '员工档案' },
+    { key: 'dictionary|数据字典', page: 'dictionary', title: '数据字典' },
+    { key: 'roster|在职人员名册', page: 'roster', title: '在职人员名册' },
+  ];
+  let activeKey = 'employees|员工档案';
+  let activeNav = document.querySelector('#sidebar .nav-item[data-page="employees"]:not([data-title])');
+
+  function renderTabs() {
+    tabbar.innerHTML = '';
+    tabs.forEach((t) => {
+      const el = document.createElement('div');
+      el.className = 'tab' + (t.key === activeKey ? ' active' : '');
+      el.innerHTML = '<span>' + t.title + '</span><span class="x" title="关闭"><svg class="ic" style="width:12px;height:12px"><use href="#i-x"/></svg></span>';
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('.x')) { closeTab(t.key); return; }
+        activeNav = document.querySelector('#sidebar .nav-item[data-page="' + t.page + '"][data-title="' + t.title + '"]') ||
+          document.querySelector('#sidebar .nav-item[data-page="' + t.page + '"]:not([data-title])');
+        activate(t.key);
+      });
+      tabbar.appendChild(el);
+    });
+  }
+  function activate(key) {
+    const t = tabs.find((x) => x.key === key);
+    if (!t) return;
+    activeKey = key;
+    document.querySelectorAll('.page').forEach((p) => p.classList.remove('active'));
+    const target = t.page === 'placeholder' ? document.getElementById('page-placeholder') : document.getElementById('page-' + t.page);
+    if (t.page === 'placeholder') document.getElementById('ph-title').textContent = t.title;
+    if (t.page === 'roster') {
+      document.getElementById('roster-name').textContent = t.title;
+      document.getElementById('roster-title').textContent = t.title;
+    }
+    if (t.page === 'employees') document.getElementById('employees-title').textContent = t.title;
+    document.getElementById('crumb-group').textContent = PAGES[t.page].group;
+    document.getElementById('crumb-page').textContent = t.title;
+    target.classList.add('active');
+    document.querySelectorAll('#sidebar .nav-item').forEach((n) => n.classList.remove('active'));
+    if (activeNav) activeNav.classList.add('active');
+    renderTabs();
+  }
+  function openTab(page, title, navEl, dtab) {
+    const key = page + '|' + title;
+    if (!tabs.find((x) => x.key === key)) {
+      const idx = tabs.findIndex((x) => x.key === activeKey);
+      tabs.splice(idx + 1, 0, { key, page, title });
+    }
+    activeNav = navEl;
+    if (dtab) showPane(dtab);
+    activate(key);
+  }
+  function closeTab(key) {
+    const idx = tabs.findIndex((x) => x.key === key);
+    if (idx < 0) return;
+    tabs.splice(idx, 1);
+    if (tabs.length === 0) tabs = [{ key: 'employees|员工档案', page: 'employees', title: '员工档案' }];
+    if (activeKey === key) activeKey = tabs[Math.max(0, idx - 1)].key;
+    const cur = tabs.find((x) => x.key === activeKey);
+    activeNav = document.querySelector('#sidebar .nav-item[data-page="' + cur.page + '"][data-title="' + cur.title + '"]') ||
+      document.querySelector('#sidebar .nav-item[data-page="' + cur.page + '"]:not([data-title])');
+    activate(activeKey);
+  }
+  document.querySelectorAll('#sidebar .nav-item').forEach((el) => {
+    el.addEventListener('click', () => {
+      openTab(el.dataset.page, el.dataset.title || PAGES[el.dataset.page].title, el, el.dataset.dtab);
+    });
+  });
+
+  // 员工详情页签
+  function showPane(name) {
+    document.querySelectorAll('#dtabs .dtab').forEach((t) => t.classList.toggle('active', t.dataset.pane === name));
+    document.querySelectorAll('#page-employees .dpane').forEach((p) => p.classList.toggle('active', p.dataset.pane === name));
+  }
+  document.querySelectorAll('#dtabs .dtab').forEach((t) => t.addEventListener('click', () => showPane(t.dataset.pane)));
+
+  // 表格行选中
+  document.querySelectorAll('#emp-table tbody tr').forEach((tr) => tr.addEventListener('click', () => {
+    document.querySelectorAll('#emp-table tbody tr').forEach((r) => r.classList.remove('selected'));
+    tr.classList.add('selected');
+  }));
+
+  // 标题栏：切换深浅色、折叠侧栏
+  function setMode(mode) {
+    win.dataset.mode = mode;
+    document.querySelector('#theme-ic').setAttribute('href', mode === 'dark' ? '#i-sun' : '#i-moon');
+    document.querySelectorAll('#seg-mode button').forEach((b) => b.classList.toggle('active', b.dataset.v === mode));
+  }
+  document.getElementById('theme-toggle').addEventListener('click', () => setMode(win.dataset.mode === 'dark' ? 'light' : 'dark'));
+  document.getElementById('collapse-btn').addEventListener('click', () => win.classList.toggle('collapsed'));
+
+  // 样稿工具条
+  function bindSeg(id, fn) {
+    const seg = document.getElementById(id);
+    seg.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+      seg.querySelectorAll('button').forEach((x) => x.classList.remove('active'));
+      b.classList.add('active');
+      fn(b.dataset.v);
+    }));
+  }
+  bindSeg('seg-mode', setMode);
+  bindSeg('seg-detail', (v) => { document.getElementById('page-employees').dataset.detail = v; });
+
+  setMode('dark');
+  renderTabs();
+  activate(activeKey);
+</script>
+</body>
+</html>
