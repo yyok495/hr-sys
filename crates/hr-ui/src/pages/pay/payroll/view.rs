@@ -29,7 +29,9 @@ use hr_app::pay::view::{PayLineView, PayrollView};
 use hr_domain::model::ItemStatus;
 use hr_domain::money::format_cents;
 use hr_domain::pay_model::codes::pay_item;
-use hr_domain::pay_model::{PayItem, PayItemKind, PayMethod, PayMonth, PaySource, PeriodStatus};
+use hr_domain::pay_model::{
+    PayFormula, PayItem, PayItemKind, PayMethod, PayMonth, PaySource, PeriodStatus,
+};
 
 use crate::editable_grid::{
     CellLook, CellPaint, GridAlign, GridCell, GridColumn, GridKind, GridRow, PaintCell, TotalCell,
@@ -170,6 +172,8 @@ fn item_columns<'a>(items: &'a [PayItem], shown: Option<&[String]>) -> Vec<&'a P
 }
 
 /// 一个工资项目的列：文字列左对齐，其余右对齐；手工列白底、可以编辑，别的只读、铺浅灰底。
+/// 社保的五格计算列（养老、失业、医疗、大病、公积金按基数和比例算）虽然只读、也能点选——
+/// 个别要改数的走"选中那一格 → 工具条「改为手工数…」"，没启用自动计算时它们还是手工列，走 `.editable()`。
 fn item_grid_column(item: &PayItem) -> GridColumn {
     let text = item.kind == PayItemKind::Text;
     let mut column = if text {
@@ -180,6 +184,12 @@ fn item_grid_column(item: &PayItem) -> GridColumn {
     };
     if item.source == PaySource::Manual {
         column = column.editable();
+    } else if item.source == PaySource::Formula
+        && item
+            .formula
+            .is_some_and(|formula| PayFormula::SOCIAL_SLOTS.contains(&formula))
+    {
+        column = column.selectable();
     }
     column
 }

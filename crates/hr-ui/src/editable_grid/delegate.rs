@@ -165,8 +165,11 @@ impl TableDelegate for GridDelegate {
             .min_width(px(MIN_COLUMN_WIDTH))
             .when(spec.align == GridAlign::Right, |column| column.text_right())
             .when(spec.fixed, |column| column.fixed_left())
-            // 只读列不参与选择：选不中、双击不发事件，方向键跳格自动跳过
-            .when(!spec.editable, |column| column.selectable(false))
+            // 只读列默认不参与选择：选不中、双击不发事件，方向键跳格自动跳过。
+            // 页面点名可选的例外（社保的五格计算列）照常能点选——覆盖录入的入口要先选中那一格
+            .when(!(spec.editable || spec.selectable), |column| {
+                column.selectable(false)
+            })
     }
 
     // 斑马纹只画在数据行上（组件库的 stripe 会在最后一行下面接着画空的斑马行）

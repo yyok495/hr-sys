@@ -134,8 +134,12 @@ pub struct GridColumn {
     pub base: f32,
     /// 文字在这一格里靠左还是靠右。
     pub align: GridAlign,
-    /// 能不能双击修改、粘贴时写不写。只读列选不中，方向键和 Tab 都跳过。
+    /// 能不能双击修改、粘贴时写不写。只读列默认选不中，方向键和 Tab 都跳过。
     pub editable: bool,
+    /// 只读列能不能被点选。默认不能；社保的五格计算列是 true——它们是按基数和比例算出来的、不能直接改，
+    /// 个别要改数的走"选中那一格 → 工具条「改为手工数…」"（2026-12-26 修：原来只读列一律选不中，
+    /// 这个入口在真人手里永远出不来，自动测试直接调 [`Self::select_cell`] 才是通的）。
+    pub selectable: bool,
     /// 固定在左边，不随横向滚动。固定的列必须排在最前（组件库的要求）。
     pub fixed: bool,
     /// 这一列放什么（文字或金额）；组件只用它定默认对齐，页面按它分支用。
@@ -155,6 +159,7 @@ impl GridColumn {
             base,
             align: GridAlign::Left,
             editable: false,
+            selectable: false,
             fixed: false,
             kind: GridKind::Text,
             mono: false,
@@ -171,6 +176,13 @@ impl GridColumn {
     pub fn editable(mut self) -> Self {
         self.editable = true;
         self.shaded = false;
+        self
+    }
+
+    /// 只读、但可以被点选：点它只是选中，双击改不了。给社保的五格计算列用
+    /// （覆盖录入的入口是"选中那一格"，见字段说明）。
+    pub fn selectable(mut self) -> Self {
+        self.selectable = true;
         self
     }
 
@@ -565,6 +577,17 @@ impl EditableGrid {
     /// 这一格现在写不写得进：列声明成可编辑、这一格带了原文、整表不只读。
     pub fn cell_editable(&self, row: usize, col: usize, cx: &App) -> bool {
         !self.read_only && self.edit_text(row, col, cx).is_some()
+    }
+
+    /// 这一列在组件库里会不会被点选：可编辑的列、或页面点名可选的只读列（社保的五格计算列）会。
+    /// 界面测试靠它确认"真人点社保格能选中、工具条才出「改为手工数…」"这条路是通的——
+    /// 2026-12-26 之前只读列一律选不中，按钮在真人手里永远出不来。
+    pub fn column_selectable(&self, col: usize, cx: &App) -> bool {
+        let delegate = self.table.read(cx).delegate();
+        delegate
+            .columns
+            .get(col)
+            .is_some_and(|spec| spec.editable || spec.selectable)
     }
 
     /// 这一格编辑框里的原文（存库的文字）；只读的格或越界是 `None`。

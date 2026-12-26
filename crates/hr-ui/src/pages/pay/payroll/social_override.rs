@@ -75,6 +75,9 @@ pub struct SocialOverrideForm {
     system_cents: Option<i64>,
     /// 现在这一格生效的数；没有数时是 `None`。
     current_cents: Option<i64>,
+    /// 这一格是不是已经被改成过手工数。是才提醒"已经是手工数"——没覆盖过的格生效的就是系统数，
+    /// 对它说"已经是手工数"会把系统算的数当成手工的。
+    overridden: bool,
     amount: Entity<InputState>,
     reason: Entity<InputState>,
     amount_problem: Option<String>,
@@ -109,6 +112,7 @@ impl SocialOverrideForm {
             item_label: cell.item_label,
             system_cents: cell.system_cents,
             current_cents: cell.current_cents,
+            overridden: cell.overridden,
             amount,
             reason,
             amount_problem: None,
@@ -291,18 +295,22 @@ impl Render for SocialOverrideForm {
                     .child(system.clone())
                     .test_text(system)
             })
-            .when_some(self.current_cents, |body, cents| {
-                body.child(
-                    div()
-                        .id("social-override-current")
-                        .test_support()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!(
-                            "这一格现在已经是手工数 {}，保存之后换成新填的数。",
-                            format_cents(cents)
-                        )),
-                )
+            // 只有这一格真的被改成过手工数才提醒（系统数也在上面单独一行）：对没覆盖过的格说
+            // "已经是手工数"，会把系统算的数当成手工的（2026-12-26 真实窗口里打开张三丰的系统数 66.05 看到的）
+            .when(self.overridden, |body| {
+                body.when_some(self.current_cents, |body, cents| {
+                    body.child(
+                        div()
+                            .id("social-override-current")
+                            .test_support()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!(
+                                "这一格现在已经是手工数 {}，保存之后换成新填的数。",
+                                format_cents(cents)
+                            )),
+                    )
+                })
             })
             .child(form)
             .children(problem.map(|text| form_problem("social-override-problem", &text, cx)))

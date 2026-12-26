@@ -481,6 +481,20 @@ fn the_guide_banner_disappears_and_formula_cells_stop_editing_after_enabling(
         page.grid().read(cx).cell_editable(row, pension, cx)
     });
     assert!(!editable, "启用之后 K 列是计算格，不可键入");
+    // 真人点击能不能选中这一列，组件库看的是列的 selectable 标志（delegate 按 spec.editable || spec.selectable
+    // 设的）：社保的计算列要点得中，覆盖录入的入口（选中那一格 → 工具条「改为手工数…」）才出得来。
+    // 2026-12-26 之前只读列一律 selectable(false)，这条路在真人手里是断的，只有直接调 select_cell 的测试通。
+    let selectable = |page: &Entity<PayrollPage>, col: usize, cx: &mut TestAppContext| {
+        state(page, cx, |page, cx| {
+            page.grid().read(cx).column_selectable(col, cx)
+        })
+    };
+    assert!(selectable(&page, pension, cx), "社保计算列要点得中");
+    let gross = column_of(&page, pay_item::GROSS_PAY, cx);
+    assert!(
+        !selectable(&page, gross, cx),
+        "别的只读列（应发工资）照旧点不中，方向键和 Tab 照旧跳过"
+    );
     assert_eq!(
         amount(&service, month(MONTH), jia, pay_item::SOCIAL_PENSION),
         Some(yuan("352.24")),
@@ -581,7 +595,8 @@ fn an_override_needs_a_reason_and_a_restore_too(cx: &mut TestAppContext) {
         assert!(grid.read(cx).editing_cell(cx).is_none(), "没有编辑框");
     });
 
-    // 打开覆盖对话框：显示人、项目、系统数
+    // 打开覆盖对话框：显示人、项目、系统数；这一格还没被覆盖过，没有"已经是手工数"的提示
+    // （2026-12-26 之前它对没覆盖过的格也说"已经是手工数"，把系统算的数当成了手工的）
     select_cell(*window, page, row, pension, cx);
     click(*window, "payroll-social-override", cx);
     settle(*window, page, cx);
@@ -592,6 +607,10 @@ fn an_override_needs_a_reason_and_a_restore_too(cx: &mut TestAppContext) {
         assert!(
             system.contains("系统算的数") && system.contains("352.24"),
             "{system}"
+        );
+        assert!(
+            window.try_find("social-override-current").is_none(),
+            "没覆盖过的格不出\"已经是手工数\"的提示"
         );
     });
 
@@ -680,11 +699,21 @@ fn an_override_needs_a_reason_and_a_restore_too(cx: &mut TestAppContext) {
     assert!(overridden, "这一格标成改过的");
     assert_eq!(system_kept, Some(yuan("352.24")), "系统数保留着");
 
-    // 工具条上出现"恢复系统数…"；原因空着拒
+    // 工具条上出现"恢复系统数…"；再打开覆盖对话框，这时才带"已经是手工数"的提醒
     select_cell(*window, page, row, pension, cx);
     let _unused = cx.update_window(*window, |_, window, _cx| {
         assert!(window.find("payroll-social-restore").visible());
     });
+    click(*window, "payroll-social-override", cx);
+    settle(*window, page, cx);
+    let _unused = cx.update_window(*window, |_, window, cx| {
+        assert!(
+            window.find("social-override-current").visible(),
+            "覆盖过的格打开覆盖对话框，提示这一格已经是手工数"
+        );
+        window.close_dialog(cx);
+    });
+    settle(*window, page, cx);
     click(*window, "payroll-social-restore", cx);
     settle(*window, page, cx);
     click(*window, "social-restore-confirm", cx);
