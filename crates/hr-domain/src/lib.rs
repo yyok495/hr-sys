@@ -25,6 +25,7 @@ pub mod pay_model;
 pub mod pay_rule;
 pub mod payroll;
 pub mod payroll_run;
+pub mod report;
 pub mod retirement;
 pub mod roster;
 pub mod snapshot;

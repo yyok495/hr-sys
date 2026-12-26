@@ -49,6 +49,10 @@ fn every_page_builds_a_unique_accessibility_tree(cx: &mut TestAppContext) {
         Page::RosterLeft,
         Page::RosterEarlyRetired,
         Page::RosterNotJoined,
+        // "报表"组新登记的两页（2026-12-26，共用底座）；此刻是空壳，逐页画一遍确认不撞号，
+        // 有内容的界面测试归各自的界面文件
+        Page::PayReport,
+        Page::Charts,
         Page::MyViews,
         Page::Dictionary,
         Page::SystemParams,

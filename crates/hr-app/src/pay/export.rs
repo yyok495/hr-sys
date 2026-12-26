@@ -863,6 +863,74 @@ struct PersonLabel<'a> {
     balance_cents: i64,
 }
 
+/// 一个人一个险种在某个缴费月份的金额（缴费明细表与"工资及社保报表"共用的**唯一**算法，
+/// 2026-12-26 从 [`detail_row`] 抽出来：两处数对不上账比少一行代码严重）。
+pub(crate) struct KindMoney {
+    /// 单位部分（截断后的基数 × 单位比例，到分四舍五入；医疗带大病的单位固定金额）。
+    /// "其他单位缴"、"不缴"、比例或基数没设置齐时是 `None`。
+    pub unit_cents: Option<i64>,
+    /// 个人部分（截断 → 精确乘 → 按项目取整）。"其他单位缴"、"不缴"、没设置齐时是 `None`。
+    pub person_cents: Option<i64>,
+    /// 大病医疗的个人固定加项；只有医疗、本单位缴时才有数。
+    pub illness_cents: Option<i64>,
+}
+
+/// 按缴费明细表的算法算一个险种的金额。参保状态不是"本单位缴"时三项都是 `None`
+/// （"其他单位缴"由另外那个单位缴；"不缴"两边都不缴）。
+pub(crate) fn kind_money(
+    kind: SocialKind,
+    status: EnrollStatus,
+    base_cents: Option<i64>,
+    params: &SocialParams,
+    items: &[PayItem],
+) -> Result<KindMoney, AppError> {
+    let own = status == EnrollStatus::Own;
+    let rates = params.rates.get(kind.as_str());
+    let unit_rate = rates.and_then(|rates| rates.unit);
+    let person_rate = rates.and_then(|rates| rates.person);
+    let bounds = social::bounds_of(params, kind);
+    // 单位部分：截断后的基数 × 单位比例，到分四舍五入（方案 0.2 第 12 条）。医疗那一行带大病的
+    // 单位固定金额（方案 1.4.6："单位固定金额参数里有就带"——大病只有医疗那一行带）
+    let unit_cents = if own {
+        match (unit_rate, base_cents) {
+            (Some(rate), Some(base)) => {
+                let mut cents = social::unit_contribution(base, &bounds, rate)?;
+                if kind == SocialKind::Medical {
+                    cents = add_cents(cents, params.critical_illness.unit_cents)?;
+                }
+                Some(cents)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // 个人部分：截断 → 精确乘 → 按项目取整（和算薪、页面同一套）；其他单位缴的个人部分由
+    // 另外那个单位缴，这里不出数
+    let person_cents = if own {
+        match (person_rate, base_cents) {
+            (Some(rate), Some(base)) => {
+                let product = social::contribution(base, &bounds, rate)?;
+                Some(social::round_product(
+                    product,
+                    personal_rounding(items, kind),
+                )?)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // 大病固定加项（个人）只在医疗那一行带，大病统筹跟着医保走（和算薪第 4.5 步同一条口径）
+    let illness_cents =
+        (kind == SocialKind::Medical && own).then(|| social::critical_illness_person(params));
+    Ok(KindMoney {
+        unit_cents,
+        person_cents,
+        illness_cents,
+    })
+}
+
 /// 一个人一个险种的一行（17 格，[`social_columns`] 的次序）。参保状态是"其他单位缴"的险种本单位不缴：
 /// 单位部分写"其他单位缴"、个人部分留空；比例或基数没有的格留空、不写 0（算不出来就空着，不能当 0）。
 fn detail_row(
@@ -879,45 +947,17 @@ fn detail_row(
     let unit_rate = rates.and_then(|rates| rates.unit);
     let person_rate = rates.and_then(|rates| rates.person);
     let own = status == EnrollStatus::Own;
+    // 金额从共用的 [`kind_money`] 取：缴费明细表和报表永远同一套数
+    let money = kind_money(kind, status, base_cents, params, items)?;
 
-    // 单位部分：截断后的基数 × 单位比例，到分四舍五入（方案 0.2 第 12 条）。医疗那一行带大病的
-    // 单位固定金额（方案 1.4.6："单位固定金额参数里有就带"——大病只有医疗那一行带）
+    // 单位部分："其他单位缴"写文字（本单位不缴），算不出来留空、不写 0
     let unit_amount = if own {
-        match (unit_rate, base_cents) {
-            (Some(rate), Some(base)) => {
-                let mut cents = social::unit_contribution(base, &bounds, rate)?;
-                if kind == SocialKind::Medical {
-                    cents = add_cents(cents, params.critical_illness.unit_cents)?;
-                }
-                Cell::Cents(cents)
-            }
-            _ => Cell::Empty,
-        }
+        money.unit_cents.map_or(Cell::Empty, Cell::Cents)
     } else {
         Cell::Text(OTHER_UNIT_LABEL.to_string())
     };
-    // 个人部分：截断 → 精确乘 → 按项目取整（和算薪、页面同一套）；其他单位缴的个人部分由
-    // 另外那个单位缴，这里留空
-    let person_amount = if own {
-        match (person_rate, base_cents) {
-            (Some(rate), Some(base)) => {
-                let product = social::contribution(base, &bounds, rate)?;
-                Cell::Cents(social::round_product(
-                    product,
-                    personal_rounding(items, kind),
-                )?)
-            }
-            _ => Cell::Empty,
-        }
-    } else {
-        Cell::Empty
-    };
-    // 大病固定加项（个人）只在医疗那一行带，大病统筹跟着医保走（和算薪第 4.5 步同一条口径）
-    let illness_amount = if kind == SocialKind::Medical && own {
-        Cell::Cents(social::critical_illness_person(params))
-    } else {
-        Cell::Empty
-    };
+    let person_amount = money.person_cents.map_or(Cell::Empty, Cell::Cents);
+    let illness_amount = money.illness_cents.map_or(Cell::Empty, Cell::Cents);
     // 缴费基数写截断**前**的登记值；截断后的单放一列，对得上账
     let registered = base_cents.map_or(Cell::Empty, Cell::Cents);
     let clamped = base_cents
@@ -1024,7 +1064,7 @@ fn personal_rounding(items: &[PayItem], kind: SocialKind) -> Rounding {
 /// 一组参保段里某个缴费月份现行的一段：起始月 ≤ 月份 ≤ 截止（或没有截止）；段不该重叠（服务层拦），
 /// 真碰上了取起始月最新的那段、同月取编号大的——判定和装配缴费输入的 `current_segment`
 /// （`pay/input.rs`）是同一条，导出的数才和页面一致。
-fn current_enrollment(
+pub(crate) fn current_enrollment(
     segments: Option<&Vec<SocialEnrollment>>,
     kind: SocialKind,
     month: PayMonth,
@@ -1040,7 +1080,7 @@ fn current_enrollment(
 }
 
 /// 一组基数段里某个缴费月份现行的一段（判定同 [`current_enrollment`]）。
-fn current_base(
+pub(crate) fn current_base(
     segments: Option<&Vec<SocialBase>>,
     kind: SocialKind,
     month: PayMonth,
@@ -1081,7 +1121,10 @@ fn person_of(
 /// 不拿半套参数猜着算）。
 ///
 /// 不走 [`hr_domain::pay_rule::resolve`]：那个要求工资、个税参数也齐全，缴费明细不该被它们挡住。
-fn social_params_in(conn: &Connection, month: PayMonth) -> Result<Option<SocialParams>, AppError> {
+pub(crate) fn social_params_in(
+    conn: &Connection,
+    month: PayMonth,
+) -> Result<Option<SocialParams>, AppError> {
     let rules = repo::pay::pay_rules(conn)?;
     Ok(hr_domain::social::assemble(&rules, month.0)?)
 }

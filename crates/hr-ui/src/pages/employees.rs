@@ -9,6 +9,7 @@ mod actions;
 mod form;
 mod ocr;
 mod panes;
+mod pay_year;
 mod record_actions;
 mod records;
 mod retirement_plan;
@@ -50,6 +51,8 @@ use crate::support::{DataHub, Navigator, ReasonForm};
 use crate::table_fit::{self, ColumnWidths, FitsColumns, MIN_COLUMN_WIDTH};
 use crate::widgets;
 use form::EmployeeForm;
+/// "工资社保"页签的内容实体；界面测试从外面读它的现状（选中的人、年度、事实、点选的月份）。
+pub use pay_year::PayYearPane;
 use records::RecordForm;
 pub use records::RecordKind;
 pub use retirement_plan::RetirementPlanForm;
@@ -91,10 +94,12 @@ pub enum DetailTab {
     Changes,
     Assessments,
     Leave,
+    /// 工资与社保的年度明细（2026-12-26 登记；内容在 `pay_year.rs`）。
+    Pay,
 }
 
 impl DetailTab {
-    pub const ALL: [DetailTab; 7] = [
+    pub const ALL: [DetailTab; 8] = [
         DetailTab::Basic,
         DetailTab::Contracts,
         DetailTab::Education,
@@ -102,6 +107,7 @@ impl DetailTab {
         DetailTab::Changes,
         DetailTab::Assessments,
         DetailTab::Leave,
+        DetailTab::Pay,
     ];
 
     fn label(self) -> &'static str {
@@ -113,6 +119,7 @@ impl DetailTab {
             DetailTab::Changes => "履历",
             DetailTab::Assessments => "考核",
             DetailTab::Leave => "离职内退",
+            DetailTab::Pay => "工资社保",
         }
     }
 
@@ -126,6 +133,7 @@ impl DetailTab {
             DetailTab::Changes => "changes",
             DetailTab::Assessments => "assessments",
             DetailTab::Leave => "leave",
+            DetailTab::Pay => "pay",
         }
     }
 }
@@ -301,6 +309,8 @@ pub struct EmployeesPage {
     split: Entity<ResizableState>,
     /// 上次记下来的详情宽度（像素）。拖完之后和它不一样才写进界面设置。
     saved_detail_width: f32,
+    /// "工资社保"页签的内容（自己响应换年度、点月份，见 `pay_year`）。
+    pay_year: Entity<PayYearPane>,
 }
 
 /// 详情分栏的宽度记在哪一条界面设置里（JSON 文本，就是一个数字）。界面设置随备份一起保存，不记操作日志。
@@ -377,6 +387,7 @@ impl EmployeesPage {
         .detach();
         let saved = service.setting(DETAIL_WIDTH_SETTING);
         let saved_detail_width = saved_detail_width(saved.ok().flatten().as_deref());
+        let pay_year = cx.new(PayYearPane::new);
 
         let mut page = Self {
             service,
@@ -402,6 +413,7 @@ impl EmployeesPage {
             revealed_id: None,
             split,
             saved_detail_width,
+            pay_year,
         };
         page.reload(window, cx);
         page
@@ -436,7 +448,15 @@ impl EmployeesPage {
     pub fn select(&mut self, id: EmployeeId, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.revealed_id = None;
+        self.show_pay_year(id, cx);
         cx.notify();
+    }
+
+    /// "工资社保"页签跟着选中的人走：换了人才重新取数（`PayYearPane::show` 自己判）。
+    fn show_pay_year(&mut self, id: EmployeeId, cx: &mut Context<Self>) {
+        let service = Arc::clone(&self.service);
+        self.pay_year
+            .update(cx, |pane, cx| pane.show(&service, id, cx));
     }
 
     /// 勾选或取消"显示已作废的档案"（界面上是列表底部的那一个勾选框；界面测试也用它）。
@@ -463,6 +483,7 @@ impl EmployeesPage {
         self.selected = Some(id);
         self.active_tab = tab;
         self.revealed_id = None;
+        self.show_pay_year(id, cx);
         cx.notify();
     }
 
@@ -585,12 +606,15 @@ impl EmployeesPage {
     fn on_table_event(&mut self, event: &TableEvent, cx: &mut Context<Self>) {
         match event {
             TableEvent::SelectRow(row_ix) => {
-                if let Some(row) = self.rows.get(*row_ix) {
+                let row_id = self.rows.get(*row_ix).map(|row| row.id);
+                if let Some(id) = row_id {
                     // 换了人才清掉：点回同一行时，刚申请查看的号码还在
-                    if self.selected != Some(row.id) {
+                    if self.selected != Some(id) {
                         self.revealed_id = None;
+                        // "工资社保"页签的数据跟着换人走（点同一行不用重取）
+                        self.show_pay_year(id, cx);
                     }
-                    self.selected = Some(row.id);
+                    self.selected = Some(id);
                     cx.notify();
                 }
             }

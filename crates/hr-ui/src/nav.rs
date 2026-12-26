@@ -18,6 +18,10 @@ pub enum Page {
     RosterLeft,
     RosterEarlyRetired,
     RosterNotJoined,
+    /// 工资及社保报表（2026-12-26 登记，共用底座；页面内容归它自己的界面文件）。
+    PayReport,
+    /// 人员、工资、社保的分析图表（同上）。
+    Charts,
     MyViews,
     Dictionary,
     SystemParams,
@@ -44,6 +48,8 @@ impl Page {
             | Page::RosterLeft
             | Page::RosterEarlyRetired
             | Page::RosterNotJoined
+            | Page::PayReport
+            | Page::Charts
             | Page::MyViews => "报表",
             Page::Payroll | Page::SalaryStandards | Page::TaxData | Page::PayRules => "工资",
             Page::SocialEnrollment | Page::SocialBase | Page::SocialParams => "社保",
@@ -78,6 +84,8 @@ impl Page {
             Page::RosterLeft => "离职人员花名册",
             Page::RosterEarlyRetired => "内退人员花名册",
             Page::RosterNotJoined => "未正式入职人员花名册",
+            Page::PayReport => "工资及社保报表",
+            Page::Charts => "分析图表",
             Page::MyViews => "我的视图",
             Page::Payroll => "工资表",
             Page::SalaryStandards => "薪酬标准",
@@ -119,6 +127,8 @@ impl Page {
             Page::RosterLeft => "nav-roster-left",
             Page::RosterEarlyRetired => "nav-roster-early-retired",
             Page::RosterNotJoined => "nav-roster-not-joined",
+            Page::PayReport => "nav-pay-report",
+            Page::Charts => "nav-charts",
             Page::MyViews => "nav-my-views",
             Page::Payroll => "nav-payroll",
             Page::SalaryStandards => "nav-salary-standards",
@@ -147,6 +157,9 @@ impl Page {
             | Page::RosterLeft
             | Page::RosterEarlyRetired
             | Page::RosterNotJoined => IconName::FileSpreadsheet,
+            // 报表组和图表页要拉开：组用柱状图，工资报表用钱袋，分析图表用饼图（都在完整图标集里）
+            Page::PayReport => IconName::Coins,
+            Page::Charts => IconName::ChartPie,
             Page::MyViews => IconName::SlidersHorizontal,
             Page::Payroll => IconName::Table2,
             Page::SalaryStandards => IconName::HandCoins,
@@ -230,6 +243,8 @@ pub const NAV_GROUPS: [NavGroup; 6] = [
             Page::RosterLeft,
             Page::RosterEarlyRetired,
             Page::RosterNotJoined,
+            Page::PayReport,
+            Page::Charts,
             Page::MyViews,
         ],
     },

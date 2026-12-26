@@ -18,6 +18,7 @@ pub mod entries;
 pub mod export;
 pub mod input;
 pub mod periods;
+pub mod report;
 pub mod rules;
 pub mod sheet_import;
 pub mod slips;

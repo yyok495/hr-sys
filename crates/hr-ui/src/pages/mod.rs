@@ -5,6 +5,7 @@
 
 pub mod audit_log;
 pub mod backup;
+pub mod charts;
 pub mod contracts;
 pub mod data_import;
 pub mod dictionary;
@@ -13,6 +14,7 @@ pub mod my_views;
 pub mod organization;
 pub mod parameters;
 pub mod pay;
+pub mod pay_report;
 pub mod reminders;
 pub mod roster;
 pub mod social_base;
@@ -54,6 +56,9 @@ pub struct Pages {
     pub social_enrollment: Entity<social_enrollment::SocialEnrollmentPage>,
     pub social_base: Entity<social_base::SocialBasePage>,
     pub social_params: Entity<social_params::SocialParamsPage>,
+    /// "报表"组新登记的两页（2026-12-26，共用底座；页面内容归各自的界面文件）。
+    pub pay_report: Entity<pay_report::PayReportPage>,
+    pub charts: Entity<charts::ChartsPage>,
 }
 
 impl Pages {
@@ -108,6 +113,9 @@ impl Pages {
             social_params: cx.new(|cx| {
                 social_params::SocialParamsPage::new(Arc::clone(&service), hub, window, cx)
             }),
+            pay_report: cx
+                .new(|cx| pay_report::PayReportPage::new(Arc::clone(&service), hub, window, cx)),
+            charts: cx.new(|cx| charts::ChartsPage::new(Arc::clone(&service), hub, window, cx)),
         }
     }
 
@@ -153,6 +161,11 @@ impl Pages {
             .update(cx, |page, _| page.connect_shell(bridge.clone()));
         self.social_params
             .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        // "报表"组新登记的两页同理（跳转通道在启动时一次性分发）
+        self.pay_report
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.charts
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
     }
 
     /// 切到某个页面之前调用：让一到就要是最新数据的页面重新取数。
@@ -194,6 +207,8 @@ impl Pages {
             Page::SocialEnrollment => self.social_enrollment.clone().into_any_element(),
             Page::SocialBase => self.social_base.clone().into_any_element(),
             Page::SocialParams => self.social_params.clone().into_any_element(),
+            Page::PayReport => self.pay_report.clone().into_any_element(),
+            Page::Charts => self.charts.clone().into_any_element(),
         }
     }
 }

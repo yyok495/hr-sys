@@ -19,6 +19,7 @@ use hr_app::pay::standards_import::{StandardsImportRow, write_standards_workbook
 use hr_app::{HrService, RosterKind};
 use hr_domain::dates::YearMonth;
 use hr_domain::pay_model::PayMethod;
+use hr_domain::report::{ReportDimension, ReportFilter};
 use hr_ui::Page;
 
 /// 测试数据目录名的前缀。
@@ -63,6 +64,12 @@ fn rows_of(page: Page, service: &HrService) -> usize {
             service
                 .enrollments(hr_app::pay::view::SocialFilter::new())
                 .map(|rows| rows.len()),
+        ),
+        // 工资及社保报表页：默认的按部门汇总，末行是合计、不算数据行（库里没有工资月份时是空状态）
+        Page::PayReport => count(
+            service
+                .pay_report(ReportFilter::default(), ReportDimension::Department, None)
+                .map(|table| table.rows.len().saturating_sub(1)),
         ),
         _ => 0,
     }
@@ -168,6 +175,8 @@ fn every_list_table_gets_real_height_and_draws_its_rows(cx: &mut TestAppContext)
         Page::PayRules,
         Page::SocialBase,
         Page::SocialEnrollment,
+        // 工资及社保报表页（示例库自带三个月份，按部门汇总有行可画）
+        Page::PayReport,
     ];
     let mut checked = 0;
     for page in pages {

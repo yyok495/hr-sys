@@ -100,6 +100,9 @@ fn list_tables_fit_the_default_window_without_scrolling_sideways(cx: &mut TestAp
         Page::SocialBase,
         // 二期第 2 步"社保"组：参保信息页（S10 起示例库自带参保信息，这页真的量到）
         Page::SocialEnrollment,
+        // 工资及社保报表页：汇总模式 9～10 列，基准宽度之和不到 1000px，1366 × 768 下应一屏看得全
+        // （分月模式月份多时有意横向滚动，不在这里量）
+        Page::PayReport,
     ];
     let mut checked: Vec<String> = Vec::new();
     for page in pages {
