@@ -87,7 +87,7 @@ fn sheet_name(kind: RosterKind) -> String {
 }
 
 /// 一列的宽度（Excel 的字符宽度）：按表头估算，长文字的列放宽一些。
-fn column_width(column: &RosterColumn) -> f64 {
+pub(crate) fn column_width(column: &RosterColumn) -> f64 {
     let base: f64 = column
         .header
         .chars()
@@ -104,7 +104,7 @@ fn column_width(column: &RosterColumn) -> f64 {
 }
 
 /// 金额从"分"变成元的数值。只在写进 Excel 时用；除法用 Decimal 完成，不拿浮点算钱。
-fn yuan(cents: i64) -> f64 {
+pub(crate) fn yuan(cents: i64) -> f64 {
     money::cents_to_yuan(cents).to_f64().unwrap_or(0.0)
 }
 
@@ -246,7 +246,7 @@ impl HrService {
 }
 
 /// 没写扩展名时补上 `.xlsx`。
-fn with_extension(path: &Path) -> PathBuf {
+pub(crate) fn with_extension(path: &Path) -> PathBuf {
     let has_xlsx = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
@@ -258,16 +258,16 @@ fn with_extension(path: &Path) -> PathBuf {
 }
 
 /// 一份格式。表头和数据都带细边框，和现有表格一致。
-struct Styles {
-    title: Format,
-    head: Format,
-    text: Format,
-    number: Format,
-    money: Format,
+pub(crate) struct Styles {
+    pub(crate) title: Format,
+    pub(crate) head: Format,
+    pub(crate) text: Format,
+    pub(crate) number: Format,
+    pub(crate) money: Format,
 }
 
 impl Styles {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let boxed = Format::new().set_border(FormatBorder::Thin);
         Self {
             title: Format::new()
@@ -290,7 +290,7 @@ impl Styles {
 ///
 /// `columns` 是要写的列的下标（按写出顺序），空表示全部。`merge_departments` 为真时，
 /// "部门"那一列相邻的同名单元格合并成一格（和现有表格一样，代价是不能筛选）。
-fn write_workbook(
+pub(crate) fn write_workbook(
     roster: &Roster,
     path: &Path,
     merge_departments: bool,

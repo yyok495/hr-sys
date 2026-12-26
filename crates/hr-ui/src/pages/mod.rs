@@ -12,8 +12,12 @@ pub mod employees;
 pub mod my_views;
 pub mod organization;
 pub mod parameters;
+pub mod pay;
 pub mod reminders;
 pub mod roster;
+pub mod social_base;
+pub mod social_enrollment;
+pub mod social_params;
 pub mod status_change;
 
 use std::sync::Arc;
@@ -42,6 +46,14 @@ pub struct Pages {
     /// 四张名册页，下标同 [`RosterKind::ALL`]。
     pub rosters: [Entity<roster::RosterPage>; 4],
     pub my_views: Entity<my_views::MyViewsPage>,
+    pub payroll: Entity<pay::payroll::PayrollPage>,
+    pub salary_standards: Entity<pay::standards::SalaryStandardsPage>,
+    pub tax_data: Entity<pay::tax_data::TaxDataPage>,
+    pub pay_rules: Entity<pay::rules::PayRulesPage>,
+    /// 二期第 2 步"社保"组的三个页面（2026-12-26 登记；页面由工作包 S6～S8 施工）。
+    pub social_enrollment: Entity<social_enrollment::SocialEnrollmentPage>,
+    pub social_base: Entity<social_base::SocialBasePage>,
+    pub social_params: Entity<social_params::SocialParamsPage>,
 }
 
 impl Pages {
@@ -79,6 +91,23 @@ impl Pages {
             rosters,
             my_views: cx
                 .new(|cx| my_views::MyViewsPage::new(Arc::clone(&service), hub, window, cx)),
+            payroll: cx
+                .new(|cx| pay::payroll::PayrollPage::new(Arc::clone(&service), hub, window, cx)),
+            salary_standards: cx.new(|cx| {
+                pay::standards::SalaryStandardsPage::new(Arc::clone(&service), hub, window, cx)
+            }),
+            tax_data: cx
+                .new(|cx| pay::tax_data::TaxDataPage::new(Arc::clone(&service), hub, window, cx)),
+            pay_rules: cx
+                .new(|cx| pay::rules::PayRulesPage::new(Arc::clone(&service), hub, window, cx)),
+            social_enrollment: cx.new(|cx| {
+                social_enrollment::SocialEnrollmentPage::new(Arc::clone(&service), hub, window, cx)
+            }),
+            social_base: cx
+                .new(|cx| social_base::SocialBasePage::new(Arc::clone(&service), hub, window, cx)),
+            social_params: cx.new(|cx| {
+                social_params::SocialParamsPage::new(Arc::clone(&service), hub, window, cx)
+            }),
         }
     }
 
@@ -107,6 +136,23 @@ impl Pages {
         for page in &self.rosters {
             page.update(cx, |page, _| page.connect_shell(bridge.clone()));
         }
+        // 二期"工资"组的四个页面：跳转通道也在这里一次性分发——
+        // 外壳只在启动时调一回本方法，后面的界面包只填各自页面文件、改不到这里
+        self.payroll
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.salary_standards
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.tax_data
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.pay_rules
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        // 二期第 2 步"社保"组的三个页面同理
+        self.social_enrollment
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.social_base
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
+        self.social_params
+            .update(cx, |page, _| page.connect_shell(bridge.clone()));
     }
 
     /// 切到某个页面之前调用：让一到就要是最新数据的页面重新取数。
@@ -141,6 +187,13 @@ impl Pages {
                 .roster(RosterKind::NotJoined)
                 .clone()
                 .into_any_element(),
+            Page::Payroll => self.payroll.clone().into_any_element(),
+            Page::SalaryStandards => self.salary_standards.clone().into_any_element(),
+            Page::TaxData => self.tax_data.clone().into_any_element(),
+            Page::PayRules => self.pay_rules.clone().into_any_element(),
+            Page::SocialEnrollment => self.social_enrollment.clone().into_any_element(),
+            Page::SocialBase => self.social_base.clone().into_any_element(),
+            Page::SocialParams => self.social_params.clone().into_any_element(),
         }
     }
 }

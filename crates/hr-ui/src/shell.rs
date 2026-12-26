@@ -367,6 +367,13 @@ impl AppShell {
                     .update(cx, |page, cx| page.pick(id, window, cx));
                 self.navigate(Page::StatusChanges, cx);
             }
+            Go::SalaryStandard(id) => {
+                // 让薪酬标准页选中这个人，再切过去（空壳页只记下编号，WP27 做成真的选中）
+                self.pages
+                    .salary_standards
+                    .update(cx, |page, cx| page.pick(id, window, cx));
+                self.navigate(Page::SalaryStandards, cx);
+            }
         }
     }
 
@@ -469,7 +476,8 @@ impl AppShell {
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(*page, cx)));
         }
         if group.items.is_empty() {
-            // 还没有页面的模块（第 2 期）：整项用次要色放灰，只作提示，不能点。
+            // 还没有页面的模块（登记了一级、页面还没做，例如 2026-12-26 之前的"社保"）：整项用次要色放灰，
+            // 只作提示，不能点。现在六组都有页面，这条分支留给以后新登记的模块。
             // 不能靠组件库的"禁用"变灰：颜色是写在名称和图标自己身上的（见 `nav_label_style`）
             let muted = theme.muted_foreground;
             return SidebarMenuItem::new(group.label)
@@ -878,7 +886,7 @@ mod tests {
     #[test]
     fn long_paths_are_cut_at_a_separator_in_the_middle() {
         // 47 个字符，上限 46：开头留到 terry，省略号后面从 Local 那一级开始，
-        // 前后两段都是完整的目录名
+        // 前后两段都是完整的目录名（路径是编造的，不用本机的用户名）
         assert_eq!(
             middle_ellipsis(
                 "C:\\Users\\terry\\AppData\\Local\\Temp\\hr_sys_v2\\data",

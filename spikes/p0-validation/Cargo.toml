@@ -10,6 +10,11 @@ publish.workspace = true
 name = "p0-validation"
 path = "src/main.rs"
 
+# 二期 WP0 可编辑表格小验证：弹真实窗口试工资表的手感，带 --shot 时自动落截图
+[[bin]]
+name = "editable-grid"
+path = "src/editable_main.rs"
+
 [dependencies]
 gpui-kit = { workspace = true }
 raw-window-handle = { workspace = true }

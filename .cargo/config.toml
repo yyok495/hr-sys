@@ -2,9 +2,21 @@
 # 因此把 crates.io 源替换为阿里云镜像（稀疏索引），以便不开代理也能构建。
 #
 # - Cargo.lock 里记录的仍是 crates.io 的正式来源，换回官方源时无需改动锁文件；
-# - 代理恢复后如需改回官方源：删除本文件，或执行 `cargo build --config 'source.crates-io.replace-with=""'`。
+# - 代理恢复后如需改回官方源：删掉本文件的 [source.crates-io]、[source.aliyun] 两段（保留 [build] 并行度上限），
+#   或执行 `cargo build --config 'source.crates-io.replace-with=""'`。
 [source.crates-io]
 replace-with = "aliyun"
 
 [source.aliyun]
 registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
+
+# 构建并行度上限 6（2026-12-23 实测后加上）。
+# 为什么：hr-ui 有 14 个集成测试程序，每个都要整份链上 hr-ui + gpui + hr-app（单个 exe 约 112 MB）。
+# 只要有下层 crate 重新编译，这 14 个和主程序会在同一刻一起重链。本机 22 个逻辑处理器全开时，15 个 rustc
+# 加 15 个 link 同时跑，构建进程要 48 GB 内存，系统提交内存贴着上限走，页面文件膨胀慢一步就是
+# `LINK : fatal error LNK1102: 内存不足`，表现为 `cargo test --workspace` 偶发以 101 退出、重跑又过。
+# 实测（本机 31.6 GB 内存，日常程序已占约 43 GB 提交内存）：并行度 6 时构建进程峰值 15.9 GB，
+# 不用页面文件膨胀，这一轮 47 秒；默认并行度要 1 分 53 秒（在换页）；8 时仍要膨胀、仍贴着上限。
+# 换到内存更大的机器、或测试程序变少后可以调大或删掉这一段；命令行 -j 和环境变量 CARGO_BUILD_JOBS 仍然优先。
+[build]
+jobs = 6

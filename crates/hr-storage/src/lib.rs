@@ -24,6 +24,12 @@ use hr_domain::model::{
     EarlyRetirement, Education, Employee, EmployeeId, EmploymentChange, HeadcountRow, ImportBatch,
     ImportRow, JobGrade, Parameter, Position, Qualification, RecordId, Unit, UnitId,
 };
+use hr_domain::pay_model::{
+    PayAdjustment, PayAdjustmentId, PayEntry, PayItem, PayItemId, PayMember, PayMemberId, PayMonth,
+    PayPeriod, PayPeriodId, PayRule, PayRuleId, PaySnapshot, SalaryStandard, SalaryStandardId,
+    SnapshotId, SocialArrears, SocialArrearsId, SocialBase, SocialBaseId, SocialEnrollment,
+    SocialEnrollmentId, TaxDeduction, TaxDeductionId, TaxOpening, TaxPeriod,
+};
 use rusqlite::{Connection, Transaction};
 
 pub use error::StorageError;
@@ -400,4 +406,88 @@ storage_methods!(write system => {
     fn insert_import_batch(batch: &mut ImportBatch) -> Result<(), StorageError>;
     fn insert_import_row(row: &ImportRow) -> Result<(), StorageError>;
     fn save_headcount(period: &YearMonth, rows: &[HeadcountRow], at: &str) -> Result<(), StorageError>;
+});
+
+// 二期工资的十张表（repo/pay.rs）。写入名单、工资表、补差记录、快照的函数在月份不是编辑中时
+// 会被迁移 004 的触发器拒绝，用 repo::pay::is_locked_period 认出来。
+storage_methods!(read pay => {
+    fn pay_items() -> Result<Vec<PayItem>, StorageError>;
+    fn pay_item(id: PayItemId) -> Result<Option<PayItem>, StorageError>;
+    fn pay_rules() -> Result<Vec<PayRule>, StorageError>;
+    fn pay_rule(id: PayRuleId) -> Result<Option<PayRule>, StorageError>;
+    fn salary_standards(employee: Option<EmployeeId>, include_voided: bool) -> Result<Vec<SalaryStandard>, StorageError>;
+    fn salary_standard(id: SalaryStandardId) -> Result<Option<SalaryStandard>, StorageError>;
+    fn pay_periods() -> Result<Vec<PayPeriod>, StorageError>;
+    fn pay_period(id: PayPeriodId) -> Result<Option<PayPeriod>, StorageError>;
+    fn pay_period_by_month(month: PayMonth) -> Result<Option<PayPeriod>, StorageError>;
+    fn last_pay_period() -> Result<Option<PayPeriod>, StorageError>;
+    fn pay_periods_in_tax_period(tax_period: TaxPeriod) -> Result<Vec<PayPeriod>, StorageError>;
+    fn pay_members(period_id: PayPeriodId) -> Result<Vec<PayMember>, StorageError>;
+    fn pay_member(id: PayMemberId) -> Result<Option<PayMember>, StorageError>;
+    fn pay_member_of(period_id: PayPeriodId, employee: EmployeeId) -> Result<Option<PayMember>, StorageError>;
+    fn pay_entries(period_id: PayPeriodId) -> Result<Vec<PayEntry>, StorageError>;
+    fn pay_entries_of(member_id: PayMemberId) -> Result<Vec<PayEntry>, StorageError>;
+    fn pay_adjustments(period: Option<PayPeriodId>, employee: Option<EmployeeId>, include_voided: bool) -> Result<Vec<PayAdjustment>, StorageError>;
+    fn pay_adjustment(id: PayAdjustmentId) -> Result<Option<PayAdjustment>, StorageError>;
+    fn tax_differences_for_origins(origin_period_ids: &[PayPeriodId]) -> Result<Vec<PayAdjustment>, StorageError>;
+    fn tax_deductions(employee: Option<EmployeeId>, include_voided: bool) -> Result<Vec<TaxDeduction>, StorageError>;
+    fn tax_deduction(id: TaxDeductionId) -> Result<Option<TaxDeduction>, StorageError>;
+    fn tax_openings(tax_year: i16) -> Result<Vec<TaxOpening>, StorageError>;
+    fn tax_opening(employee: EmployeeId, tax_year: i16) -> Result<Option<TaxOpening>, StorageError>;
+    fn pay_snapshots(period_id: PayPeriodId) -> Result<Vec<PaySnapshot>, StorageError>;
+    fn pay_snapshot(period_id: PayPeriodId, employee: EmployeeId) -> Result<Option<PaySnapshot>, StorageError>;
+});
+
+storage_methods!(write pay => {
+    fn insert_pay_item(item: &mut PayItem, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_pay_item(item: &PayItem, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_pay_rule(rule: &mut PayRule, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_pay_rule(rule: &PayRule, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_pay_rule(id: PayRuleId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_salary_standard(standard: &mut SalaryStandard, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_salary_standard(standard: &SalaryStandard, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_salary_standard(id: SalaryStandardId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_pay_period(period: &mut PayPeriod, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_pay_period(period: &PayPeriod, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_pay_member(member: &mut PayMember, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_pay_member(member: &PayMember, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_pay_entry(entry: &mut PayEntry, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_pay_entry(entry: &PayEntry, at: &str, by: &str) -> Result<(), StorageError>;
+    fn upsert_pay_entries(entries: &[PayEntry], at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_pay_adjustment(adjustment: &mut PayAdjustment, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_pay_adjustment(adjustment: &PayAdjustment, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_pay_adjustment(id: PayAdjustmentId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_tax_deduction(record: &mut TaxDeduction, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_tax_deduction(record: &TaxDeduction, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_tax_deduction(id: TaxDeductionId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_tax_opening(record: &mut TaxOpening, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_tax_opening(record: &TaxOpening, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_pay_snapshot(snapshot: &mut PaySnapshot) -> Result<(), StorageError>;
+    fn update_snapshot_appendix(id: SnapshotId, appendix_json: &str) -> Result<(), StorageError>;
+});
+
+// 二期第 2 步的三张社保表（repo/social.rs，迁移 005）。参保信息和缴费基数是主数据的日期段，
+// 没有封账触发器；欠款台账是计算结果，所属月份不是编辑中时写入被触发器拒绝（用 repo::pay::is_locked_period 认）。
+storage_methods!(read social => {
+    fn social_enrollments(employee: Option<EmployeeId>, include_voided: bool) -> Result<Vec<SocialEnrollment>, StorageError>;
+    fn social_enrollment(id: SocialEnrollmentId) -> Result<Option<SocialEnrollment>, StorageError>;
+    fn social_enrollment_in(employee: EmployeeId, kind: hr_domain::pay_model::SocialKind, month: YearMonth) -> Result<Option<SocialEnrollment>, StorageError>;
+    fn social_bases(employee: Option<EmployeeId>, include_voided: bool) -> Result<Vec<SocialBase>, StorageError>;
+    fn social_base(id: SocialBaseId) -> Result<Option<SocialBase>, StorageError>;
+    fn social_base_in(employee: EmployeeId, kind: hr_domain::pay_model::SocialKind, month: YearMonth) -> Result<Option<SocialBase>, StorageError>;
+    fn social_arrears_list(period: Option<PayPeriodId>, employee: Option<EmployeeId>, include_voided: bool) -> Result<Vec<SocialArrears>, StorageError>;
+    fn social_arrears(id: SocialArrearsId) -> Result<Option<SocialArrears>, StorageError>;
+    fn social_arrears_of(period: PayPeriodId, employee: EmployeeId) -> Result<Vec<SocialArrears>, StorageError>;
+});
+
+storage_methods!(write social => {
+    fn insert_social_enrollment(row: &mut SocialEnrollment, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_social_enrollment(row: &SocialEnrollment, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_social_enrollment(id: SocialEnrollmentId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_social_base(row: &mut SocialBase, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_social_base(row: &SocialBase, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_social_base(id: SocialBaseId, at: &str, by: &str) -> Result<(), StorageError>;
+    fn insert_social_arrears(row: &mut SocialArrears, at: &str, by: &str) -> Result<(), StorageError>;
+    fn update_social_arrears(row: &SocialArrears, at: &str, by: &str) -> Result<(), StorageError>;
+    fn void_social_arrears(id: SocialArrearsId, reason: &str, at: &str, by: &str) -> Result<(), StorageError>;
 });

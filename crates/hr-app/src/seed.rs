@@ -1,13 +1,20 @@
-//! 预置的数据字典（设计方案 6.5 节）。
+//! 预置的数据字典（设计方案 6.5 节）和二期的预置工资项目（二期开发方案 3.4 节）。
 //!
-//! 三种维护方式：预置可改（来自现有表格的 8 个、参照国家标准的 5 个、系统建议的 3 个）、
-//! 使用者自建（年度考核等次，取值已由使用者 2026-12-19 确认）、系统内置只读（3 个）。
-//! 预置只执行一次：库里已经做过预置就不再写入，使用者后来改的名称、停用的取值都不会被覆盖。
-//! 程序后来新增的预置取值（新状态、新变动类型）由 [`top_up`] 每次启动按编码补齐，同样不动已有的。
+//! 字典有三种维护方式：预置可改（来自现有表格的 8 个、参照国家标准的 5 个、系统建议的 3 个）、
+//! 使用者自建（年度考核等次，取值已由使用者 2026-12-19 确认）、系统内置只读（4 个，含二期的
+//! 「工资项目类别」）。预置只执行一次：库里已经做过预置就不再写入，使用者后来改的名称、停用的
+//! 取值都不会被覆盖。
+//! 程序后来新增的预置取值（新状态、新变动类型、二期三种字典和五种操作类型）由 [`top_up`] 每次启动
+//! 按编码补齐，同样不动已有的；二期的预置工资项目由 [`top_up_pay_items`] 按同样的规矩补齐——
+//! 它们不走数据库迁移：迁移只能跑一次，做不了"补缺不覆盖"（服务分册 1.3 节）。
 //! 国家标准的取值以现行有效版本为准，上线前请使用者核对一遍（设计方案的要求）。
 
 use hr_domain::model::codes;
-use hr_domain::model::{DictItem, DictType, DictionaryGroup, ItemAttrs, RosterKind};
+use hr_domain::model::{DictItem, DictType, DictionaryGroup, ItemAttrs, ItemStatus, RosterKind};
+use hr_domain::pay_model::codes as pay_codes;
+use hr_domain::pay_model::{
+    PayFormula, PayItem, PayItemId, PayItemKind, PaySource, RoundMethod, Rounding, TaxAttribute,
+};
 use hr_storage::repo;
 use hr_storage::{Storage, StorageError};
 
@@ -40,6 +47,7 @@ fn plain(code: &str, name: &'static str) -> ItemSeed {
         attrs: ItemAttrs {
             counts_as_active: None,
             roster: None,
+            pay: None,
         },
         builtin: false,
     }
@@ -59,6 +67,7 @@ fn status_item(code: &str, name: &'static str, counts: bool, roster: RosterKind)
         attrs: ItemAttrs {
             counts_as_active: Some(counts),
             roster: Some(roster),
+            pay: None,
         },
         ..builtin(code, name)
     }
@@ -412,6 +421,52 @@ fn types() -> Vec<TypeSeed> {
                 builtin(codes::audit::RESTORE, "恢复"),
                 builtin(codes::audit::DICT_MAINTAIN, "字典维护"),
                 builtin(codes::audit::PARAMETER, "参数设置"),
+                // 二期新增的五种操作类型（二期开发方案 3.8）；升级后的老库由 top_up 按编码补进
+                builtin(codes::audit::CALCULATE, "计算工资"),
+                builtin(codes::audit::CLOSE_PERIOD, "封账"),
+                builtin(codes::audit::TAX_CHECK, "税额核对"),
+                builtin(codes::audit::ADJUST, "一次性发放与补差"),
+                builtin(codes::audit::REPLAY, "复算核对"),
+            ],
+        ),
+        // 二期新增的三种字典（二期开发方案 3.8），排在最后：库里已有的字典顺序不受影响
+        kind(
+            codes::dict::PAY_ITEM_CATEGORY,
+            "工资项目类别",
+            "工资项目维护里的「种类」。程序依赖编码：工资项目存库的种类就是这里的编码。",
+            system,
+            // 编码和名称直接取自领域层的枚举，字典和存库的取值永远一致
+            PayItemKind::ALL
+                .iter()
+                .map(|value| builtin(value.as_str(), value.label()))
+                .collect(),
+        ),
+        kind(
+            codes::dict::DEDUCTION_KIND,
+            "扣除项目",
+            "个税资料里扣除记录的「扣除项目」；工资规则里扣除标准的每一档也按这里的取值登记。",
+            business,
+            vec![
+                plain("child_education", "子女教育"),
+                plain("infant_care", "3 岁以下婴幼儿照护"),
+                plain("continuing_education", "继续教育"),
+                plain("housing_loan", "住房贷款利息"),
+                plain("housing_rent", "住房租金"),
+                plain("elderly_support", "赡养老人"),
+                plain("other", "其他扣除"),
+            ],
+        ),
+        kind(
+            codes::dict::PAY_OFF_REASON,
+            "不计发原因",
+            "工资月份的名单里关掉某人「本月计发」时要选的原因。预置的是常见情形，取值待使用者按实际情况增改。",
+            business,
+            vec![
+                plain("secondment", "借调"),
+                plain("unpaid_leave", "停薪留职"),
+                plain("long_sick", "长期病假"),
+                plain("deferred", "入职当月缓发"),
+                plain("other", "其他"),
             ],
         ),
     ]
@@ -494,6 +549,306 @@ fn insert_missing(tx: &rusqlite::Connection, at: &str, by: &str) -> Result<usize
     Ok(added)
 }
 
+/// 一种预置的工资项目（清单见 [`pay_item_seeds`]）。
+struct PayItemSeed {
+    code: &'static str,
+    name: &'static str,
+    kind: PayItemKind,
+    source: PaySource,
+    formula: Option<PayFormula>,
+    in_gross: bool,
+    in_social_total: bool,
+    tax_attribute: TaxAttribute,
+    in_union_base: bool,
+    rounding: Rounding,
+    export_column: &'static str,
+}
+
+impl PayItemSeed {
+    /// 从编码、预置列名、种类、来源起一条记录：四个属性默认都不勾，计税属性"与计税无关"，
+    /// 取整到分，不导出——和方案 3.4 表格里空着的格子一致。
+    fn new(code: &'static str, name: &'static str, kind: PayItemKind, source: PaySource) -> Self {
+        Self {
+            code,
+            name,
+            kind,
+            source,
+            formula: None,
+            in_gross: false,
+            in_social_total: false,
+            tax_attribute: TaxAttribute::None,
+            in_union_base: false,
+            rounding: Rounding::Cent,
+            export_column: "",
+        }
+    }
+
+    /// 挂上公式槽。
+    fn formula(mut self, formula: PayFormula) -> Self {
+        self.formula = Some(formula);
+        self
+    }
+
+    /// 计入应发工资（J）。
+    fn in_gross(mut self) -> Self {
+        self.in_gross = true;
+        self
+    }
+
+    /// 计入"代扣代缴社保公积金合计"（Q）。
+    fn in_social(mut self) -> Self {
+        self.in_social_total = true;
+        self
+    }
+
+    /// 设置计税属性。
+    fn tax(mut self, attribute: TaxAttribute) -> Self {
+        self.tax_attribute = attribute;
+        self
+    }
+
+    /// 改取整方式（默认到分）。
+    fn rounding(mut self, rounding: Rounding) -> Self {
+        self.rounding = rounding;
+        self
+    }
+
+    /// 导出时对应现行表的列字母（B～W）。
+    fn export(mut self, column: &'static str) -> Self {
+        self.export_column = column;
+        self
+    }
+
+    /// 变成要写入的记录；`sort_order` 由调用方按清单里的先后给。
+    fn to_item(&self, sort_order: u32) -> PayItem {
+        PayItem {
+            id: PayItemId(0),
+            code: self.code.to_string(),
+            name: self.name.to_string(),
+            kind: self.kind,
+            source: self.source,
+            formula: self.formula,
+            in_gross: self.in_gross,
+            in_social_total: self.in_social_total,
+            tax_attribute: self.tax_attribute,
+            in_union_base: self.in_union_base,
+            rounding: self.rounding,
+            export_column: self.export_column.to_string(),
+            // 导出表头预置时一律留空：导出时用项目的名称。现行表 O 列的表头原文拿到脱敏副本后
+            // 由使用者改数据填上，不在这里写猜测的文字（二期开发方案 3.4、1.6 第 8 条）
+            export_header: String::new(),
+            sort_order,
+            status: ItemStatus::Active,
+            builtin: true,
+            note: String::new(),
+        }
+    }
+}
+
+/// 二期开发方案 3.4 的 25 个预置工资项目，顺序就是 `sort_order`（也和 `codes::pay_item::PRESET` 一致）。
+///
+/// 全部是 `builtin`：使用者只能改名称、顺序、四个属性、取整方式、导出列，编码、种类、来源、公式
+/// 由程序锁住。三个公式发放项的计税属性保持默认的"与计税无关"：它们靠"计入应发"进 J，进了 J 就
+/// 计税（方案 3.4 的说明）。`in_union_base` 全部不勾：工会经费的基数默认就是 J 或 T，不另加项目。
+fn pay_item_seeds() -> Vec<PayItemSeed> {
+    use pay_codes::pay_item as c;
+
+    // 从档案带过来的文字栏（工号、姓名、部门、身份证号）
+    fn text(code: &'static str, name: &'static str) -> PayItemSeed {
+        PayItemSeed::new(code, name, PayItemKind::Text, PaySource::Employee)
+    }
+    // 手工录入的项目
+    fn manual(kind: PayItemKind, code: &'static str, name: &'static str) -> PayItemSeed {
+        PayItemSeed::new(code, name, kind, PaySource::Manual)
+    }
+    // 按公式算的项目
+    fn formula_item(
+        kind: PayItemKind,
+        code: &'static str,
+        name: &'static str,
+        formula: PayFormula,
+    ) -> PayItemSeed {
+        PayItemSeed::new(code, name, kind, PaySource::Formula).formula(formula)
+    }
+
+    vec![
+        text(c::EMPLOYEE_NO, "工号"),
+        text(c::NAME, "姓名").export("B"),
+        text(c::DEPARTMENT, "部门名称").export("C"),
+        text(c::ID_NUMBER, "身份证号").export("D"),
+        PayItemSeed::new(
+            c::ANNUAL_SALARY,
+            "年度薪酬",
+            PayItemKind::Input,
+            PaySource::Standard,
+        )
+        .export("E"),
+        formula_item(
+            PayItemKind::Earning,
+            c::FIXED_WAGE,
+            "固定工资",
+            PayFormula::FixedFromAnnual,
+        )
+        .in_gross()
+        .export("F"),
+        formula_item(
+            PayItemKind::Earning,
+            c::ADVANCE_PERFORMANCE,
+            "预发绩效",
+            PayFormula::AdvanceFromAnnual,
+        )
+        .in_gross()
+        .export("G"),
+        // 固定发放额只在系统里用，不导出（方案 3.4：导出列空）
+        formula_item(
+            PayItemKind::Earning,
+            c::FIXED_AMOUNT,
+            "固定发放额",
+            PayFormula::StandardAmount,
+        )
+        .in_gross(),
+        manual(PayItemKind::Deduction, c::ATTENDANCE_DEDUCTION, "考勤扣款")
+            .in_gross()
+            .export("H"),
+        manual(PayItemKind::Earning, c::VILLAGE_ALLOWANCE, "驻村补贴")
+            .in_gross()
+            .export("I"),
+        formula_item(
+            PayItemKind::Subtotal,
+            c::GROSS_PAY,
+            "应发工资",
+            PayFormula::Gross,
+        )
+        .export("J"),
+        manual(PayItemKind::Deduction, c::SOCIAL_PENSION, "代扣养老")
+            .in_social()
+            .tax(TaxAttribute::PreTaxInsurance)
+            .export("K"),
+        // "其他单位代缴"的两项进 Q、不进个税的累计专项扣除（问题 6），计税属性保持"与计税无关"
+        manual(
+            PayItemKind::Deduction,
+            c::SOCIAL_PENSION_OTHER,
+            "代扣其他单位养老",
+        )
+        .in_social()
+        .export("L"),
+        manual(PayItemKind::Deduction, c::SOCIAL_UNEMPLOYMENT, "代扣失业")
+            .in_social()
+            .tax(TaxAttribute::PreTaxInsurance)
+            .export("M"),
+        manual(
+            PayItemKind::Deduction,
+            c::SOCIAL_UNEMPLOYMENT_OTHER,
+            "代扣其他单位失业",
+        )
+        .in_social()
+        .export("N"),
+        manual(PayItemKind::Deduction, c::SOCIAL_MEDICAL, "代扣医疗基本险")
+            .in_social()
+            .tax(TaxAttribute::PreTaxInsurance)
+            .export("O"),
+        manual(
+            PayItemKind::Deduction,
+            c::SOCIAL_CRITICAL_ILLNESS,
+            "大病医疗（固定金额）",
+        )
+        .in_social()
+        .tax(TaxAttribute::PreTaxInsurance)
+        // 大病医疗并入 O 列，表头由排在前的"代扣医疗基本险"提供
+        .export("O"),
+        manual(PayItemKind::Deduction, c::SOCIAL_HPF, "代缴公积金")
+            .in_social()
+            .tax(TaxAttribute::PreTaxInsurance)
+            // 公积金到元、四舍五入（方案 3.4：填 1,234.56 存成 1,235.00）
+            .rounding(Rounding::Yuan(RoundMethod::HalfUp))
+            .export("P"),
+        formula_item(
+            PayItemKind::Subtotal,
+            c::SOCIAL_TOTAL,
+            "代扣代缴社保公积金合计",
+            PayFormula::SocialTotal,
+        )
+        .export("Q"),
+        formula_item(
+            PayItemKind::Deduction,
+            c::INCOME_TAX,
+            "代扣个人所得税",
+            PayFormula::IncomeTax,
+        )
+        .export("R"),
+        formula_item(
+            PayItemKind::Subtotal,
+            c::DEDUCTION_TOTAL,
+            "扣款合计",
+            PayFormula::DeductionTotal,
+        )
+        .export("S"),
+        formula_item(
+            PayItemKind::Subtotal,
+            c::AFTER_TAX,
+            "税后工资",
+            PayFormula::AfterTax,
+        )
+        .export("T"),
+        formula_item(
+            PayItemKind::Deduction,
+            c::UNION_FEE,
+            "代扣工会经费",
+            PayFormula::UnionFee,
+        )
+        .export("U"),
+        formula_item(
+            PayItemKind::Subtotal,
+            c::NET_PAY,
+            "实发工资",
+            PayFormula::NetPay,
+        )
+        .export("V"),
+        PayItemSeed::new(c::REMARK, "备注", PayItemKind::Text, PaySource::Manual).export("W"),
+    ]
+}
+
+/// 补齐预置的工资项目：程序升级后新增的预置项目，库里还没有的按编码补进去。
+/// 每次启动都调用；已有的项目（使用者改过名、调过顺序、改过属性的）一律不动。返回补了几条。
+///
+/// 补进去的排在已有项目的后面，不打乱使用者调过的先后。
+pub fn top_up_pay_items(storage: &mut Storage, at: &str, by: &str) -> Result<usize, StorageError> {
+    let tx = storage.transaction()?;
+    let added = insert_missing_pay_items(&tx, at, by)?;
+    tx.commit()?;
+    Ok(added)
+}
+
+/// 把预置清单里库里还没有的工资项目写进去（在调用方的事务里）。返回补了几条。
+fn insert_missing_pay_items(
+    tx: &rusqlite::Connection,
+    at: &str,
+    by: &str,
+) -> Result<usize, StorageError> {
+    let present = repo::pay::pay_items(tx)?;
+    let next_order = present
+        .iter()
+        .map(|item: &PayItem| item.sort_order)
+        .max()
+        .unwrap_or(0);
+    let mut appended = 0usize;
+    let mut added = 0usize;
+    for (order, seed) in pay_item_seeds().iter().enumerate() {
+        if present.iter().any(|item: &PayItem| item.code == seed.code) {
+            continue;
+        }
+        let mut item = seed.to_item(order as u32);
+        if !present.is_empty() {
+            // 已有的库里按"排在最后"补
+            appended += 1;
+            item.sort_order = next_order + appended as u32;
+        }
+        repo::pay::insert_pay_item(tx, &mut item, at, by)?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +919,9 @@ mod tests {
             codes::dict::ROSTER_TYPE,
             codes::dict::REMINDER_TYPE,
             codes::dict::AUDIT_ACTION,
+            codes::dict::PAY_ITEM_CATEGORY,
+            codes::dict::DEDUCTION_KIND,
+            codes::dict::PAY_OFF_REASON,
         ] {
             assert!(seeded.contains(&code), "字典 {code} 没有预置");
         }
@@ -629,6 +987,487 @@ mod tests {
             .map(|item| item.name)
             .collect();
         assert_eq!(grades, ["优秀", "合格", "基本合格", "不合格"]);
+        // 二期的三种字典（二期开发方案 3.8）：类别是系统内置，编码直接取自领域层的枚举
+        let category: Vec<(String, bool)> = kind(codes::dict::PAY_ITEM_CATEGORY)
+            .items
+            .into_iter()
+            .map(|item| (item.code, item.builtin))
+            .collect();
+        assert_eq!(
+            category,
+            PayItemKind::ALL
+                .iter()
+                .map(|value| (value.as_str().to_string(), true))
+                .collect::<Vec<_>>()
+        );
+        let values = |type_code: &str| -> Vec<(String, String)> {
+            kind(type_code)
+                .items
+                .into_iter()
+                .map(|item| (item.code, item.name.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            values(codes::dict::DEDUCTION_KIND),
+            [
+                ("child_education", "子女教育"),
+                ("infant_care", "3 岁以下婴幼儿照护"),
+                ("continuing_education", "继续教育"),
+                ("housing_loan", "住房贷款利息"),
+                ("housing_rent", "住房租金"),
+                ("elderly_support", "赡养老人"),
+                ("other", "其他扣除"),
+            ]
+            .iter()
+            .map(|(code, name)| (code.to_string(), name.to_string()))
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            values(codes::dict::PAY_OFF_REASON),
+            [
+                ("secondment", "借调"),
+                ("unpaid_leave", "停薪留职"),
+                ("long_sick", "长期病假"),
+                ("deferred", "入职当月缓发"),
+                ("other", "其他"),
+            ]
+            .iter()
+            .map(|(code, name)| (code.to_string(), name.to_string()))
+            .collect::<Vec<_>>()
+        );
+        // 这两种预置可改，取值不带 builtin
+        assert!(
+            kind(codes::dict::DEDUCTION_KIND)
+                .items
+                .iter()
+                .all(|item| !item.builtin)
+        );
+        assert!(
+            kind(codes::dict::PAY_OFF_REASON)
+                .items
+                .iter()
+                .all(|item| !item.builtin)
+        );
+        // 二期的五种操作类型是系统内置取值，名称按 3.8
+        for (code, name) in [
+            (codes::audit::CALCULATE, "计算工资"),
+            (codes::audit::CLOSE_PERIOD, "封账"),
+            (codes::audit::TAX_CHECK, "税额核对"),
+            (codes::audit::ADJUST, "一次性发放与补差"),
+            (codes::audit::REPLAY, "复算核对"),
+        ] {
+            let found = item(codes::dict::AUDIT_ACTION, code);
+            assert!(found.builtin, "操作类型 {code} 程序依赖");
+            assert_eq!(found.name, name);
+        }
+    }
+
+    /// 预置工资项目与二期开发方案 3.4 的清单逐行核对（编码、预置列名、种类、来源、公式槽、
+    /// 四个属性、取整、导出列）；`export_header` 都是空的，公式槽两两不同。
+    #[test]
+    fn preset_pay_items_match_the_contract() {
+        use pay_codes::pay_item as c;
+
+        let seeds = pay_item_seeds();
+        // 编码与顺序：25 行，顺序就是 sort_order，也和 codes::pay_item::PRESET 一致
+        let codes_in_order: Vec<&str> = seeds.iter().map(|seed| seed.code).collect();
+        assert_eq!(codes_in_order, c::PRESET.to_vec());
+
+        /// 一行的期望值，顺序按方案 3.4 的列：编码、预置列名、种类、来源、公式槽、
+        /// 计入应发、计入社保合计、计税属性、计入工会经费基数、取整、导出列。
+        type Row = (
+            &'static str,
+            &'static str,
+            PayItemKind,
+            PaySource,
+            Option<PayFormula>,
+            bool,
+            bool,
+            TaxAttribute,
+            bool,
+            Rounding,
+            &'static str,
+        );
+        let rows: [Row; 25] = [
+            (
+                c::EMPLOYEE_NO,
+                "工号",
+                PayItemKind::Text,
+                PaySource::Employee,
+                None,
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "",
+            ),
+            (
+                c::NAME,
+                "姓名",
+                PayItemKind::Text,
+                PaySource::Employee,
+                None,
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "B",
+            ),
+            (
+                c::DEPARTMENT,
+                "部门名称",
+                PayItemKind::Text,
+                PaySource::Employee,
+                None,
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "C",
+            ),
+            (
+                c::ID_NUMBER,
+                "身份证号",
+                PayItemKind::Text,
+                PaySource::Employee,
+                None,
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "D",
+            ),
+            (
+                c::ANNUAL_SALARY,
+                "年度薪酬",
+                PayItemKind::Input,
+                PaySource::Standard,
+                None,
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "E",
+            ),
+            (
+                c::FIXED_WAGE,
+                "固定工资",
+                PayItemKind::Earning,
+                PaySource::Formula,
+                Some(PayFormula::FixedFromAnnual),
+                true,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "F",
+            ),
+            (
+                c::ADVANCE_PERFORMANCE,
+                "预发绩效",
+                PayItemKind::Earning,
+                PaySource::Formula,
+                Some(PayFormula::AdvanceFromAnnual),
+                true,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "G",
+            ),
+            (
+                c::FIXED_AMOUNT,
+                "固定发放额",
+                PayItemKind::Earning,
+                PaySource::Formula,
+                Some(PayFormula::StandardAmount),
+                true,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "",
+            ),
+            (
+                c::ATTENDANCE_DEDUCTION,
+                "考勤扣款",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                true,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "H",
+            ),
+            (
+                c::VILLAGE_ALLOWANCE,
+                "驻村补贴",
+                PayItemKind::Earning,
+                PaySource::Manual,
+                None,
+                true,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "I",
+            ),
+            (
+                c::GROSS_PAY,
+                "应发工资",
+                PayItemKind::Subtotal,
+                PaySource::Formula,
+                Some(PayFormula::Gross),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "J",
+            ),
+            (
+                c::SOCIAL_PENSION,
+                "代扣养老",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::PreTaxInsurance,
+                false,
+                Rounding::Cent,
+                "K",
+            ),
+            (
+                c::SOCIAL_PENSION_OTHER,
+                "代扣其他单位养老",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "L",
+            ),
+            (
+                c::SOCIAL_UNEMPLOYMENT,
+                "代扣失业",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::PreTaxInsurance,
+                false,
+                Rounding::Cent,
+                "M",
+            ),
+            (
+                c::SOCIAL_UNEMPLOYMENT_OTHER,
+                "代扣其他单位失业",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "N",
+            ),
+            (
+                c::SOCIAL_MEDICAL,
+                "代扣医疗基本险",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::PreTaxInsurance,
+                false,
+                Rounding::Cent,
+                "O",
+            ),
+            (
+                c::SOCIAL_CRITICAL_ILLNESS,
+                "大病医疗（固定金额）",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::PreTaxInsurance,
+                false,
+                Rounding::Cent,
+                "O",
+            ),
+            (
+                c::SOCIAL_HPF,
+                "代缴公积金",
+                PayItemKind::Deduction,
+                PaySource::Manual,
+                None,
+                false,
+                true,
+                TaxAttribute::PreTaxInsurance,
+                false,
+                Rounding::Yuan(RoundMethod::HalfUp),
+                "P",
+            ),
+            (
+                c::SOCIAL_TOTAL,
+                "代扣代缴社保公积金合计",
+                PayItemKind::Subtotal,
+                PaySource::Formula,
+                Some(PayFormula::SocialTotal),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "Q",
+            ),
+            (
+                c::INCOME_TAX,
+                "代扣个人所得税",
+                PayItemKind::Deduction,
+                PaySource::Formula,
+                Some(PayFormula::IncomeTax),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "R",
+            ),
+            (
+                c::DEDUCTION_TOTAL,
+                "扣款合计",
+                PayItemKind::Subtotal,
+                PaySource::Formula,
+                Some(PayFormula::DeductionTotal),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "S",
+            ),
+            (
+                c::AFTER_TAX,
+                "税后工资",
+                PayItemKind::Subtotal,
+                PaySource::Formula,
+                Some(PayFormula::AfterTax),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "T",
+            ),
+            (
+                c::UNION_FEE,
+                "代扣工会经费",
+                PayItemKind::Deduction,
+                PaySource::Formula,
+                Some(PayFormula::UnionFee),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "U",
+            ),
+            (
+                c::NET_PAY,
+                "实发工资",
+                PayItemKind::Subtotal,
+                PaySource::Formula,
+                Some(PayFormula::NetPay),
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "V",
+            ),
+            (
+                c::REMARK,
+                "备注",
+                PayItemKind::Text,
+                PaySource::Manual,
+                None,
+                false,
+                false,
+                TaxAttribute::None,
+                false,
+                Rounding::Cent,
+                "W",
+            ),
+        ];
+        for (index, (seed, row)) in seeds.iter().zip(rows.iter()).enumerate() {
+            let (
+                code,
+                name,
+                kind,
+                source,
+                formula,
+                in_gross,
+                in_social,
+                tax,
+                in_union,
+                rounding,
+                export,
+            ) = *row;
+            assert_eq!(seed.code, code, "第 {} 行的编码", index + 1);
+            assert_eq!(seed.name, name, "{code} 的预置列名");
+            assert_eq!(seed.kind, kind, "{code} 的种类");
+            assert_eq!(seed.source, source, "{code} 的来源");
+            assert_eq!(seed.formula, formula, "{code} 的公式槽");
+            assert_eq!(seed.in_gross, in_gross, "{code} 的计入应发");
+            assert_eq!(seed.in_social_total, in_social, "{code} 的计入社保合计");
+            assert_eq!(seed.tax_attribute, tax, "{code} 的计税属性");
+            assert_eq!(seed.in_union_base, in_union, "{code} 的计入工会经费基数");
+            assert_eq!(seed.rounding, rounding, "{code} 的取整方式");
+            assert_eq!(seed.export_column, export, "{code} 的导出列");
+        }
+        // 导出表头预置时一律留空（导出时用项目的名称；O 列的表头原文待使用者核实后改数据填上）
+        assert!(
+            seeds
+                .iter()
+                .all(|seed| seed.to_item(0).export_header.is_empty()),
+            "export_header 预置时不填"
+        );
+        // 全部预置成启用、builtin（编码、种类、来源、公式由程序锁住）
+        assert!(
+            seeds
+                .iter()
+                .all(|seed| seed.to_item(0).status == ItemStatus::Active)
+        );
+        assert!(seeds.iter().all(|seed| seed.to_item(0).builtin));
+        // 同一个公式在启用的项目里只能有一个：清单里公式槽两两不同
+        let formulas: Vec<PayFormula> = seeds.iter().filter_map(|seed| seed.formula).collect();
+        let distinct = {
+            let mut sorted = formulas.clone();
+            sorted.sort_by_key(|formula| formula.as_str());
+            sorted.dedup();
+            sorted.len()
+        };
+        assert_eq!(
+            distinct,
+            formulas.len(),
+            "预置清单里的公式槽不能重复（每个公式只能挂在一个项目上）"
+        );
     }
 
     #[test]

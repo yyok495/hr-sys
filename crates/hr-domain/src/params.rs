@@ -226,11 +226,11 @@ pub const STATUS_FLOW_JSON: &str = r#"[{"from":"not_joined","to":"on_duty","chan
 pub const PREVIOUS_STATUS_FLOW_JSON: &str = r#"[{"from":"not_joined","to":"on_duty","change_types":["onboard"]},{"from":"on_duty","to":"early_retired","change_types":["early_retire"]},{"from":"on_duty","to":"standby","change_types":["standby"]},{"from":"on_duty","to":"left","change_types":["leave","retire"]},{"from":"standby","to":"on_duty","change_types":["resume"]},{"from":"standby","to":"left","change_types":["leave","retire"]},{"from":"early_retired","to":"left","change_types":["retire","leave"]}]"#;
 
 /// 掩码规则参数的默认内容。
-pub const MASK_RULES_JSON: &str = r#"{"id_head":6,"id_tail":4,"phone_tail":4,"address_head":6}"#;
+pub const MASK_RULES_JSON: &str =
+    r#"{"id_head":6,"id_tail":4,"phone_tail":4,"address_head":6,"card_tail":4}"#;
 
 /// 掩码规则写错时的提示。
-const MASK_RULES_HINT: &str =
-    r#"掩码规则格式不对，应该形如 {"id_head":6,"id_tail":4,"phone_tail":4,"address_head":6}"#;
+const MASK_RULES_HINT: &str = r#"掩码规则格式不对，应该形如 {"id_head":6,"id_tail":4,"phone_tail":4,"address_head":6,"card_tail":4}"#;
 
 /// 一个参数此刻生效的值：使用者设过的值，否则是默认值。没有登记过的键返回 `None`。
 pub fn effective_value<'a>(key: &str, stored: Option<&'a str>) -> Option<&'a str> {
@@ -457,12 +457,17 @@ mod tests {
             id_tail: 4,
             phone_tail: 4,
             address_head: 8,
+            card_tail: 6,
         };
         assert_eq!(parse_mask_rules(&mask_rules_json(&rules)), rules);
         assert!(
             validate_value("mask.rules", &mask_rules_json(&rules)).is_ok(),
             "写出来的形式要能通过参数校验"
         );
+        // 老库里存的规则没有 card_tail 这一项：校验照常通过，读出来按默认值
+        let old_json = r#"{"id_head":6,"id_tail":4,"phone_tail":4,"address_head":6}"#;
+        assert!(validate_value("mask.rules", old_json).is_ok());
+        assert_eq!(parse_mask_rules(old_json).card_tail, 4);
 
         let retirement = [crate::roster::RetirementRule {
             gender: "male".to_string(),

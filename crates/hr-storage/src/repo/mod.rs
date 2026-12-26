@@ -9,7 +9,9 @@
 pub mod dict;
 pub mod employee;
 pub mod org;
+pub mod pay;
 pub mod records;
+pub mod social;
 pub mod system;
 
 use hr_domain::civil::Date;

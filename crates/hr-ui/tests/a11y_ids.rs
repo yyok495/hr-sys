@@ -54,6 +54,16 @@ fn every_page_builds_a_unique_accessibility_tree(cx: &mut TestAppContext) {
         Page::SystemParams,
         Page::Backup,
         Page::AuditLog,
+        // 二期"工资"组的四个页面（WP20 登记）；此刻都是空壳，
+        // 对话框的叠画测试不在这里，归各界面包自己的 tests/pay_*_ui.rs
+        Page::Payroll,
+        Page::SalaryStandards,
+        Page::TaxData,
+        Page::PayRules,
+        // 二期第 2 步"社保"组的三个页面（2026-12-26 登记）；对话框的叠画测试同样归各界面包自己
+        Page::SocialEnrollment,
+        Page::SocialBase,
+        Page::SocialParams,
     ];
     for page in pages {
         let _unused = cx.update_window(window, |_, _, cx| {

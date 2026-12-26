@@ -3,6 +3,11 @@
 //! 红线：真实员工数据不得进入代码、测试和仓库。这里的姓名、工号、身份证号、电话、地址全部是编造的，
 //! 与任何真实单位、真实人员无关；身份证号用的是不存在的地址码 `000000`，校验位按规则算出来，
 //! 这样示例数据也能通过系统的校验。正式运行时不写入这些数据（`HrService::open` 只预置字典）。
+//! 二期起还带工资示例（薪酬标准、个税资料、两个月的工资表），见 [`pay`]，同样全部编造；
+//! 二期第 2 步（S10）起还带社保公积金的示例（缴费参数、参保信息、缴费基数、启用自动计算），见 [`social`]。
+
+mod pay;
+mod social;
 
 use std::path::{Path, PathBuf};
 
@@ -77,6 +82,13 @@ enum SeedAfter {
     RetirementCategory(&'static str),
     /// 办了内退：(开始日期, 退休年龄类别编码)。类别为 `None` 表示没有设置。
     EarlyRetired(&'static str, Option<&'static str>),
+    /// 二期工资示例（WP39）：上月 1 日起待岗。生效日期跟着示例月份走，`fill` 里按传入的时间推。
+    StandbyFromLastMonth,
+    /// 二期工资示例：本月 15 日辞职（当月离职、按在职天数折算的那个人）。
+    LeavesThisMonth,
+    /// 二期工资示例：本月 10 日入职（月中入职的那个人）。档案上的入职日期跟着示例月份走，
+    /// 工号也跟着入职年份生成（`E` + 年份 + `0033`），`Seed::no` 里存的只是占位。
+    JoinsThisMonth,
 }
 
 /// 入职之后另有经历的示例员工。
@@ -535,6 +547,83 @@ const EXTRAS: &[ExtraSeed] = &[
         },
         after: SeedAfter::EarlyRetired("2025-07-01", Some("female_50")),
     },
+    // 二期工资示例（交付分册 3.3）：上月 1 日起待岗的人。固定月金额、编辑中的月份实发为负的那一行
+    ExtraSeed {
+        seed: Seed {
+            no: "E2020031",
+            name: "戚二十八",
+            department: "投资部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2020-09-07",
+            contract: SeedContract::Fixed("2028-09-06"),
+            gender: "male",
+            birth: "1982-10-19",
+            work_start: "2004-07",
+            system_start: "2020-09",
+            native_place: "江苏常州",
+            political_status: "masses",
+            education: ("bachelor", "", "示例学院", "投资学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 178,
+            address: "某市某区示例路 178 号",
+        },
+        after: SeedAfter::StandbyFromLastMonth,
+    },
+    // 二期工资示例：本月 15 日辞职的人。仍在当月名单里、按在职计薪天数折算
+    ExtraSeed {
+        seed: Seed {
+            no: "E2022032",
+            name: "谢二十九",
+            department: "行政部",
+            post: "专员",
+            grade: "R3",
+            category: "staff",
+            joined: "2022-05-16",
+            contract: SeedContract::Fixed("2027-05-15"),
+            gender: "female",
+            birth: "1995-03-08",
+            work_start: "2017-07",
+            system_start: "2022-05",
+            native_place: "江苏淮安",
+            political_status: "league_member",
+            education: ("bachelor", "bachelor", "示例学院", "行政管理"),
+            qualification: None,
+            promotion: None,
+            id_tail: 180,
+            address: "某市某区示例路 180 号",
+        },
+        after: SeedAfter::LeavesThisMonth,
+    },
+    // 二期工资示例：本月 10 日入职的人。月中入职、首月折算，没有期初累计数；
+    // 工号跟着入职年份走（一期"入职年份 + 流水号"的规则），补缺的月份不同工号就不同
+    ExtraSeed {
+        seed: Seed {
+            // 占位：真正的工号在 fill 里按入职年份生成（E…0033）
+            no: "E0000033",
+            name: "邹三十",
+            department: "财务部",
+            post: "助理",
+            grade: "R2",
+            category: "staff",
+            joined: "2026-01-01",
+            contract: SeedContract::Fixed("2029-12-31"),
+            gender: "male",
+            birth: "1999-11-02",
+            work_start: "2026-01",
+            system_start: "2026-01",
+            native_place: "江苏宿迁",
+            political_status: "masses",
+            education: ("bachelor", "bachelor", "示例学院", "会计学"),
+            qualification: None,
+            promotion: None,
+            id_tail: 182,
+            address: "某市某区示例路 182 号",
+        },
+        after: SeedAfter::JoinsThisMonth,
+    },
 ];
 
 const SEEDS: &[Seed] = &[
@@ -950,6 +1039,10 @@ fn status_of(after: Option<&SeedAfter>) -> &'static str {
         Some(SeedAfter::Retired(_)) => codes::status::RETIRED,
         Some(SeedAfter::Left(_)) => codes::status::LEFT,
         Some(SeedAfter::EarlyRetired(..)) => codes::status::EARLY_RETIRED,
+        // 二期工资示例：待岗是档案上的在岗状态；本月离职的档案状态是离职；月中入职的在岗
+        Some(SeedAfter::StandbyFromLastMonth) => codes::status::STANDBY,
+        Some(SeedAfter::LeavesThisMonth) => codes::status::LEFT,
+        Some(SeedAfter::JoinsThisMonth) => codes::status::ON_DUTY,
         _ => codes::status::ON_DUTY,
     }
 }
@@ -980,11 +1073,15 @@ pub fn listed_count() -> usize {
 
 /// 按工号找到一个示例员工的姓名（测试断言用）。
 pub fn name_of(no: &str) -> Option<&'static str> {
-    SEEDS
-        .iter()
-        .chain(EXTRAS.iter().map(|extra| &extra.seed))
-        .find(|seed| seed.no == no)
-        .map(|seed| seed.name)
+    everyone()
+        .find(|(seed, after)| match after {
+            // 月中入职的示例员工工号跟着入职年份走（`E` + 年份 + `0033`），按结尾认
+            Some(SeedAfter::JoinsThisMonth) => {
+                no.len() == 9 && no.starts_with('E') && no.ends_with("0033")
+            }
+            _ => seed.no == no,
+        })
+        .map(|(seed, _)| seed.name)
 }
 
 /// 编一个能通过校验的示例身份证号：不存在的地址码 `000000` + 出生日期 + 顺序码 + 校验位。
@@ -1082,8 +1179,17 @@ pub fn top_up(storage: &mut Storage, at: &str, by: &str) -> Result<TopUp, Storag
 pub struct TopUp {
     /// 补进去的示例员工的姓名，按示例的顺序。
     pub added: Vec<&'static str>,
-    /// 库里原来没有、这次填上的示例参数。
+    /// 库里原来没有、这次填上的示例参数（工资规则 + 社保的十个键）。
     pub filled_parameters: Vec<&'static str>,
+    /// 这次补上的工资示例的月份（"YYYY-MM 已封账""YYYY-MM 编辑中"；补缺幂等、两次都在时是空）。
+    pub payroll: Vec<String>,
+    /// 跳过工资示例的原因（库里已经有别的工资月份）；补上了工资示例时是空。
+    pub payroll_skipped: Option<String>,
+    /// 这次启用了社保公积金自动计算（S10：只在补出了演示月份时发生——先启用再建月份；
+    /// 库里已经启用过、或这次没有建演示月份时是假）。
+    pub social_auto_enabled: bool,
+    /// 没有启用自动计算的说明（库里已经有工资月份时给一句带去路的话；其余情况是空）。
+    pub social_note: Option<String>,
 }
 
 /// 示例数据要用的退休参数：法定退休年龄表按现行政策填好（系统默认是空的，由使用者点
@@ -1290,12 +1396,15 @@ fn fill(
         Vec::new()
     };
 
+    // 二期工资示例（WP39）的月份跟着传入的时间走（交付分册 3.1）：编辑中的月份是 `at` 所在的月
+    let this_month = pay::demo_month_of(at)?;
     let mut added = Vec::new();
     for (seed, after) in everyone() {
-        if taken.iter().any(|no| no == seed.no) {
+        // 工号跟入职年份走的那个示例员工（月中入职）在这里算（见 `pay::seed_identity`）
+        let (employee_no, joined) = pay::seed_identity(seed, after, this_month);
+        if taken.contains(&employee_no) {
             continue;
         }
-        let joined = day(seed.joined);
         let joined_year = joined.year();
         // 复职的人：进入本公司时间是复职的日期，部门是复职后的部门；最初入职的日期单独记着
         let rehired = match after {
@@ -1312,7 +1421,7 @@ fn fill(
             _ => None,
         };
         let mut employee = Employee::new(EmployeeInput {
-            employee_no: seed.no.to_string(),
+            employee_no,
             unit_id: Some(org.unit_id),
             name: seed.name.to_string(),
             gender: Some(seed.gender.to_string()),
@@ -1608,7 +1717,8 @@ fn fill(
             Some(SeedAfter::RetirementPlan(..)) | Some(SeedAfter::RetirementCategory(_)) => {}
             Some(SeedAfter::EarlyRetired(since, _)) => {
                 // 内退：状态是内退，留一条带编号快照的履历（演示版里可以撤销）和一条内退记录。
-                // 内退生活费不填：税前税后的口径使用者还没定
+                // 税前生活费只在新建示例库时填上（工资示例用它自动生成薪酬标准）；
+                // 补已有的库时不改已有的内退记录（交付分册 3.4）
                 let since = day(since);
                 add_change(
                     &tx,
@@ -1636,12 +1746,61 @@ fn fill(
                     id: RecordId(0),
                     employee_id: id,
                     start_date: since,
-                    allowance_before_tax_cents: None,
+                    allowance_before_tax_cents: pay::early_retirement_before_tax(seed.name)
+                        .filter(|_| !only_missing),
                     allowance_after_tax_cents: None,
                     voided: false,
                 };
                 repo::records::insert_early_retirement(&tx, &mut early, at, by)?;
             }
+            // 二期工资示例（WP39）：上月 1 日起待岗。档案状态是待岗（status_of），
+            // 留一条带编号快照的履历（演示版里可以撤销）
+            Some(SeedAfter::StandbyFromLastMonth) => {
+                let since = pay::demo_day(this_month.previous().expect("示例月份在合理范围"), 1);
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::STANDBY,
+                        date: since,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("待岗", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(codes::status::STANDBY, Some(first_department), joined),
+                    },
+                    at,
+                    by,
+                )?;
+            }
+            // 二期工资示例：本月 15 日辞职。当月离职的人仍在当月名单里、按在职天数折算
+            Some(SeedAfter::LeavesThisMonth) => {
+                let date = pay::demo_day(this_month, 15);
+                add_departure(&tx, id, date, "resign", at, by)?;
+                add_change(
+                    &tx,
+                    id,
+                    ChangeSeed {
+                        kind: codes::change_type::LEAVE,
+                        date,
+                        before: fields("在岗", Some(first_department)),
+                        after: fields("离职", Some(first_department)),
+                        before_ref: snapshot(
+                            codes::status::ON_DUTY,
+                            Some(first_department),
+                            joined,
+                        ),
+                        after_ref: snapshot(codes::status::LEFT, Some(first_department), joined),
+                    },
+                    at,
+                    by,
+                )?;
+            }
+            // 二期工资示例：本月 10 日入职。入职履历已经按动态的 `joined` 登过了，档案日期也是它，没有别的经历
+            Some(SeedAfter::JoinsThisMonth) => {}
         }
     }
 
@@ -1669,10 +1828,21 @@ fn fill(
             repo::system::set_parameter(&tx, key, &value, None, "示例数据", at, by)?;
         }
     }
+    // 二期工资示例（WP39）：在同一个事务里、参数写完之后做（交付分册 3.10）。走各用例的 `_in` 主体，
+    // 和服务层的真实写入路径一模一样；幂等（两个演示月份都在就什么都不补）。
+    // 它填的工资规则的键也记进 filled_parameters（交付分册 3.11）
+    let demo = pay::pay_demo_in(&tx, this_month, at, by, only_missing)?;
+    // 它填的工资规则的键跟在退休参数后面（交付分册 3.11：填了的都记进 filled_parameters）
+    let mut parameters = filled_parameters;
+    parameters.extend(demo.filled_parameters);
     tx.commit()?;
     Ok(TopUp {
         added,
-        filled_parameters,
+        filled_parameters: parameters,
+        payroll: demo.months,
+        payroll_skipped: demo.skipped,
+        social_auto_enabled: demo.social_enabled,
+        social_note: demo.social_note,
     })
 }
 

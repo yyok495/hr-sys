@@ -24,6 +24,14 @@ pub enum Page {
     DataImport,
     Backup,
     AuditLog,
+    Payroll,
+    SalaryStandards,
+    TaxData,
+    PayRules,
+    /// 二期第 2 步"社保"组的三个页面（2026-12-26 登记；页面由工作包 S6～S8 施工）。
+    SocialEnrollment,
+    SocialBase,
+    SocialParams,
 }
 
 impl Page {
@@ -37,6 +45,8 @@ impl Page {
             | Page::RosterEarlyRetired
             | Page::RosterNotJoined
             | Page::MyViews => "报表",
+            Page::Payroll | Page::SalaryStandards | Page::TaxData | Page::PayRules => "工资",
+            Page::SocialEnrollment | Page::SocialBase | Page::SocialParams => "社保",
             Page::Dictionary
             | Page::SystemParams
             | Page::DataImport
@@ -69,19 +79,28 @@ impl Page {
             Page::RosterEarlyRetired => "内退人员花名册",
             Page::RosterNotJoined => "未正式入职人员花名册",
             Page::MyViews => "我的视图",
+            Page::Payroll => "工资表",
+            Page::SalaryStandards => "薪酬标准",
+            Page::TaxData => "个税资料",
+            Page::PayRules => "工资规则",
             Page::Dictionary => "数据字典",
             Page::SystemParams => "系统参数",
             Page::DataImport => "数据导入",
             Page::Backup => "备份与恢复",
             Page::AuditLog => "操作日志",
+            Page::SocialEnrollment => "参保信息",
+            Page::SocialBase => "缴费基数",
+            Page::SocialParams => "缴费参数",
         }
     }
 
-    /// 每个一级模块的首页：点面包屑的第一级回到这里。工资、社保还没有页面。
+    /// 每个一级模块的首页：点面包屑的第一级回到这里。工资的首页是工资表，社保的首页是参保信息。
     pub fn home(group: &str) -> Option<Page> {
         match group {
             "人员信息" => Some(Page::Employees),
             "组织与岗位" => Some(Page::Organization),
+            "工资" => Some(Page::Payroll),
+            "社保" => Some(Page::SocialEnrollment),
             "报表" => Some(Page::RosterActive),
             "系统管理" => Some(Page::Dictionary),
             _ => None,
@@ -101,11 +120,18 @@ impl Page {
             Page::RosterEarlyRetired => "nav-roster-early-retired",
             Page::RosterNotJoined => "nav-roster-not-joined",
             Page::MyViews => "nav-my-views",
+            Page::Payroll => "nav-payroll",
+            Page::SalaryStandards => "nav-salary-standards",
+            Page::TaxData => "nav-tax-data",
+            Page::PayRules => "nav-pay-rules",
             Page::Dictionary => "nav-dictionary",
             Page::SystemParams => "nav-system-params",
             Page::DataImport => "nav-data-import",
             Page::Backup => "nav-backup",
             Page::AuditLog => "nav-audit-log",
+            Page::SocialEnrollment => "nav-social-enrollment",
+            Page::SocialBase => "nav-social-base",
+            Page::SocialParams => "nav-social-params",
         }
     }
 
@@ -122,6 +148,13 @@ impl Page {
             | Page::RosterEarlyRetired
             | Page::RosterNotJoined => IconName::FileSpreadsheet,
             Page::MyViews => IconName::SlidersHorizontal,
+            Page::Payroll => IconName::Table2,
+            Page::SalaryStandards => IconName::HandCoins,
+            Page::TaxData => IconName::ReceiptText,
+            Page::PayRules => IconName::BadgePercent,
+            Page::SocialEnrollment => IconName::IdCard,
+            Page::SocialBase => IconName::Calculator,
+            Page::SocialParams => IconName::Landmark,
             Page::Dictionary => IconName::BookOpen,
             Page::SystemParams => IconName::Settings,
             Page::DataImport => IconName::Upload,
@@ -174,14 +207,19 @@ pub const NAV_GROUPS: [NavGroup; 6] = [
     NavGroup {
         label: "工资",
         icon: IconName::Wallet,
-        tag: Some("第 2 期"),
-        items: &[],
+        tag: None,
+        items: &[
+            Page::Payroll,
+            Page::SalaryStandards,
+            Page::TaxData,
+            Page::PayRules,
+        ],
     },
     NavGroup {
         label: "社保",
         icon: IconName::ShieldCheck,
-        tag: Some("第 2 期"),
-        items: &[],
+        tag: None,
+        items: &[Page::SocialEnrollment, Page::SocialBase, Page::SocialParams],
     },
     NavGroup {
         label: "报表",
@@ -209,7 +247,7 @@ pub const NAV_GROUPS: [NavGroup; 6] = [
     },
 ];
 
-/// 一级模块名称对应的菜单序号；工资、社保还没有页面，但也占一个位置。
+/// 一级模块名称对应的菜单序号。
 pub fn group_index(label: &str) -> Option<usize> {
     NAV_GROUPS.iter().position(|group| group.label == label)
 }

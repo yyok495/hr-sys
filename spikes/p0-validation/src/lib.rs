@@ -11,3 +11,6 @@ pub mod app;
 
 #[cfg(windows)]
 pub mod win;
+
+/// 可编辑表格小验证（二期 WP0）的页面，`--shot` 自动截图和无头界面测试都靠它的公开方法驱动。
+pub mod editable;

@@ -1043,6 +1043,7 @@ mod tests {
             attrs: ItemAttrs {
                 counts_as_active: counts,
                 roster,
+                pay: None,
             },
             builtin: false,
             reference_count: 0,

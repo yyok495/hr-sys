@@ -14,6 +14,7 @@ pub mod import;
 pub mod model;
 pub mod ocr;
 pub mod onboarding;
+pub mod pay;
 pub mod photo;
 pub mod records;
 pub mod reminders;

@@ -13,6 +13,8 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/001_init.sql")),
     (2, include_str!("../migrations/002_employee_photo.sql")),
     (3, include_str!("../migrations/003_review_fixes.sql")),
+    (4, include_str!("../migrations/004_payroll.sql")),
+    (5, include_str!("../migrations/005_social.sql")),
 ];
 
 /// 本程序支持的最新结构版本。

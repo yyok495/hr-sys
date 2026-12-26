@@ -84,14 +84,6 @@ fn cell_of(value: &RosterCell) -> GridCell {
     }
 }
 
-/// 导出对话框一开始所在的文件夹：当前用户的"文档"文件夹，没有就用数据目录。
-fn export_dir(service: &HrService) -> PathBuf {
-    let documents = std::env::var_os("USERPROFILE")
-        .map(|home| PathBuf::from(home).join("Documents"))
-        .filter(|dir| dir.is_dir());
-    documents.unwrap_or_else(|| service.data_dir().to_path_buf())
-}
-
 /// 一张名册对应的页面。
 pub(crate) fn page_of(kind: RosterKind) -> crate::nav::Page {
     match kind {
@@ -452,7 +444,7 @@ impl RosterPage {
                 self.file_name()
                     .ok_or_else(|| AppError::message("还没有名册可以导出"))
             })
-            .map(|name| (export_dir(&self.service), format!("{name}.xlsx")));
+            .map(|name| (support::export_dir(&self.service), format!("{name}.xlsx")));
         let (dir, name) = match target {
             Ok(target) => target,
             Err(error) => {

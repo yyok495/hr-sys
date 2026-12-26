@@ -7,8 +7,10 @@
 //!
 //! 新建要求目录里还没有库，已经有库时什么都不做（不覆盖已有的数据）。
 //! 补缺给已有的库加示例数据里还没有的人：先把现在的数据备份一份（备份目录里 `before-import-` 开头），
-//! 库里已有的工号（包括已作废的）一律不动，所以使用者自己登记的人、加的照片、改过的设置都不受影响；
-//! 示例要用的退休参数只在还没设置时填上。补的时候程序要关着。
+//! 库里已有的工号（包括已作废的）一律不动，所以使用者自己登记的人、加的照片、改过的设置、
+//! 登记过的参保和基数、存过的社保参数版本都不受影响；示例要用的退休参数只在还没设置时填上。
+//! 补的时候程序要关着。补缺要建演示月份时先启用社保自动计算再建（S10）；库里已有更晚的
+//! 工资月份、演示月份没有补时不启用，输出里写明。
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -31,6 +33,23 @@ fn main() {
             result.added.join("、")
         );
         println!("填了参数：{}", result.filled_parameters.join("、"));
+        if result.payroll.is_empty() {
+            // 跳过工资示例时原因在结果里（两个演示月份都在，或者库里已经有别的工资月份）
+            if let Some(reason) = result.payroll_skipped {
+                println!("工资示例：{reason}");
+            } else {
+                println!("工资示例：没有要补的");
+            }
+        } else {
+            println!("补了工资示例：{}", result.payroll.join("、"));
+        }
+        // 社保（S10）：补出了演示月份就先启用了自动计算（先启用再建月份）；
+        // 库里已经有工资月份时不启用，话里带着去路
+        if result.social_auto_enabled {
+            println!("已启用社保公积金自动计算：K / M / O / 大病 / P 五项改为按基数和比例计算");
+        } else if let Some(note) = result.social_note {
+            println!("社保：{note}");
+        }
         return;
     }
 

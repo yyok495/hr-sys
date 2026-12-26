@@ -411,8 +411,12 @@ impl HrService {
         let operator = operator.into();
         let (mut storage, report) = Storage::open(&options)?;
         crate::seed::apply(&mut storage, &at, &operator)?;
-        // 程序后来新增的预置取值（新状态、新变动类型）按编码补齐；库里已有的不动
+        // 程序后来新增的预置取值（新状态、新变动类型、二期的三种字典和五种操作类型）按编码补齐；
+        // 库里已有的不动
         crate::seed::top_up(&mut storage, &at, &operator)?;
+        // 二期的预置工资项目（二期开发方案 3.4）也按编码补齐；已有的项目一律不动，
+        // 见 crate::seed::top_up_pay_items
+        crate::seed::top_up_pay_items(&mut storage, &at, &operator)?;
         // 上个月的月末人数还没有快照时补一份；补不成不影响使用
         let _ = crate::system::snapshot_last_month(&mut storage, &at, hr_domain::clock::today());
         Ok((

@@ -20,46 +20,76 @@ pub struct MergeReport {
     pub rewritten: usize,
 }
 
-/// 每种字典的取值被存在哪张表的哪一列：`(字典编码, 表, 列, 这张表有没有 voided 列)`。
+/// 每种字典的取值被存在哪张表的哪一列：`(字典编码, 表, 列, 这张表有没有 voided 列, 附加条件)`。
 ///
-/// 表名和列名直接拼进 SQL 语句，所以只能来自这里的常量。算引用数、合并时改写引用都查这张表。
-const REFERENCES: &[(&str, &str, &str, bool)] = &[
+/// 表名、列名、附加条件直接拼进 SQL 语句，所以只能来自这里的常量。算引用数、合并时改写引用都查这张表。
+/// 附加条件接在已有的条件后面，空串表示没有。「不计发原因」存在工资月份的名单上：名单行所属的月份不是编辑中时
+/// 封账触发器不许改（迁移 004；`open` 就是 `PeriodStatus::Open` 的存库文字），合并是 `UPDATE`，碰了已封账月份的行
+/// 就会被拒绝、整个合并事务回滚。所以算引用、合并都只看编辑中月份的行；已封账月份的名单行留着原编码，
+/// 被合并掉的取值只是停用、没有删除，名称照样翻译得出来。名单没有 `voided` 列：它的"还在名单里"是 `active`，
+/// 移出名单的人留着原来的原因，所以不按 `active` 过滤。
+const REFERENCES: &[(&str, &str, &str, bool, &str)] = &[
     (
         dict::EMPLOYMENT_STATUS,
         "employee",
         "employment_status",
         true,
+        "",
     ),
-    (dict::PERSON_CATEGORY, "employee", "category_code", true),
-    (dict::DEPARTURE_REASON, "departure", "reason", true),
-    (dict::CHANGE_TYPE, "employment_change", "change_type", false),
+    (dict::PERSON_CATEGORY, "employee", "category_code", true, ""),
+    (dict::DEPARTURE_REASON, "departure", "reason", true, ""),
+    (
+        dict::CHANGE_TYPE,
+        "employment_change",
+        "change_type",
+        false,
+        "",
+    ),
     (
         dict::CONTRACT_TYPE,
         "employment_contract",
         "contract_type",
         true,
+        "",
     ),
-    (dict::EDUCATION_MODE, "education", "kind", true),
-    (dict::JOB_TRACK, "job_grade", "track", false),
-    (dict::QUALIFICATION_KIND, "qualification", "kind", true),
-    (dict::GENDER, "employee", "gender", true),
-    (dict::ETHNICITY, "employee", "ethnicity", true),
-    (dict::POLITICAL_STATUS, "employee", "political_status", true),
-    (dict::EDUCATION_LEVEL, "education", "level", true),
-    (dict::DEGREE, "education", "degree", true),
-    (dict::ID_TYPE, "employee", "id_type", true),
+    (dict::EDUCATION_MODE, "education", "kind", true, ""),
+    (dict::JOB_TRACK, "job_grade", "track", false, ""),
+    (dict::QUALIFICATION_KIND, "qualification", "kind", true, ""),
+    (dict::GENDER, "employee", "gender", true, ""),
+    (dict::ETHNICITY, "employee", "ethnicity", true, ""),
+    (
+        dict::POLITICAL_STATUS,
+        "employee",
+        "political_status",
+        true,
+        "",
+    ),
+    (dict::EDUCATION_LEVEL, "education", "level", true, ""),
+    (dict::DEGREE, "education", "degree", true, ""),
+    (dict::ID_TYPE, "employee", "id_type", true, ""),
     (
         dict::CONTACT_RELATIONSHIP,
         "employee",
         "emergency_contact_relationship",
         true,
+        "",
     ),
-    (dict::TITLE_LEVEL, "qualification", "level", true),
+    (dict::TITLE_LEVEL, "qualification", "level", true, ""),
     (
         dict::ASSESSMENT_GRADE,
         "annual_assessment",
         "grade_code",
         true,
+        "",
+    ),
+    (dict::DEDUCTION_KIND, "tax_deduction", "kind", true, ""),
+    (
+        dict::PAY_OFF_REASON,
+        "pay_member",
+        "off_reason",
+        false,
+        // 只改写编辑中月份的名单行（见上面的说明）
+        " AND period_id IN (SELECT id FROM pay_period WHERE status = 'open')",
     ),
 ];
 
@@ -145,17 +175,19 @@ pub fn all_dict_items(conn: &Connection) -> Result<Vec<DictItem>, StorageError> 
 }
 
 /// 每个取值被多少条没作废的业务数据引用：`(字典编码, 取值编码) → 次数`。
+/// 挂了附加条件的字典（「不计发原因」）只数编辑中月份的行，和合并时会改写的行数一致。
 pub fn reference_counts(
     conn: &Connection,
 ) -> Result<HashMap<(&'static str, String), u32>, StorageError> {
     let mut counts = HashMap::new();
-    for (type_code, table, column, has_voided) in REFERENCES {
+    for (type_code, table, column, has_voided, extra) in REFERENCES {
         let mut sql = format!(
             "SELECT {column} AS code, COUNT(*) AS total FROM {table} WHERE {column} IS NOT NULL AND {column} <> ''"
         );
         if *has_voided {
             sql.push_str(" AND voided = 0");
         }
+        sql.push_str(extra);
         sql.push_str(&format!(" GROUP BY {column}"));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -269,9 +301,9 @@ pub fn merge_dict_item_in(
         )));
     }
     let mut rewritten = 0usize;
-    for (_, table, column, _) in REFERENCES.iter().filter(|(kind, ..)| *kind == type_code) {
-        // 表名和列名来自代码里的常量，取值编码走参数绑定
-        let sql = format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2");
+    for (_, table, column, _, extra) in REFERENCES.iter().filter(|(kind, ..)| *kind == type_code) {
+        // 表名、列名、附加条件来自代码里的常量，取值编码走参数绑定
+        let sql = format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2{extra}");
         rewritten += tx.execute(&sql, params![to_code, from_code])?;
     }
     let (source, target) = (&items[source], &items[target]);

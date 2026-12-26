@@ -27,7 +27,10 @@ use hr_domain::model::codes;
 use crate::grid::{self, TagKind};
 use crate::metrics::{CONTROL_HEIGHT, standard_button};
 use crate::pages::DetailTab;
-use crate::support::{self, Bridge, DataHub, Go, Navigator, OrgOptions, form_dialog};
+use crate::support::{
+    self, Bridge, DataHub, Go, Navigator, OrgOptions, SearchableNames, form_dialog,
+    searchable_select,
+};
 use crate::widgets;
 use form::{Change, ChangeForm, ChangeInput, ChangeKind};
 
@@ -41,8 +44,8 @@ pub struct StatusChangePage {
     service: Arc<HrService>,
     hub: Entity<DataHub>,
     nav: Navigator,
-    /// 选人的下拉，每一项是"姓名（工号）· 状态"。
-    people: Entity<SelectState<Vec<String>>>,
+    /// 选人的下拉（可搜索：按姓名、工号找），每一项是"姓名（工号）· 状态"。
+    people: Entity<SelectState<SearchableNames>>,
     /// 下拉各项对应的员工编号。
     people_ids: Vec<EmployeeId>,
     selected: Option<EmployeeId>,
@@ -62,11 +65,11 @@ impl StatusChangePage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let people = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true));
+        let people = cx.new(|cx| searchable_select(Vec::new(), None, window, cx));
         cx.subscribe_in(
             &people,
             window,
-            |this, _, _: &SelectEvent<Vec<String>>, _, cx| this.on_person_chosen(cx),
+            |this, _, _: &SelectEvent<SearchableNames>, _, cx| this.on_person_chosen(cx),
         )
         .detach();
         // 任何页面改了数据（登记了新人、办了变动……），人员清单和这个人的档案跟着变
@@ -104,8 +107,9 @@ impl StatusChangePage {
                     .iter()
                     .map(|row| format!("{}（{}）· {}", row.name, row.employee_no, row.status))
                     .collect();
-                self.people
-                    .update(cx, |select, cx| select.set_items(names, window, cx));
+                self.people.update(cx, |select, cx| {
+                    select.set_items(SearchableNames::new(names), window, cx)
+                });
             }
             Err(error) => self.load_error = Some(error.to_string()),
         }
@@ -447,6 +451,7 @@ impl StatusChangePage {
                     "人员",
                     div().w(PEOPLE_WIDTH).child(
                         Select::new(&self.people)
+                            .id("status-change-pick")
                             .placeholder("输入姓名或工号查找")
                             .h(CONTROL_HEIGHT),
                     ),

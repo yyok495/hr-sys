@@ -3,14 +3,19 @@
 //! 界面在这里只做"把结果摆好、把错误说清"，不含任何业务规则。
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
+// 把自己画的文字登记给界面测试（组件库的文字组件都这么做；正式构建里是空操作）
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::combobox::{Caret, Combobox, ComboboxState};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::form::{Field, field};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::searchable_list::{SearchableListItem, SearchableVec};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{ActiveTheme, IndexPath, StyledExt, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -70,6 +75,17 @@ pub fn pick_folder() -> gpui_kit::PathPromptOptions {
         multiple: false,
         prompt: Some("选择文件夹".into()),
     }
+}
+
+/// 导出对话框一开始所在的文件夹：当前用户的"文档"文件夹，没有就用数据目录。
+///
+/// 名册导出和工资表导出共用（原来只有名册页里一个私有函数，二期工资表也要用，所以挪到这里；
+/// 二期开发方案 4.2、界面分册 5.11）。
+pub fn export_dir(service: &HrService) -> PathBuf {
+    let documents = std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("Documents"))
+        .filter(|dir| dir.is_dir());
+    documents.unwrap_or_else(|| service.data_dir().to_path_buf())
 }
 
 /// 调服务层并把结果告诉使用者：失败时弹出红色通知（内容是服务层给的中文说明），
@@ -748,6 +764,8 @@ pub enum Go {
     Employee(EmployeeId, DetailTab),
     /// 到「状态变动」给某人办理。
     StatusChange(EmployeeId),
+    /// 到「薪酬标准」查这个人的标准。
+    SalaryStandard(EmployeeId),
 }
 
 /// 页面把跳转请求交给外壳的通道。带上窗口：外壳要让某个页面选中一个人时，得往那个页面的下拉里写。
@@ -866,6 +884,300 @@ pub fn choice_field(
         .label(label)
         .required(true)
         .child(choice.control(id))
+        .when_some(error, |this, error| {
+            // 画的时候才取主题色（字段构造函数手里没有 cx）
+            let error = error.to_string();
+            this.description_fn(move |_, cx| {
+                crate::widgets::problem_line(problem_id(id), &error, cx)
+            })
+        })
+}
+
+// ---------- 带搜索框的下拉 ----------
+
+/// 带搜索框的下拉（`Select`）用的数据源：每一项是一段文字。
+///
+/// 下拉的数据源要是普通列表（`Vec<String>`），搜索框就是摆设：组件库只给 `SearchableVec` 做了筛选
+/// （`searchable_list/vec.rs`；2026-12-26 使用者在个税资料页的人员下拉里发现，当时十个带搜索框的下拉都是这样）。
+/// 凡是 `.searchable(true)` 的下拉，数据源一律用它，整批换选项写 `set_items(SearchableNames::new(..))`。
+/// 取值只有几项、不带搜索框的下拉不受影响。
+///
+/// 搜索后选中一项，组件库会清掉搜索词、把选中项换算回完整列表里的位置（`select.rs` 确认选择的回调里），
+/// 所以按位置读选中项（`selected_index`）的页面不用改；回归测试在 `tests/searchable_select.rs`。
+pub type SearchableNames = SearchableVec<String>;
+
+/// 建一个以 [`SearchableNames`] 为数据源的下拉状态，不带搜索框：`labels` 是各项的文字，`selected` 是一开始停在第几项
+/// （`None` 是什么都不选）。带搜索框的用 [`searchable_select`]。
+pub fn names_select(
+    labels: Vec<String>,
+    selected: Option<usize>,
+    window: &mut Window,
+    cx: &mut Context<SelectState<SearchableNames>>,
+) -> SelectState<SearchableNames> {
+    SelectState::new(
+        SearchableNames::new(labels),
+        selected.map(IndexPath::new),
+        window,
+        cx,
+    )
+}
+
+/// 建一个带搜索框的下拉状态（输入关键字后只剩匹配的项）。参数同 [`names_select`]。
+pub fn searchable_select(
+    labels: Vec<String>,
+    selected: Option<usize>,
+    window: &mut Window,
+    cx: &mut Context<SelectState<SearchableNames>>,
+) -> SelectState<SearchableNames> {
+    names_select(labels, selected, window, cx).searchable(true)
+}
+
+// ---------- 可搜索的多选框 ----------
+
+/// 多选框下拉底部脚上的两个文字按钮（[`pick_many_field`] 的 `footer`）：把搜索框此刻筛出来的人都选上、全部取消选中
+/// （二期一次性发放的"人员"一栏，界面分册 5.3）。
+///
+/// 编号和文字由调用方定（同一屏里不能重复）；点击做的事在这里——选中的状态只存在组件库的下拉里，外面不另记一份。
+/// `None` 就不画脚（下拉里没有这一条分隔线）。
+#[derive(Debug, Clone)]
+pub struct PickManyFooter {
+    pub select_all_id: &'static str,
+    pub select_all_text: &'static str,
+    pub clear_id: &'static str,
+    pub clear_text: &'static str,
+}
+
+/// 可搜索的多选框：一次选很多人。组件库的 `Combobox`（多选、可搜索），一期没有用过它。
+///
+/// 选项和 [`Pick`] 一样是"编码 + 名称"，读出来的是编码。下拉里按名称搜（不分大小写的包含），点一项是勾上或取消，
+/// 下拉不关，按 Esc 或点外面才关。组件库按**名称**认每一项，所以同一组选项里名称不能重复（选人时名称带着工号：
+/// "姓名（工号）· 部门"）。
+///
+/// 数据源用组件库的 `SearchableVec<String>`（原因见 [`SearchableNames`]）：分册 0.4 写的 `Vec<String>` 也实现了数据源的接口，
+/// 但它的搜索是空操作（`searchable_list/vec.rs` 里只有 `SearchableVec` 真的筛选），搜索框会成了摆设。
+///
+/// 保存时从 [`Self::values`] 现读，不靠事件记住的值：程序里改选中项（[`Self::set_values`]、脚上的"全选"）不发事件
+/// （`AGENTS.md` 第 10 节"程序填值不发事件"）；要知道选中变了，订阅事件之外还得盯着它的实体（`observe`）。
+pub struct PickMany {
+    state: Entity<ComboboxState<SearchableVec<String>>>,
+    /// 各项的编码和名称，顺序与下拉一致。
+    options: Vec<(String, String)>,
+    /// 一项都没选时触发框里的提示。
+    placeholder: &'static str,
+}
+
+impl PickMany {
+    /// `options` 是"（编码, 名称）"，一开始一项都没选。
+    pub fn new(options: &[(String, String)], window: &mut Window, cx: &mut App) -> Self {
+        let titles: Vec<String> = options.iter().map(|(_, title)| title.clone()).collect();
+        let state = cx.new(|cx| {
+            ComboboxState::new(SearchableVec::new(titles), Vec::new(), window, cx)
+                .multiple(true)
+                .searchable(true)
+        });
+        Self {
+            state,
+            options: options.to_vec(),
+            placeholder: "请选择，可输入关键字查找",
+        }
+    }
+
+    /// 一项都没选时触发框里的提示。
+    pub fn placeholder(mut self, placeholder: &'static str) -> Self {
+        self.placeholder = placeholder;
+        self
+    }
+
+    /// 选中的编码，按选项的先后（不是点的先后）。
+    pub fn values(&self, cx: &App) -> Vec<String> {
+        let selected = self.state.read(cx).selected_values();
+        self.options
+            .iter()
+            .filter(|(_, title)| selected.contains(title))
+            .map(|(value, _)| value.clone())
+            .collect()
+    }
+
+    /// 程序里改选中（界面测试、被拒之后把某个人去掉）：不发事件，也不清搜索框之外的别的东西。不在选项里的编码忽略。
+    pub fn set_values(&mut self, values: &[String], window: &mut Window, cx: &mut App) {
+        // 组件库按值找位置，只在搜索框此刻筛出来的里面找：先把搜索框清空，才找得到每一项
+        let titles: Vec<String> = self
+            .options
+            .iter()
+            .filter(|(value, _)| values.contains(value))
+            .map(|(_, title)| title.clone())
+            .collect();
+        self.state.update(cx, |state, cx| {
+            state.set_selected_values(&titles, window, cx)
+        });
+    }
+
+    /// 全部取消选中（下拉底部脚上的"清空"）。组件库会为它发一次"选中变了"的事件。
+    pub fn clear(&mut self, cx: &mut App) {
+        self.state.update(cx, |state, cx| state.clear_selection(cx));
+    }
+
+    /// 把光标送到多选框上。
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.state.update(cx, |state, cx| state.focus(window, cx));
+    }
+
+    /// 它的状态实体：要订阅"选中变了"的事件、或者盯着它的实体时用。
+    pub fn entity(&self) -> &Entity<ComboboxState<SearchableVec<String>>> {
+        &self.state
+    }
+
+    /// 触发框根节点的元素编号：组件库给多选框写死的编号（"multi-combo-box" 加状态实体的编号，同屏几个多选框不会重复）。
+    /// 界面测试点它展开下拉、读它展开没有（`expanded()`）。
+    pub fn trigger_id(&self) -> ElementId {
+        ElementId::from(("multi-combo-box", self.state.entity_id()))
+    }
+
+    /// 多选框控件：触发框只有一行高（选了三十个人也不会把表单撑高，完整的名单展开下拉看），右边画下拉箭头
+    /// （自己画了触发框之后组件库不再画箭头，见组件库 `combobox.rs` 的 `render`）；`locked` 时只读；`footer` 是下拉底部的脚。
+    fn control(&self, locked: bool, footer: Option<&PickManyFooter>) -> impl IntoElement {
+        Combobox::new(&self.state)
+            .placeholder(self.placeholder)
+            .search_placeholder("输入关键字查找")
+            .disabled(locked)
+            .cleanable(false)
+            .render_trigger(move |trigger, _, cx| trigger_body(trigger, locked, cx))
+            .when_some(footer.cloned(), |combobox, footer| {
+                let state = self.state.clone();
+                let titles: Rc<[String]> = self
+                    .options
+                    .iter()
+                    .map(|(_, title)| title.clone())
+                    .collect();
+                combobox.footer(move |_, _| footer_row(&state, &titles, &footer))
+            })
+            // 控件统一高度（`metrics::CONTROL_HEIGHT`）；组件库按"根字号 × 倍数"算，默认只有 32px
+            .h(CONTROL_HEIGHT)
+    }
+}
+
+/// 触发框里的那一行：没选是提示（次要色）；选了写"已选 N 人：某一、某二…"（`locked` 时只写选中的那些，前面不加"已选"）。
+/// 整行不换行、超出裁掉——选的人再多也只有一行。
+fn trigger_body(
+    trigger: &gpui_kit::component::combobox::ComboboxTriggerContext<'_, SearchableVec<String>>,
+    locked: bool,
+    cx: &App,
+) -> Div {
+    let selected: Vec<&str> = trigger
+        .selection()
+        .iter()
+        .map(|(_, title)| title.as_str())
+        .collect();
+    let empty = selected.is_empty();
+    let text: SharedString = if empty {
+        trigger
+            .placeholder()
+            .cloned()
+            .unwrap_or_else(|| "请选择".into())
+    } else if locked {
+        selected.join("、").into()
+    } else {
+        format!("已选 {} 人：{}", selected.len(), selected.join("、")).into()
+    };
+    div()
+        .w_full()
+        .min_w_0()
+        .h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(empty, |line| line.text_color(cx.theme().muted_foreground))
+                .child(text.clone())
+                // 触发框里的文字登记给界面测试：测试读得到"已选几人、画的是谁"
+                .test_text(text),
+        )
+        .child(Caret::new(trigger.size()).text_color(cx.theme().muted_foreground))
+}
+
+/// 下拉底部的脚：左边"全选筛选出来的人"、右边"清空"。
+fn footer_row(
+    state: &Entity<ComboboxState<SearchableVec<String>>>,
+    titles: &[String],
+    footer: &PickManyFooter,
+) -> Div {
+    let select_all = {
+        let state = state.clone();
+        let titles = titles.to_vec();
+        standard_button(footer.select_all_id)
+            .ghost()
+            .label(footer.select_all_text)
+            .on_click(move |_, _, cx| {
+                state.update(cx, |state, cx| select_filtered(state, &titles, cx));
+            })
+    };
+    let clear = {
+        let state = state.clone();
+        standard_button(footer.clear_id)
+            .ghost()
+            .label(footer.clear_text)
+            .on_click(move |_, _, cx| state.update(cx, |state, cx| state.clear_selection(cx)))
+    };
+    div()
+        .h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .child(select_all)
+        .child(clear)
+}
+
+/// 把搜索框此刻筛出来的人都选上。筛法照组件库对文字项的规矩（不分大小写的包含），和下拉自己筛出来的一行一行对得上；
+/// 下拉里的位置是"筛出来之后的第几个"，所以边数边记。
+///
+/// 这里只加不减：已经选着的、此刻被筛掉的人不动（"全选筛选出来的人"是往选中里添，不是换成筛出来的这些）。
+fn select_filtered(
+    state: &mut ComboboxState<SearchableVec<String>>,
+    titles: &[String],
+    cx: &mut Context<ComboboxState<SearchableVec<String>>>,
+) {
+    // 下拉按去掉首尾空白的文字筛（组件库 `ListState` 的搜索），这里也去掉
+    let query = state.query(cx).trim().to_string();
+    let mut shown = 0usize;
+    for title in titles {
+        // 写全限定名：`str` 自带一个同名的 `matches`（返回迭代器），点号调到的是它
+        if SearchableListItem::matches(title, &query) {
+            state.add_selected_index(IndexPath::new(shown), cx);
+            shown += 1;
+        }
+    }
+}
+
+/// 一项可搜索的多选：说明在左上角，控件在下面（标准高度）；有错误时原因写在下面。
+///
+/// `locked` 为真时控件只读（例如修改一笔补差时人员锁定成那一个人）；`footer` 给了就在下拉底部画两个文字按钮。
+/// `id` 是控件外面那层容器的编号（触发框自己的编号是组件库定的，见 [`PickMany::trigger_id`]），出错说明的编号
+/// 由它拼出来。返回的是 `Field`，只能作为 `Form::new().columns(n).child(..)` 的子元素。
+pub fn pick_many_field(
+    id: &'static str,
+    label: &'static str,
+    pick: &PickMany,
+    required: bool,
+    locked: bool,
+    error: Option<&str>,
+    footer: Option<&PickManyFooter>,
+) -> Field {
+    field()
+        .label(label)
+        .required(required)
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .w_full()
+                .h(CONTROL_HEIGHT)
+                .child(pick.control(locked, footer)),
+        )
         .when_some(error, |this, error| {
             // 画的时候才取主题色（字段构造函数手里没有 cx）
             let error = error.to_string();

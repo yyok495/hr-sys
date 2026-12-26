@@ -365,6 +365,129 @@ fn navigating_into_a_folded_group_opens_it(cx: &mut TestAppContext) {
     });
 }
 
+/// 二期"工资"组登记的四个页面（WP20）：展开后二级里有工资表、薪酬标准、个税资料、
+/// 工资规则四项；点"工资规则"进页面后，面包屑可点的"工资"回到工资表。
+/// ("社保"组 2026-12-26 起也有页面了，见下面 `social_group_lists_three_pages_and_the_crumbs_lead_home`。)
+#[gpui_kit::test]
+fn pay_group_lists_four_pages_and_the_crumbs_lead_home(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(cx);
+    assert_eq!(
+        cx.update(|_| Page::home("工资")),
+        Some(Page::Payroll),
+        "工资组的首页是工资表，面包屑的第一级因此可点"
+    );
+
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        click_nav_item(window, "工资", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for title in ["工资表", "薪酬标准", "个税资料", "工资规则"] {
+            assert!(
+                nav_item(window, title).is_some(),
+                "「工资」组展开后应有二级「{title}」"
+            );
+        }
+        click_nav_item(window, "工资规则", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).page(),
+            Page::PayRules,
+            "点二级进到工资规则页"
+        );
+        // 面包屑第一级"工资"现在有首页可回（上一条断言验证了 home）。组件库的面包屑
+        // 条目不登记测试编号，无头快照里找不到它（AGENTS.md 第 10 节"无头测试只能
+        // 找到登记过的元素"），所以按版面常量推位置点击：侧栏 232px、面包屑栏左内边距
+        // 20px，x 正好落在"工资"文字的起始处（无头测试里中文字形比真实窗口窄得多，
+        // 往右取中点会落空，254 都点不中，这是试出来的）；标题栏下沿 34px、
+        // 面包屑栏高 52px 取垂直居中。
+        let position = point(px(232. + 20.), px(34. + 52. / 2.));
+        window.pointer_move(position, None, cx);
+        window.pointer_down(position, MouseButton::Left, cx);
+        window.pointer_up(position, MouseButton::Left, cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).page(),
+            Page::Payroll,
+            "点面包屑的「工资」回到工资表"
+        );
+    });
+
+    // `Go::SalaryStandard(某人)` 的落点：外壳的 `go` 照 `Go::StatusChange` 的写法调
+    // 薪酬标准页的 `pick`。`go` 是外壳的私有方法，现有没有页面发这个请求，
+    // 集成测试够不到那个分支；这里验证它的落点——页面收到 `pick` 后把人记下
+    // （空壳阶段只记编号，WP27 做成真的选中并筛出这个人的标准）。
+    let (id, _) = {
+        let employees = cx.update(|cx| shell.read(cx).pages().employees.clone());
+        cx.update(|cx| {
+            let row = &employees.read(cx).visible_rows()[0];
+            (row.id, row.name.clone())
+        })
+    };
+    let standards = cx.update(|cx| shell.read(cx).pages().salary_standards.clone());
+    let _unused = cx.update_window(window, |_, window, cx| {
+        standards.update(cx, |page, cx| page.pick(id, window, cx));
+    });
+    assert_eq!(
+        cx.update(|cx| standards.read(cx).picked()),
+        Some(id),
+        "薪酬标准页收到 pick 后应记下这个人"
+    );
+}
+
+/// 二期第 2 步"社保"组登记的三个页面（2026-12-26）：参保信息、缴费基数、缴费参数；
+/// 点"缴费基数"进页面后，面包屑可点的"社保"回到参保信息。此刻三页都还是空壳，
+/// 这里只验证导航（页面内容归各界面包自己的测试）。
+#[gpui_kit::test]
+fn social_group_lists_three_pages_and_the_crumbs_lead_home(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(cx);
+    assert_eq!(
+        cx.update(|_| Page::home("社保")),
+        Some(Page::SocialEnrollment),
+        "社保组的首页是参保信息，面包屑的第一级因此可点"
+    );
+
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        click_nav_item(window, "社保", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for title in ["参保信息", "缴费基数", "缴费参数"] {
+            assert!(
+                nav_item(window, title).is_some(),
+                "「社保」组展开后应有二级「{title}」"
+            );
+        }
+        click_nav_item(window, "缴费基数", cx);
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).page(),
+            Page::SocialBase,
+            "点二级进到缴费基数页"
+        );
+        // 面包屑第一级"社保"回到首页；位置照上一条测试的推法（侧栏 232px + 左内边距 20px）
+        let position = point(px(232. + 20.), px(34. + 52. / 2.));
+        window.pointer_move(position, None, cx);
+        window.pointer_down(position, MouseButton::Left, cx);
+        window.pointer_up(position, MouseButton::Left, cx);
+    });
+    let _unused = cx.update_window(window, |_, _, cx| {
+        assert_eq!(
+            shell.read(cx).page(),
+            Page::SocialEnrollment,
+            "点面包屑的「社保」回到参保信息"
+        );
+    });
+}
+
 /// 默认打开员工档案；展开一个组后点其中的页面，再点另一个已展开组里的页面。
 #[gpui_kit::test]
 fn sidebar_navigation_switches_pages(cx: &mut TestAppContext) {
@@ -803,10 +926,10 @@ fn dictionary_table_fills_its_card_on_a_wide_window(cx: &mut TestAppContext) {
 
         let table = window.find("table").bounds();
         let widths = page.read(cx).column_widths(cx);
-        let base = [130., 140., 72., 278., 100., 96.];
+        let base = [130., 140., 72., 262., 100., 96.];
         assert!(
-            table.size.width > px(816.),
-            "宽窗口下取值表应宽于基准宽度之和 816：{table:?}"
+            table.size.width > px(800.),
+            "宽窗口下取值表应宽于基准宽度之和 800：{table:?}"
         );
         assert!(
             (widths_total(&widths) - (f32::from(table.size.width) - FILL_SLACK)).abs() < 1.,

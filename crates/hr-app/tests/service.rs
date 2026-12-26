@@ -13,6 +13,7 @@ use hr_app::{
 };
 use hr_domain::model::RosterKind as Kind;
 use hr_domain::model::codes;
+use hr_domain::pay_rule;
 use hr_domain::roster::RosterCell as Cell;
 
 /// 测试专用的临时数据目录，测完整个删掉。
@@ -147,8 +148,8 @@ fn a_fresh_folder_gets_the_dictionaries_and_the_defaults() {
     let (service, dir) = open_empty("fresh");
     assert_eq!(
         service.dictionary_types().expect("字典类型").len(),
-        20,
-        "预置 20 种字典"
+        23,
+        "预置 23 种字典（一期 20 种 + 二期 3 种）"
     );
     assert_eq!(
         service
@@ -158,6 +159,61 @@ fn a_fresh_folder_gets_the_dictionaries_and_the_defaults() {
         6,
         "在岗、待岗、内退、未正式入职、离职、退休"
     );
+    // 二期的三种字典（二期开发方案 3.8）
+    assert_eq!(
+        service
+            .dictionary_items(codes::dict::PAY_ITEM_CATEGORY)
+            .expect("工资项目类别")
+            .len(),
+        5,
+        "输入、发放项、扣款项、小计、文字"
+    );
+    assert_eq!(
+        service
+            .dictionary_items(codes::dict::DEDUCTION_KIND)
+            .expect("扣除项目")
+            .len(),
+        7
+    );
+    assert_eq!(
+        service
+            .dictionary_items(codes::dict::PAY_OFF_REASON)
+            .expect("不计发原因")
+            .len(),
+        5
+    );
+    // 二期的五种操作类型（操作日志页的名称下拉和"操作"列都从这里取名称）
+    let audit = service
+        .dictionary_items(codes::dict::AUDIT_ACTION)
+        .expect("操作类型");
+    assert_eq!(audit.len(), 19, "一期 14 种 + 二期 5 种");
+    for (code, name) in [
+        (codes::audit::CALCULATE, "计算工资"),
+        (codes::audit::CLOSE_PERIOD, "封账"),
+        (codes::audit::TAX_CHECK, "税额核对"),
+        (codes::audit::ADJUST, "一次性发放与补差"),
+        (codes::audit::REPLAY, "复算核对"),
+    ] {
+        assert!(
+            audit
+                .iter()
+                .any(|item| item.code == code && item.name == name),
+            "操作类型 {code} 要预置成「{name}」"
+        );
+    }
+    let names = service.action_names().expect("操作类型名称");
+    for (code, name) in [
+        (codes::audit::CALCULATE, "计算工资"),
+        (codes::audit::CLOSE_PERIOD, "封账"),
+        (codes::audit::TAX_CHECK, "税额核对"),
+        (codes::audit::ADJUST, "一次性发放与补差"),
+        (codes::audit::REPLAY, "复算核对"),
+    ] {
+        assert!(
+            names.contains(&(code.to_string(), name.to_string())),
+            "操作日志页要能把 {code} 显示成「{name}」"
+        );
+    }
     let parameters = service.parameters().expect("系统参数");
     assert_eq!(parameters.len(), hr_domain::params::PARAMS.len());
     assert!(parameters.iter().all(|parameter| !parameter.customized));
@@ -171,9 +227,141 @@ fn a_fresh_folder_gets_the_dictionaries_and_the_defaults() {
     assert!(!dir.path().join("backups").exists(), "启动没有留下备份文件");
     assert_eq!(
         again.dictionary_types().expect("字典类型").len(),
-        20,
+        23,
         "预置只做一次，不会重复"
     );
+}
+
+/// 二期开发方案 3.4 的预置工资项目：新库第一次启动就有 25 个；已有的库按编码补齐缺的，
+/// 改过名、调过顺序、改过属性的项目一律不动（WP4）。
+///
+/// 服务层还没有工资项目的维护用例（归 WP14），这里直接开 `hr-storage` 读表、用 SQL 模拟
+/// 使用者改过的数据和"以后版本才新增的预置项目"。
+#[test]
+fn preset_pay_items_are_seeded_and_topped_up_without_overwriting() {
+    use hr_domain::pay_model::{RoundMethod, Rounding, TaxAttribute};
+
+    // 直接开数据文件读预置结果；读之前先放掉服务，不和服务里的连接抢同一个文件
+    fn pay_items_in(dir: &TempDir) -> Vec<hr_domain::pay_model::PayItem> {
+        let (storage, _) = hr_storage::Storage::open(&hr_storage::OpenOptions::new(
+            dir.path(),
+            "2026-12-19 09:00:00",
+        ))
+        .expect("直接打开数据文件读工资项目");
+        hr_storage::repo::pay::pay_items(storage.connection()).expect("读工资项目")
+    }
+
+    let (service, dir) = open_empty("pay_seed");
+    // 新库第一次启动就有 25 个预置项目，顺序与方案的清单一致
+    let items = pay_items_in(&dir);
+    assert_eq!(items.len(), 25, "二期开发方案 3.4 的 25 个预置工资项目");
+    let codes_in_order: Vec<&str> = items.iter().map(|item| item.code.as_str()).collect();
+    assert_eq!(
+        codes_in_order,
+        hr_domain::pay_model::codes::pay_item::PRESET.to_vec(),
+        "预置顺序就是 sort_order，和 codes::pay_item::PRESET 一致"
+    );
+    // 抽查几条入库后的属性（枚举写进库、读回来不失真）
+    let hpf = items
+        .iter()
+        .find(|item| item.code == "social_hpf")
+        .expect("有代缴公积金");
+    assert_eq!(
+        hpf.rounding,
+        Rounding::Yuan(RoundMethod::HalfUp),
+        "公积金到元、四舍五入"
+    );
+    assert_eq!(hpf.tax_attribute, TaxAttribute::PreTaxInsurance);
+    assert!(hpf.builtin, "预置项目都是 builtin");
+    let critical = items
+        .iter()
+        .find(|item| item.code == "social_critical_illness")
+        .expect("有大病医疗");
+    assert_eq!(critical.export_column, "O", "和医疗基本险并成 O 一列");
+    assert!(
+        items.iter().all(|item| item.export_header.is_empty()),
+        "导出表头预置时一律留空"
+    );
+    drop(service);
+
+    // 模拟"已有的库"：使用者改过名、调过顺序、去掉过一个属性；删掉两条，当作以后版本才新增的预置项目
+    {
+        let (mut storage, _) = hr_storage::Storage::open(&hr_storage::OpenOptions::new(
+            dir.path(),
+            "2026-12-19 09:00:00",
+        ))
+        .expect("直接打开数据文件改预置数据");
+        let tx = storage.transaction().expect("事务");
+        tx.execute(
+            "UPDATE pay_item SET name = '固定工资（改过）', sort_order = 999, in_gross = 0
+             WHERE code = 'fixed_wage'",
+            [],
+        )
+        .expect("模拟使用者改过名、调过顺序、改过属性");
+        tx.execute(
+            "DELETE FROM pay_item WHERE code IN ('village_allowance', 'net_pay')",
+            [],
+        )
+        .expect("模拟升级前还没有这两条预置项目");
+        tx.commit().expect("提交");
+    }
+
+    // 重新打开服务：缺的按编码补上，改过的一律不动
+    let (again, dir) = {
+        let (service, report) = HrService::open(dir.path(), "测试用户").expect("再次打开");
+        assert_eq!(report.backup, None, "结构不升级时，启动不做备份");
+        (service, dir)
+    };
+    let items = pay_items_in(&dir);
+    assert_eq!(items.len(), 25, "缺的两条补齐，还是 25 条");
+    let fixed_wage = items
+        .iter()
+        .find(|item| item.code == "fixed_wage")
+        .expect("有固定工资");
+    assert_eq!(fixed_wage.name, "固定工资（改过）", "改过名的项目不被覆盖");
+    assert_eq!(fixed_wage.sort_order, 999, "调过顺序的项目不被覆盖");
+    assert!(!fixed_wage.in_gross, "改过的属性不被覆盖");
+    // 补进来的排在已有项目的最后（不打乱使用者调过的先后）
+    let village = items
+        .iter()
+        .find(|item| item.code == "village_allowance")
+        .expect("补进了驻村补贴");
+    let net_pay = items
+        .iter()
+        .find(|item| item.code == "net_pay")
+        .expect("补进了实发工资");
+    assert!(village.sort_order > fixed_wage.sort_order, "补进的排在最后");
+    assert_eq!(
+        village.in_gross,
+        items
+            .iter()
+            .find(|item| item.code == "attendance_deduction")
+            .expect("有考勤扣款")
+            .in_gross,
+        "补进来的按预置属性（发放项、计入应发）"
+    );
+    assert_eq!(village.export_column, "I");
+    assert!(net_pay.sort_order > village.sort_order, "两条按清单先后补");
+    assert_eq!(net_pay.kind, hr_domain::pay_model::PayItemKind::Subtotal);
+    drop(again);
+
+    // 再打开一次：没有缺的了，什么也不再补
+    let (last, dir) = {
+        let (service, _) = HrService::open(dir.path(), "测试用户").expect("第三次打开");
+        (service, dir)
+    };
+    let items = pay_items_in(&dir);
+    assert_eq!(items.len(), 25, "补过就不再补");
+    assert_eq!(
+        items
+            .iter()
+            .find(|item| item.code == "fixed_wage")
+            .expect("有固定工资")
+            .name,
+        "固定工资（改过）",
+        "第二次补齐同样不覆盖"
+    );
+    drop(last);
 }
 
 #[test]
@@ -2561,9 +2749,20 @@ fn sample_people_can_be_topped_up_into_an_existing_database() {
         hr_app::sample::listed_count() + 1,
         "全部示例员工，含已作废的那一个"
     );
+    // WP39 之后示例数据还填工资规则的演示参数（交付分册 3.6）：退休两项在前，登记清单的全部键跟着——
+    // 二期第 2 步起清单里还有社保的十个键（参考值就是示例要填的昆明数），demo_rules 一并填上
+    assert!(
+        first
+            .filled_parameters
+            .starts_with(&["retirement.age_table", "reminder.retirement_days"]),
+        "{:?}",
+        first.filled_parameters
+    );
     assert_eq!(
-        first.filled_parameters,
-        ["retirement.age_table", "reminder.retirement_days"]
+        first.filled_parameters.len(),
+        2 + pay_rule::RULES.len(),
+        "登记清单里的全部键（含社保的十个）都填上了：{:?}",
+        first.filled_parameters
     );
     assert_eq!(employees(&service).len(), hr_app::sample::listed_count());
     assert!(backup.exists(), "补之前做了备份：{}", backup.display());

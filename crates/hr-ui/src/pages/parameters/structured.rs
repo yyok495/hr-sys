@@ -28,12 +28,13 @@ pub(super) enum RuleKind {
     Transitions,
 }
 
-/// 掩码规则的四项。
+/// 掩码规则的五项。
 struct MaskFields {
     id_head: Entity<InputState>,
     id_tail: Entity<InputState>,
     phone_tail: Entity<InputState>,
     address_head: Entity<InputState>,
+    card_tail: Entity<InputState>,
 }
 
 /// 退休年龄表的一行：名称、编码、性别、改革前的岁数和月数、渐进式延迟的规则。
@@ -127,6 +128,7 @@ impl StructuredForm {
                     id_tail: text_input(&rules.id_tail.to_string(), window, cx),
                     phone_tail: text_input(&rules.phone_tail.to_string(), window, cx),
                     address_head: text_input(&rules.address_head.to_string(), window, cx),
+                    card_tail: text_input(&rules.card_tail.to_string(), window, cx),
                 });
             }
             RuleKind::Retirement => {
@@ -211,6 +213,7 @@ impl StructuredForm {
                     id_tail: number(&mask.id_tail, "身份证号保留的后几位")?,
                     phone_tail: number(&mask.phone_tail, "电话保留的后几位")?,
                     address_head: number(&mask.address_head, "地址保留的前几位")?,
+                    card_tail: number(&mask.card_tail, "银行卡号保留的后几位")?,
                 };
                 if rules.id_head + rules.id_tail >= 18 {
                     return Err(
@@ -364,6 +367,7 @@ impl StructuredForm {
             .p_4()
             .child(
                 Form::new()
+                    .columns(2)
                     .child(text_field(
                         "mask-id-head",
                         "身份证号保留前几位",
@@ -395,6 +399,14 @@ impl StructuredForm {
                         true,
                         None,
                         cx,
+                    ))
+                    .child(text_field(
+                        "mask-card-tail",
+                        "银行卡号保留后几位",
+                        &mask.card_tail,
+                        true,
+                        None,
+                        cx,
                     )),
             )
             .child(mask_preview(self.mask_rules(cx).as_ref(), cx))
@@ -402,7 +414,7 @@ impl StructuredForm {
             .into_any_element()
     }
 
-    /// 此刻四个框里填的规则；有的框还没填成 0 或正整数时是 `None`（预览用，不报错）。
+    /// 此刻五个框里填的规则；有的框还没填成 0 或正整数时是 `None`（预览用，不报错）。
     fn mask_rules(&self, cx: &App) -> Option<MaskRules> {
         let mask = self.mask.as_ref()?;
         let number = |state: &Entity<InputState>| input_text(state, cx).parse::<usize>().ok();
@@ -411,6 +423,7 @@ impl StructuredForm {
             id_tail: number(&mask.id_tail)?,
             phone_tail: number(&mask.phone_tail)?,
             address_head: number(&mask.address_head)?,
+            card_tail: number(&mask.card_tail)?,
         })
     }
 
@@ -679,7 +692,8 @@ impl Render for StructuredForm {
 fn mask_preview(rules: Option<&MaskRules>, cx: &App) -> AnyElement {
     let theme = cx.theme().clone();
     let muted = theme.muted_foreground;
-    let row = |label: &'static str, value: String| {
+    // 每行的值带编号登记：界面测试靠它断言"银行卡号这一行画出来了"
+    let row = |id: &'static str, label: &'static str, value: String| {
         div()
             .h_flex()
             .items_baseline()
@@ -692,23 +706,37 @@ fn mask_preview(rules: Option<&MaskRules>, cx: &App) -> AnyElement {
                     .text_color(muted)
                     .child(label),
             )
-            .child(div().child(value))
+            .child(div().id(id).test_support().child(value))
     };
     let body = match rules {
         Some(rules) => div()
             .v_flex()
             .gap_1()
-            .child(row("身份证号", rules.mask_id("000000199001010000")))
-            .child(row("电话", rules.mask_phone("13800001234")))
             .child(row(
+                "mask-preview-id",
+                "身份证号",
+                rules.mask_id("000000199001010000"),
+            ))
+            .child(row(
+                "mask-preview-phone",
+                "电话",
+                rules.mask_phone("13800001234"),
+            ))
+            .child(row(
+                "mask-preview-address",
                 "地址",
                 rules.mask_address("示例省示例市示例区示例路 1 号"),
+            ))
+            .child(row(
+                "mask-preview-card",
+                "银行卡号",
+                rules.mask_card("0000000000001234"),
             ))
             .into_any_element(),
         None => div()
             .text_sm()
             .text_color(muted)
-            .child("四个框里都填 0 或正整数之后，这里用编造的示例数据显示遮挡的效果。")
+            .child("五个框里都填 0 或正整数之后，这里用编造的示例数据显示遮挡的效果。")
             .into_any_element(),
     };
     div()

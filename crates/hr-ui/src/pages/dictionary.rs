@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::form::{Form, field};
+use gpui_kit::component::form::{Field, Form, field};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectState};
@@ -27,23 +27,27 @@ use gpui_kit::{
 };
 
 use hr_app::{DictItem, DictType, DictionaryGroup, HrService};
+use hr_domain::model::codes;
+use hr_domain::pay_model::PayPolicy;
 
 use crate::grid::{self, TagKind};
 use crate::metrics::{
     CONTROL_HEIGHT, HEADER_ROW_HEIGHT, ROW_HEIGHT, standard_button, standard_input,
 };
-use crate::support::{self, DataHub, form_dialog, success, text_field};
+use crate::support::{self, DataHub, Pick, form_dialog, success, text_field};
 use crate::table_fit::{self, ColumnWidths, FitsColumns, MIN_COLUMN_WIDTH};
 use crate::widgets;
 
 /// 取值表的各列：键、标题、基准宽度、是否右对齐。
 ///
 /// 基准宽度是各列的最小宽度：右侧卡片更窄时表格横向滚动，更宽时多出来的宽度按比例分给各列。
+/// 合计 800px：1366 × 768 下右侧卡片里的表格约 808px 宽，合计超过它时"被引用"那一列被挤出可视区、
+/// 出横向滚动条（2026-12-25 真实窗口截图看到的，原来"说明"是 278px、合计 816px）。
 const COLUMNS: [(&str, &str, f32, bool); 6] = [
     ("code", "编码", 130., false),
     ("name", "名称", 140., false),
     ("sort_order", "排序", 72., true),
-    ("note", "说明", 278., false),
+    ("note", "说明", 262., false),
     ("status", "状态", 100., false),
     ("reference_count", "被引用", 96., true),
 ];
@@ -196,7 +200,7 @@ impl TableDelegate for DictItemDelegate {
 }
 
 /// 新增或修改一个取值的表单（对话框内容）。
-struct ItemForm {
+pub struct ItemForm {
     /// 正在修改的取值；新增时是 `None`。
     original: Option<DictItem>,
     type_code: String,
@@ -204,6 +208,9 @@ struct ItemForm {
     name: Entity<InputState>,
     code: Entity<InputState>,
     description: Entity<InputState>,
+    /// 「在岗状态」取值的工资口径；别的字典没有这一栏，是 `None`。
+    /// 下拉停在"（未填）"上表示没指定，新建工资月份取名单时按取值编码的默认口径算。
+    pay_policy: Option<Pick>,
     enabled: bool,
     name_error: Option<String>,
 }
@@ -240,6 +247,15 @@ impl ItemForm {
             "这个取值的含义或适用范围",
             cx,
         );
+        // 只有「在岗状态」的取值带工资口径（决定这个状态的人进不进工资表，二期）；
+        // 修改时带出库里存的口径，没存过（升级前的取值、新增的取值）停在"（未填）"上。
+        let pay_policy = (type_code == codes::dict::EMPLOYMENT_STATUS).then(|| {
+            let selected = original
+                .as_ref()
+                .and_then(|item| item.attrs.pay)
+                .map(|policy| policy.as_str());
+            Pick::new(&pay_policy_options(), selected, window, cx)
+        });
         // 名称一改，上一次"没填名称"的提示就该消失（只认内容改动，光标移进移出不算）
         cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| {
             if crate::support::content_changed(event) && this.name_error.take().is_some() {
@@ -254,6 +270,7 @@ impl ItemForm {
             name,
             code,
             description,
+            pay_policy,
             enabled: true,
             name_error: None,
         }
@@ -262,13 +279,25 @@ impl ItemForm {
     /// 表单里填的内容；编码在新增且留空时由服务层生成。
     fn item(&self, cx: &App) -> DictItem {
         let value = |state: &Entity<InputState>| state.read(cx).value().trim().to_string();
+        // 工资口径只挂在「在岗状态」的取值上；停在"（未填）"或没有这一栏（别的字典）时留空，
+        // 新建工资月份取名单时按取值编码的默认口径兜底，服务层原样保存
+        let pay = self
+            .pay_policy
+            .as_ref()
+            .and_then(|pick| pick.value(cx).and_then(|code| PayPolicy::from_text(&code)));
         match &self.original {
-            Some(original) => DictItem {
-                name: value(&self.name),
-                description: value(&self.description),
-                enabled: self.enabled,
-                ..original.clone()
-            },
+            Some(original) => {
+                // 名册口径等别的属性原样沿用，只更新工资口径这一项
+                let mut attrs = original.attrs;
+                attrs.pay = pay;
+                DictItem {
+                    name: value(&self.name),
+                    description: value(&self.description),
+                    enabled: self.enabled,
+                    attrs,
+                    ..original.clone()
+                }
+            }
             None => DictItem {
                 type_code: self.type_code.clone(),
                 code: value(&self.code),
@@ -276,12 +305,64 @@ impl ItemForm {
                 sort_order: 0,
                 description: value(&self.description),
                 enabled: self.enabled,
-                attrs: hr_domain::model::ItemAttrs::default(),
+                attrs: hr_domain::model::ItemAttrs {
+                    pay,
+                    ..Default::default()
+                },
                 builtin: false,
                 reference_count: 0,
             },
         }
     }
+
+    /// 按编码选中工资口径（界面测试用）；`None` 选回"（未填）"，也就是按取值编码的默认口径。
+    /// 不是「在岗状态」的表单没有这一栏，什么都不动。
+    pub fn pick_pay_policy(
+        &mut self,
+        code: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pick) = self.pay_policy.as_ref() else {
+            return;
+        };
+        match code {
+            Some(code) => pick.select(code, window, cx),
+            // "（未填）"在下拉里是第 0 项；Pick 只提供按编码选中的入口，空项从它暴露的状态上直接选
+            None => pick.entity().update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(0)), window, cx)
+            }),
+        }
+        cx.notify();
+    }
+
+    /// 工资口径这一栏此刻显示的名称（界面测试用）；表单没有这一栏时是空串。
+    pub fn pay_policy_name(&self, cx: &App) -> String {
+        self.pay_policy
+            .as_ref()
+            .map_or_else(String::new, |pick| pick.name(cx))
+    }
+}
+
+/// 工资口径下拉的选项：编码按存库的文字（`PayPolicy::as_str`）存进取值属性 `ItemAttrs.pay`，名称给使用者看。
+fn pay_policy_options() -> Vec<(String, String)> {
+    PayPolicy::ALL
+        .iter()
+        .map(|policy| (policy.as_str().to_string(), policy.label().to_string()))
+        .collect()
+}
+
+/// 「在岗状态」取值的工资口径一栏：下拉停在"（未填）"上表示没指定，新建工资月份取名单时按取值编码的默认口径算。
+fn pay_policy_field(pick: &Pick) -> Field {
+    field()
+        .label("工资口径")
+        .description("决定这个状态的人进不进工资表、按哪一种发法；新建工资月份取名单时用")
+        .child(
+            Select::new(pick.entity())
+                .id("dict-pay-policy")
+                .w_full()
+                .h(CONTROL_HEIGHT),
+        )
 }
 
 impl Render for ItemForm {
@@ -323,6 +404,10 @@ impl Render for ItemForm {
                         None,
                         cx,
                     ))
+                    // 「在岗状态」才有工资口径；别的字典没有属性，这里不显示
+                    .when_some(self.pay_policy.as_ref(), |form, pick| {
+                        form.child(pay_policy_field(pick))
+                    })
                     .child(
                         field().label("状态").child(
                             Checkbox::new("dict-item-enabled")
@@ -482,6 +567,11 @@ impl DictionaryPage {
     /// 右侧取值表里的全部取值（界面测试用）。
     pub fn visible_items<'a>(&self, cx: &'a App) -> &'a [DictItem] {
         &self.table.read(cx).delegate().items
+    }
+
+    /// 此刻打开的新增/修改取值表单（界面测试用）。
+    pub fn item_form(&self) -> Option<&Entity<ItemForm>> {
+        self.item_form.as_ref()
     }
 
     /// 取值表此刻各列的宽度（界面测试用）。

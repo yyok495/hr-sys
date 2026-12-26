@@ -21,9 +21,16 @@ pub mod mask;
 pub mod model;
 pub mod money;
 pub mod params;
+pub mod pay_model;
+pub mod pay_rule;
+pub mod payroll;
+pub mod payroll_run;
 pub mod retirement;
 pub mod roster;
+pub mod snapshot;
+pub mod social;
 pub mod status_flow;
+pub mod tax;
 pub mod tenure;
 pub mod text_split;
 

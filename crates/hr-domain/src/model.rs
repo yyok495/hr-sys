@@ -8,11 +8,26 @@ use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use crate::dates::YearMonth;
+use crate::pay_model::PayPolicy;
 
+// 全部的编号类型都从这里定义。派生 serde 是给二期用的：封账快照里要带员工编号、名单编号这些编号，
+// 单字段的元组结构序列化成它里面那个整数（一期没有开着 jiff 的 serde 特性，日期另走文本，见 ChangeRef）。
+// 路径写成全限定的，别的模块经文件末尾的 `pub(crate) use define_id;` 用它时不必各自 `use serde::..`。
 macro_rules! define_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            Hash,
+            PartialOrd,
+            Ord,
+            serde::Serialize,
+            serde::Deserialize,
+        )]
         pub struct $name(pub i64);
 
         impl std::fmt::Display for $name {
@@ -192,6 +207,9 @@ pub struct ItemAttrs {
     pub counts_as_active: Option<bool>,
     /// 这个状态的人归进哪张名册。
     pub roster: Option<RosterKind>,
+    /// 这个状态的人进不进工资表、按哪一种发法（二期）。升级前存下的属性 JSON 没有这一项，
+    /// 读出来是 `None`，由 [`crate::pay_model::default_policy`] 按状态编码兜底。
+    pub pay: Option<PayPolicy>,
 }
 
 /// 数据字典里的一个取值。
@@ -594,6 +612,17 @@ pub mod codes {
         pub const ROSTER_TYPE: &str = "roster_type";
         pub const REMINDER_TYPE: &str = "reminder_type";
         pub const AUDIT_ACTION: &str = "audit_action";
+        // 二期新增的三种字典（二期开发方案 3.8）
+        pub const PAY_ITEM_CATEGORY: &str = "pay_item_category";
+        pub const DEDUCTION_KIND: &str = "deduction_kind";
+        pub const PAY_OFF_REASON: &str = "pay_off_reason";
+    }
+
+    /// 和工资项目的编码有关的约定。预置的 25 个项目的编码常量在 [`crate::pay_model::codes::pay_item`]。
+    pub mod pay_item {
+        /// 使用者后来新增的工资项目，编码由服务层起：这个前缀加三位流水号（`custom_001`、`custom_002`……）。
+        /// 预置项目的编码没有一个以它开头，所以凭前缀就分得出是不是预置项目。
+        pub const CUSTOM_PREFIX: &str = "custom_";
     }
 
     /// 「在岗状态」的取值编码。
@@ -685,6 +714,12 @@ pub mod codes {
         pub const RESTORE: &str = "restore";
         pub const DICT_MAINTAIN: &str = "dict_maintain";
         pub const PARAMETER: &str = "parameter";
+        // 二期新增的五种操作类型（二期开发方案 3.8）
+        pub const CALCULATE: &str = "calculate";
+        pub const CLOSE_PERIOD: &str = "close_period";
+        pub const TAX_CHECK: &str = "tax_check";
+        pub const ADJUST: &str = "adjust";
+        pub const REPLAY: &str = "replay";
     }
 
     /// 操作日志里的对象种类。
@@ -705,5 +740,24 @@ pub mod codes {
         pub const PARAMETER: &str = "parameter";
         pub const IMPORT: &str = "import";
         pub const BACKUP: &str = "backup";
+        // 二期十张表的对象种类（二期开发方案 3.8），和表名相同
+        pub const PAY_PERIOD: &str = "pay_period";
+        pub const PAY_MEMBER: &str = "pay_member";
+        pub const PAY_ENTRY: &str = "pay_entry";
+        pub const PAY_ITEM: &str = "pay_item";
+        pub const PAY_RULE: &str = "pay_rule";
+        pub const SALARY_STANDARD: &str = "salary_standard";
+        pub const PAY_ADJUSTMENT: &str = "pay_adjustment";
+        pub const TAX_DEDUCTION: &str = "tax_deduction";
+        pub const TAX_OPENING: &str = "tax_opening";
+        pub const PAY_SNAPSHOT: &str = "pay_snapshot";
+        // 二期第 2 步的三张社保表（对象种类和表名相同）
+        pub const SOCIAL_ENROLLMENT: &str = "social_enrollment";
+        pub const SOCIAL_BASE: &str = "social_base";
+        pub const SOCIAL_ARREARS: &str = "social_arrears";
     }
 }
+
+// `macro_rules!` 的宏默认只在定义之后的代码里可见；转出之后 `pay_model.rs` 可以按路径用它定义二期的编号类型，
+// 编号类型的写法（派生、Display）只维护这一处。
+pub(crate) use define_id;

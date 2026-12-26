@@ -17,7 +17,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, StyledExt, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, TestSupportExt, Window, div, px,
+    Render, StatefulInteractiveElement as _, Styled, TestSupportExt, Window, div, px,
 };
 
 use hr_app::{HrService, ParameterView};
@@ -101,8 +101,8 @@ fn structured_summary(view: &ParameterView) -> String {
         "mask.rules" => {
             let rules = hr_domain::params::parse_mask_rules(&view.value);
             format!(
-                "身份证号保留前 {} 位后 {} 位；电话保留后 {} 位；地址保留前 {} 位",
-                rules.id_head, rules.id_tail, rules.phone_tail, rules.address_head
+                "身份证号保留前 {} 位后 {} 位；电话保留后 {} 位；地址保留前 {} 位；银行卡号保留后 {} 位",
+                rules.id_head, rules.id_tail, rules.phone_tail, rules.address_head, rules.card_tail
             )
         }
         "retirement.age_table" => {
@@ -453,27 +453,34 @@ impl ParametersPage {
                     Select::new(row.select.as_ref().expect("选择题的参数有下拉")).h(CONTROL_HEIGHT),
                 )
                 .into_any_element(),
-            ParamKind::Structured => div()
-                .w(control_width)
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .overflow_hidden()
-                        .child(structured_summary(&row.view)),
-                )
-                .child(
-                    standard_button(format!("{prefix}-edit"))
-                        .label("编辑…")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_structured(&open_key, window, cx)
-                        })),
-                )
-                .into_any_element(),
+            ParamKind::Structured => {
+                // 一句话概括带编号登记、写进无障碍名称：界面测试断言得到画出来的文字，读屏软件也能整句读出
+                let summary = structured_summary(&row.view);
+                div()
+                    .w(control_width)
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(format!("{prefix}-summary"))
+                            .aria_label(summary.clone())
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .overflow_hidden()
+                            .child(summary),
+                    )
+                    .child(
+                        standard_button(format!("{prefix}-edit"))
+                            .label("编辑…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_structured(&open_key, window, cx)
+                            })),
+                    )
+                    .into_any_element()
+            }
             _ => div()
                 .w(control_width)
                 .child(standard_input(&row.input).id(prefix.clone()))

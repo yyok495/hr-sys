@@ -4,6 +4,7 @@
 //! 颜色全部来自组件库主题（`themes/hr-sys.theme.json`），代码里不出现具体色值，也不手绘样式。
 
 mod backups;
+pub mod editable_grid;
 mod grid;
 mod metrics;
 mod nav;
