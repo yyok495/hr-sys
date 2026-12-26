@@ -154,7 +154,9 @@ impl EmployeesPage {
             }
             DetailTab::Leave => self.render_leave(detail, width, cx),
             // 工资社保的年度明细自己是一个实体（自己响应换年度、点月份），按分栏宽度交给它画
-            DetailTab::Pay => self.pay_year.read(cx).render_pane(width, cx),
+            DetailTab::Pay => self
+                .pay_year
+                .update(cx, |pane, cx| pane.render_pane(width, cx)),
         };
 
         div()

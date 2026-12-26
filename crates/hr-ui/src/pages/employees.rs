@@ -84,30 +84,33 @@ const STATUS_FILTER_WIDTH: gpui_kit::Pixels = px(124.);
 const CATEGORY_FILTER_WIDTH: gpui_kit::Pixels = px(132.);
 const KEYWORD_WIDTH: gpui_kit::Pixels = px(200.);
 
-/// 详情面板的页签。
+/// 详情面板的页签。枚举的顺序就是页签条的顺序（`selected_index(active_tab as usize)` 和
+/// [`DetailTab::ALL`] 的下标都靠它），改顺序要两处一起改。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
     Basic,
     Contracts,
+    /// 工资与社保的年度明细（2026-12-26 登记；内容在 `pay_year.rs`）。
+    /// 排在第三个：详情分栏默认只有 360px，页签条只放得下前六七个页签，排在最后的话
+    /// 默认宽度下整个在可视区外（真实窗口截图）；放不下的页签从页签条右端的"更多"按钮里选。
+    Pay,
     Education,
     Qualifications,
     Changes,
     Assessments,
     Leave,
-    /// 工资与社保的年度明细（2026-12-26 登记；内容在 `pay_year.rs`）。
-    Pay,
 }
 
 impl DetailTab {
     pub const ALL: [DetailTab; 8] = [
         DetailTab::Basic,
         DetailTab::Contracts,
+        DetailTab::Pay,
         DetailTab::Education,
         DetailTab::Qualifications,
         DetailTab::Changes,
         DetailTab::Assessments,
         DetailTab::Leave,
-        DetailTab::Pay,
     ];
 
     fn label(self) -> &'static str {
@@ -387,7 +390,15 @@ impl EmployeesPage {
         .detach();
         let saved = service.setting(DETAIL_WIDTH_SETTING);
         let saved_detail_width = saved_detail_width(saved.ok().flatten().as_deref());
-        let pay_year = cx.new(PayYearPane::new);
+        let pay_year = cx.new(|cx| PayYearPane::new(window, cx));
+        // "工资社保"页签换年度、点月份都在它自己的实体里改状态：它一变，详情要跟着重画；
+        // 顺带把年度下拉的备选对齐一次（取数路径上没有 window，见 pay_year 里的说明）
+        cx.observe_in(&pay_year, window, |this, _, window, cx| {
+            this.pay_year
+                .update(cx, |pane, cx| pane.sync_years_if_stale(window, cx));
+            cx.notify();
+        })
+        .detach();
 
         let mut page = Self {
             service,
@@ -452,11 +463,12 @@ impl EmployeesPage {
         cx.notify();
     }
 
-    /// "工资社保"页签跟着选中的人走：换了人才重新取数（`PayYearPane::show` 自己判）。
+    /// "工资社保"页签跟着选中的人走：`PayYearPane::show` 每次都重新取数（别的页面改了
+    /// 工资数据之后这里也要是最新的，见 `reload`）。
     fn show_pay_year(&mut self, id: EmployeeId, cx: &mut Context<Self>) {
         let service = Arc::clone(&self.service);
         self.pay_year
-            .update(cx, |pane, cx| pane.show(&service, id, cx));
+            .update(cx, |pane, cx| pane.show(service, id, cx));
     }
 
     /// 勾选或取消"显示已作废的档案"（界面上是列表底部的那一个勾选框；界面测试也用它）。
@@ -540,6 +552,11 @@ impl EmployeesPage {
             self.on_duty = on_duty;
         }
         self.apply_filters(cx);
+        // 别的页面改了数据（DataHub 通知到这里）：选中的人没变，"工资社保"页签的
+        // 工资数也可能变了（改了工资表、封了账），所以照样重新取数
+        if let Some(id) = self.selected {
+            self.show_pay_year(id, cx);
+        }
     }
 
     /// 把筛选条件交给服务层，刷新表格。
@@ -929,6 +946,10 @@ impl EmployeesPage {
                 div().px(px(18.)).child(
                     TabBar::new("employee-detail-tabs")
                         .underline()
+                        // 详情分栏默认只有 360px，八个页签放不下（"工资社保"是第八个，2026-12-26 真实窗口
+                        // 截图里整个在可视区外）；组件库的页签条放不下时只靠横向滚动、没有任何提示，
+                        // 打开"溢出时显示更多按钮"，放不下的页签能从右侧的更多菜单里选到
+                        .menu(true)
                         .children(
                             DetailTab::ALL
                                 .into_iter()

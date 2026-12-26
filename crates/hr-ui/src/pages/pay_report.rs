@@ -100,30 +100,39 @@ fn month_text(state: &Entity<MonthFieldState>, cx: &App) -> Option<YearMonth> {
     YearMonth::parse(&raw)
 }
 
-/// 一列的基准宽度（也是最窄宽度）。汇总模式的金额列 9～10 列合计 942px，
-/// 1366 × 768 下不出横向滚动条；分月模式月份多了允许横向滚动。
+/// 一列的基准宽度（也是最窄宽度）。汇总模式按部门 9 列合计 996px、逐人 10 列 1066px，
+/// 1366 × 768 下表格约 1096px 宽，不出横向滚动条；分月模式月份多了允许横向滚动。
+///
+/// 金额列不是一律 104px（2026-12-26 真实窗口截图）：“社保公积金（个人）”“社保公积金（单位）”
+/// 两个表头有九个字，104px 放不下，和左边的“应发工资”“实发工资”连成一串。
 fn column_base(key: &str, dimension: ReportDimension) -> f32 {
     match key {
         col::LABEL => {
             if dimension == ReportDimension::Employee {
                 110.
             } else {
-                150.
+                140.
             }
         }
-        col::DEPARTMENT => 110.,
-        col::HEADCOUNT => 64.,
-        // 其余都是金额列（汇总）或月份列、合计列（分月）
-        _ => 104.,
+        col::DEPARTMENT => 100.,
+        col::HEADCOUNT => 56.,
+        col::GROSS | col::NET => 108.,
+        col::SOCIAL_PERSON | col::SOCIAL_UNIT => 146.,
+        col::TAX => 84.,
+        col::UNION => 96.,
+        // 费用合计；分月模式的月份列（表头最长是“2026-12（编辑中）”）和“合计”列
+        _ => 120.,
     }
 }
 
-/// 结果表各列的编码，按顺序。
-fn column_keys(table: &ReportTable) -> Vec<String> {
+/// 结果表各列的（编码, 表头），按顺序。编码和表头一起比：按部门 / 按人员类别 / 按职级三种维度的
+/// 列编码一模一样，只有第一列的表头不同——只比编码的话换了维度表头还留着上一个维度的名字
+/// （2026-12-26 真实窗口截图：按人员类别汇总时第一列还写着“部门”）。
+fn column_signature(table: &ReportTable) -> Vec<(String, String)> {
     table
         .columns
         .iter()
-        .map(|column| column.key.clone())
+        .map(|column| (column.key.clone(), column.label.clone()))
         .collect()
 }
 
@@ -289,8 +298,8 @@ pub struct PayReportPage {
     table: Option<ReportTable>,
     /// 结果表格。
     grid: Entity<TableState<ReportGrid>>,
-    /// 现在表格的列编码；列变了才重建表格，没变只换行。
-    grid_keys: Vec<String>,
+    /// 现在表格的各列（编码、表头）；变了才重建表格，没变只换行。
+    grid_signature: Vec<(String, String)>,
     /// 选中的行下标（逐人模式里"查看这个人"按钮用）。
     selected: Option<usize>,
     /// 正在后台导出。
@@ -424,7 +433,7 @@ impl PayReportPage {
             last_filter: ReportFilter::default(),
             table: None,
             grid,
-            grid_keys: Vec::new(),
+            grid_signature: Vec::new(),
             selected: None,
             busy: false,
             problem: None,
@@ -504,7 +513,7 @@ impl PayReportPage {
         match self.service.pay_report(filter.clone(), dimension, measure) {
             Ok(table) => {
                 // 列变了（换了维度或显示方式）才重建表格；只换了期间就只换行
-                let rebuild = self.grid_keys != column_keys(&table);
+                let rebuild = self.grid_signature != column_signature(&table);
                 self.last_filter = filter;
                 self.current_dimension = dimension;
                 self.table = Some(table);
@@ -539,7 +548,7 @@ impl PayReportPage {
                 right: column.kind != ReportCellKind::Text,
             })
             .collect();
-        self.grid_keys = column_keys(table);
+        self.grid_signature = column_signature(table);
         let grid = new_grid(columns, window, cx);
         cx.subscribe_in(&grid, window, |this, _, event: &TableEvent, window, cx| {
             this.on_table_event(event, window, cx);

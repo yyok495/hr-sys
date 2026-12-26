@@ -9,8 +9,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, App, AppContext, ElementId, Entity, TestAppContext};
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
+use gpui_kit::{AnyWindowHandle, App, AppContext, ElementId, Entity, Role, TestAppContext};
 use hr_app::HrService;
 use hr_domain::dates::YearMonth;
 use hr_domain::pay_model::{PayMonth, codes::pay_item};
@@ -203,6 +203,40 @@ fn total_row_matches_the_payroll_sums(cx: &mut TestAppContext) {
     );
     assert_eq!(page_net, ReportCell::Money(net), "合计行的实发工资应对得上");
     let _unused = window;
+}
+
+/// 换了统计维度，第一列的表头要跟着换：按部门 / 按人员类别 / 按职级的列编码一模一样，
+/// 只有表头不同。2026-12-26 真实窗口截图里，换成按人员类别之后第一列还写着"部门"。
+#[gpui_kit::test]
+fn switching_the_dimension_renames_the_first_header(cx: &mut TestAppContext) {
+    let (window, _shell, page) = open_report(cx);
+    let first_header = |window: AnyWindowHandle, cx: &mut TestAppContext| -> String {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find_all_by_role(Role::ColumnHeader)
+                .first()
+                .and_then(|header| header.label())
+                .map(|label| label.to_string())
+                .unwrap_or_default()
+        })
+        .expect("读界面")
+    };
+    assert_eq!(first_header(window, cx), "部门", "默认按部门");
+
+    act(window, &page, cx, |page, window, cx| {
+        page.pick_dimension("category", window, cx)
+    });
+    assert_eq!(
+        first_header(window, cx),
+        "人员类别",
+        "换成按人员类别后第一列的表头"
+    );
+
+    act(window, &page, cx, |page, window, cx| {
+        page.pick_dimension("grade", window, cx)
+    });
+    assert_eq!(first_header(window, cx), "职级", "换成按职级后第一列的表头");
 }
 
 /// 切到"按人员（逐人）"：多出"部门"列，行数是期间里出现在工资表里的人数；
