@@ -45,6 +45,9 @@ const CHOICE_WIDTH: f32 = 240.;
 const FROM_LABEL_WIDTH: f32 = 104.;
 /// 年月栏（输入框加年历按钮）的宽度。
 const MONTH_FIELD_WIDTH: f32 = 150.;
+/// 「自（缴费月份）」这一栏的宽度：说明加年月栏（中间隔着 `gap_2` 的 8px）。定死它，栏下面的出错说明才会折行、
+/// 不会把这一栏撑开去挤左边的名称块。
+const FROM_COLUMN_WIDTH: f32 = FROM_LABEL_WIDTH + 8. + MONTH_FIELD_WIDTH;
 /// "保存"按钮的宽度（同一期系统参数页）。
 const SAVE_WIDTH: f32 = 64.;
 /// 历史版本对话框的宽度（同一期工资规则页）。
@@ -388,25 +391,20 @@ impl SocialParamsPage {
             .child(div().min_w_0().child(value_control))
             .children(messages);
 
-        // 中段的其余部分：行内表单的两个键带「自（缴费月份）」的年月栏，它的问题和提醒画在年月栏那一列下面
+        // 中段的其余部分：行内表单的两个键带「自（缴费月份）」的年月栏，它的问题画在年月栏那一列下面。
+        // 这一栏的宽度定死：栏下面画的出错说明是一句长话，栏没有定宽的话它会按整句的自然宽度把这一栏撑开，
+        // 把左边的名称块挤成一条窄柱（2026-12-26 使用者在缴费参数页选"二类区"时看到的）
         let from_id = element_id(key, "-from");
-        let mut from_messages: Vec<AnyElement> = Vec::new();
-        if let Some(text) = &from_problem {
-            from_messages.push(
-                widgets::problem_line(element_id(key, "-from-problem"), text, cx)
-                    .into_any_element(),
-            );
-        }
-        if let Some(text) = self.effective_month_hint(row, cx) {
-            from_messages.push(
-                widgets::hint_line(element_id(key, "-from-hint"), &text, cx).into_any_element(),
-            );
-        }
+        let from_problem_line = from_problem.as_ref().map(|text| {
+            widgets::problem_line(element_id(key, "-from-problem"), text, cx).into_any_element()
+        });
         let mut controls = div().h_flex().items_center().gap_2().child(value_block);
         if let Some(from) = &row.from {
             let from_column = div()
+                .flex_shrink_0()
                 .v_flex()
                 .gap_2()
+                .w(px(FROM_COLUMN_WIDTH))
                 .child(
                     div()
                         .h_flex()
@@ -429,9 +427,14 @@ impl SocialParamsPage {
                             cx,
                         ))),
                 )
-                .children(from_messages);
+                .children(from_problem_line);
             controls = controls.child(from_column);
         }
+        // 生效月份的提醒（改过值才出现）是一句长话，独占一行画在整行下面：放进年月栏那一列的话，
+        // 要么把那一栏撑宽、挤窄名称块，要么在 260px 里折成四行
+        let month_hint = self.effective_month_hint(row, cx).map(|text| {
+            widgets::hint_line(element_id(key, "-from-hint"), &text, cx).into_any_element()
+        });
 
         // 右边：按钮。结构化的键是「修改…」「历史…」；行内表单的键是「填入」（还没有值时）、「历史…」、「保存」。
         let buttons = div()
@@ -478,7 +481,8 @@ impl SocialParamsPage {
                 )
             });
 
-        // 一行：名称块 + 值 + 「自…」 + 按钮；说明（可不填）在大病、档位两行的下面一行
+        // 第一行：名称块 + 值 + 「自…」 + 按钮；第二行是生效月份的提醒（改过值才有）；
+        // 说明（可不填）在大病、档位两行的最后一行
         let mut top = div().h_flex().items_center().gap_3().child(name_block);
         top = top.child(controls);
         top = top.child(buttons);
@@ -504,6 +508,7 @@ impl SocialParamsPage {
             .border_t_1()
             .border_color(theme.border)
             .child(top)
+            .children(month_hint)
             .children(bottom)
             .into_any_element()
     }

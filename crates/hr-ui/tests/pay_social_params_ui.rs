@@ -28,6 +28,7 @@ use hr_app::HrService;
 use hr_domain::dates::YearMonth;
 use hr_domain::model::AuditEntry;
 use hr_domain::model::codes;
+use hr_domain::pay_model::{PayMonth, TaxPeriod};
 use hr_domain::pay_rule::{self, RuleScope, keys};
 use hr_ui::pages::social_params::SocialParamsPage;
 use hr_ui::pages::social_params::editor::Slot;
@@ -46,6 +47,15 @@ const MIN_HISTORY_TABLE_HEIGHT: f32 = 36. + 2. * 44.;
 
 /// 作废一版的确认框里最要紧的那句。
 const VOID_WARNING: &str = "作废后取值回到前一版；编辑中的月份按前一版重算，已封账的月份不变。";
+
+/// 改过值之后生效月份那句提醒的原文（页面里的 `FROM_HINT` 不对外，这里照抄一份）。
+const FROM_HINT: &str = "这一版改了之后，生效月份之后的编辑中的月份都按新值重算（工资表会提示“结果不是最新的”）；已封账的月份不变。";
+
+/// 「自（缴费月份）」那一栏的宽度：说明 104 加间隔 8 加年月栏 150（页面里是私有常量，这里照算）。
+const FROM_COLUMN_WIDTH: f32 = 104. + 8. + 150.;
+
+/// 名称那一块在 1366 × 768 下至少还有这么宽（从行左缘到值控件）。
+const MIN_NAME_BLOCK_WIDTH: f32 = 300.;
 
 type Opened = (
     AnyWindowHandle,
@@ -1262,6 +1272,90 @@ fn dialogs_stack_on_the_page_with_unique_accessibility_ids(cx: &mut TestAppConte
                 .auto_status()
                 .is_some_and(|status| !status.enabled),
             "取消之后还是没有启用"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 版面：改过值之后的提醒不挤窄名称块
+// ---------------------------------------------------------------------------
+
+/// 改了档位之后"这一版改了之后……"的提醒出现：它独占一行画在整行下面、左缘和名称对齐，年月栏那一栏是定宽的，
+/// 名称那一块没有被挤窄。2026-12-26 使用者在缴费参数页选"二类区"时看到名称那一块被挤成一行一两个字的窄柱——
+/// 提醒原来画在年月栏那一列里，那一栏没有定宽，整句话不折行地把它撑到七百多像素。无头测试里中文字形窄，
+/// 当时挤得没有那么厉害，所以这里主要断言结构（提醒画在哪），宽度只卡一个宽松的下限。
+#[gpui_kit::test]
+fn a_changed_value_puts_the_month_hint_on_its_own_line_without_squeezing_the_name_block(
+    cx: &mut TestAppContext,
+) {
+    let key = keys::HPF_DISTRICT;
+    let (window, service, shell, page) = open_page_after(&[(key, month(-1), "class1")], cx);
+    // 建一个编辑中的月份（比现行那一版晚），改值之后才会提醒；让登记处通知页面重新取数
+    let open_month = month(0);
+    let tax_month = month(1);
+    service
+        .create_period(
+            PayMonth(open_month),
+            tax_month.first_day().expect("下个月的 1 日"),
+            Some(TaxPeriod(tax_month)),
+        )
+        .expect("新建工资月份");
+    cx.update(|cx| {
+        shell
+            .read(cx)
+            .hub()
+            .clone()
+            .update(cx, |hub, cx| hub.touch(cx));
+    });
+    settle(window, cx);
+    scroll_into_view(window, id(key, "-save"), cx);
+
+    // 没改过：没有提醒
+    assert_eq!(
+        state(&page, cx, |page, cx| page.from_hint_of(key, cx)),
+        None
+    );
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(id(key, "-from-hint")).is_none(),
+            "没改过就不画提醒"
+        );
+    });
+
+    // 改了档位：提醒出现，独占一行
+    let _unused = cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| page.type_district(key, "class2", window, cx));
+    });
+    settle(window, cx);
+    assert_eq!(
+        state(&page, cx, |page, cx| page.from_hint_of(key, cx)),
+        Some(FROM_HINT.to_string()),
+        "改了值就提醒"
+    );
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let hint = window.find(id(key, "-from-hint")).bounds();
+        assert!(hint.size.height > px(0.), "提醒要画出来：{hint:?}");
+        let name = window.find(id(key, "-name")).bounds();
+        let value = window.find(id(key, "-value")).bounds();
+        let from = window.find(id(key, "-from")).bounds();
+        let from_label = window.find(id(key, "-from-label")).bounds();
+        assert!(
+            hint.top() >= value.bottom() && hint.top() >= from.bottom(),
+            "提醒画在第一行（值、年月栏）的下面：提醒 {hint:?}，值 {value:?}，年月栏 {from:?}"
+        );
+        assert!(
+            f32::from(hint.left() - name.left()).abs() <= 1.,
+            "提醒从行左缘画起、和名称对齐，不在年月栏那一列里：提醒 {hint:?}，名称 {name:?}，年月栏的说明 {from_label:?}"
+        );
+        assert!(
+            value.left() - name.left() >= px(MIN_NAME_BLOCK_WIDTH),
+            "名称那一块没有被挤窄：值 {value:?}，名称 {name:?}"
+        );
+        assert!(
+            from.right() - from_label.left() <= px(FROM_COLUMN_WIDTH + 1.),
+            "年月栏那一栏是定宽的：年月栏 {from:?}，说明 {from_label:?}"
         );
     });
 }
