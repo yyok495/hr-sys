@@ -1,18 +1,20 @@
-//! 编造的工资示例数据（二期开发方案 WP39）：薪酬标准、个税资料、工资规则和两个月的工资表，
+//! 编造的工资示例数据（二期开发方案 WP39）：薪酬标准、个税资料、工资规则和三个月份的工资表，
 //! 内容以交付分册第三章（`docs/phase2-dev/delivery.md` 3.3～3.8）为准，数值全部编造。
 //!
 //! 写入走和服务层一模一样的路径（存储与服务分册 6.2）：[`pay_demo_in`] 在调用方的事务里按顺序调各用例的
 //! `_in` 主体——新建月份、录手工项、计算、录扣缴端税额、封账——所以快照是真正的封账代码写出来的，
 //! 每一步各有操作日志，计算时间和日志时间都取调用方传进来的 `at`、不读时钟（领域层不读时钟的同一规矩）。
 //!
-//! 幂等（交付分册 3.11）：两个演示月份都在就什么都不补；规则、薪酬标准、扣除记录、期初累计数只在
+//! 幂等（交付分册 3.11）：编辑中和已封账的演示月份都在就什么都不补；规则、薪酬标准、扣除记录、期初累计数只在
 //! 库里一样都没有时才写，使用者自己登记过的一律不动。月份跟着传入的时间走（交付分册 3.1）：
-//! 已封账的是 `at` 所在月的上一个月，编辑中的是 `at` 所在的月。
+//! 已封账的是 `at` 所在月的上一个月，编辑中的是 `at` 所在的月；最早的一个是已封账月的上三个月——
+//! 它在社保 2026-09 换挡之前（换挡前的基数上下限和之后不同），给"同一人同一项目两个月代扣不同"的演示。
+//! 09、10 两个月没有演示月份，个税引擎按月份静默跳过、不做连续性校验；已经有两个演示月份的库
+//! （使用者的演示库、测试版）不再回插更早的月份——已封账月份不可修改，回插会改变它的累计数。
 
 use hr_domain::civil::Date;
 use hr_domain::dates::{self, YearMonth};
 use hr_domain::model::EmployeeId;
-use hr_domain::model::codes;
 use hr_domain::money;
 use hr_domain::pay_model::codes::pay_item;
 use hr_domain::pay_model::{
@@ -32,12 +34,11 @@ use rust_decimal::Decimal;
 
 use crate::error::AppError;
 use crate::pay::adjustments::save_adjustment_in;
-use crate::pay::audit_in;
 use crate::pay::closing::close_period_in;
 use crate::pay::entries::{calculate_in, set_entries_in};
 use crate::pay::periods::{Actor, create_period_in, set_included_in};
 use crate::pay::rules::save_pay_rule_in;
-use crate::pay::standards::save_salary_standard_in;
+use crate::pay::standards::{from_early_retirement_in, save_salary_standard_in};
 use crate::pay::tax_check::{AgentTaxSource, apply_agent_tax_in, set_agent_tax_in};
 use crate::pay::tax_data::{save_tax_deduction_in, save_tax_openings_in};
 use crate::pay::view::{EntryChange, EntrySource};
@@ -334,9 +335,18 @@ pub(super) fn pay_demo_in(
     let last_month = this_month
         .previous()
         .ok_or_else(|| StorageError::Invalid("示例月份太早，上一个月放不下".to_string()))?;
+    // 最早的演示月份：已封账月的上三个月（2026-11 往回三个月是 2026-08）。它在社保 2026-09 换挡
+    // 之前，正好演示换挡前后基数上下限不同、同一人同一项目代扣不同（运行时从 `at` 推出，不写死月份）
+    let first_month = last_month
+        .previous()
+        .and_then(|month| month.previous())
+        .and_then(|month| month.previous())
+        .ok_or_else(|| StorageError::Invalid("示例月份太早，最早的演示月份放不下".to_string()))?;
     let mut outcome = PayDemoOutcome::default();
 
-    // 幂等（存储与服务分册 6.3 第 4 步 a、d）：两个演示月份都已存在 → 工资数据什么都不补
+    // 幂等（存储与服务分册 6.3 第 4 步 a、d）：编辑中和已封账的两个演示月份都已存在 → 工资数据什么都不补。
+    // 已经有两个月份的库（使用者的演示库、测试版）不能回插更早的月份——已封账月份不可修改，回插会改变
+    // 已封账月份的累计数；提前返回必须保留
     let existing = repo::pay::pay_periods(tx)?;
     let latest = existing.iter().map(|period| period.month).max();
     let this_built = existing.iter().any(|period| period.month == this_month);
@@ -344,12 +354,15 @@ pub(super) fn pay_demo_in(
     if this_built && last_built {
         return Ok(outcome);
     }
-    // 库里一个演示月份都没有、而且库里最晚的月份（含已作废）早于演示的已封账月份才建；否则跳过工资表
-    let build_months =
-        !this_built && !last_built && latest.is_none_or(|latest| latest < last_month);
+    // 库里一个演示月份都没有、而且库里最晚的月份（含已作废）早于最早的演示月份才建；否则跳过工资表
+    // （`create_period_in` 只许往最后一个月的后面建，所以要按最早 → 次早 → 编辑中的顺序建）
+    let build_months = !this_built
+        && !last_built
+        && !existing.iter().any(|period| period.month == first_month)
+        && latest.is_none_or(|latest| latest < first_month);
 
     // 发薪规则是"每月 15 日发上个月的工资"（交付分册 3.2）：已封账的那个月本月 15 日发、税款所属期本月；
-    // 编辑中的那个月下月 15 日发、税款所属期下月
+    // 最早的那个月是它下一个月的 15 日发、税款所属期发放日所在的月；编辑中的那个月下月 15 日发、税款所属期下月
     let last_pay_day = demo_day(this_month, 15);
     let last_tax_period = TaxPeriod::of(last_pay_day);
     let year_start = TaxPeriod::new(last_tax_period.tax_year(), 1)
@@ -359,6 +372,13 @@ pub(super) fn pay_demo_in(
         .ok_or_else(|| StorageError::Invalid("示例月份太晚，下一个月放不下".to_string()))?;
     let this_pay_day = demo_day(next_month, 15);
     let this_tax_period = TaxPeriod::of(this_pay_day);
+    let first_pay_day = demo_day(
+        first_month
+            .next()
+            .ok_or_else(|| StorageError::Invalid("示例月份太晚，下一个月放不下".to_string()))?,
+        15,
+    );
+    let first_tax_period = TaxPeriod::of(first_pay_day);
 
     let ctx = Context::load(tx).map_err(fold)?;
     let actor = Actor { at, operator: by };
@@ -369,7 +389,7 @@ pub(super) fn pay_demo_in(
     outcome
         .filled_parameters
         .extend(super::social::demo_rules_in(tx, &actor, this_month)?);
-    // c. 薪酬标准、扣除记录、期初累计数（跳过工资表时这几项也照补）
+    // c. 薪酬标准、扣除记录（跳过工资表时这几项也照补）
     demo_standards(tx, &actor, this_month)?;
     demo_deductions(
         tx,
@@ -379,15 +399,14 @@ pub(super) fn pay_demo_in(
         last_tax_period,
         this_tax_period,
     )?;
-    demo_openings(tx, &actor, last_month, last_tax_period)?;
     // c'. 参保信息和缴费基数（S10）：示例员工每人六个险种各一段；跳过工资表时也照补——
     //     这是示例员工的档案数据，跟启用不启用自动计算无关
     super::social::demo_members_in(tx, &actor, this_month)?;
 
-    // d. 两个月份
+    // d. 三个月份
     if !build_months {
         outcome.skipped = Some(format!(
-            "库里已经有 {} 的工资表，演示用的两个月没有补",
+            "库里已经有 {} 的工资表，演示用的月份没有补",
             latest
                 .map(|month| month.display())
                 .unwrap_or_else(|| this_month.display())
@@ -406,6 +425,24 @@ pub(super) fn pay_demo_in(
     super::social::enable_auto_in(tx, &ctx, &actor)?;
     outcome.social_enabled = true;
 
+    // 期初累计数给最早的演示月（税款所属期的上一期，截至 2026-08、n=8）——只在新建月份的路径上写；
+    // 跳过和提前返回的路径不碰它（三个月份都按 2026-08 的口径起算，缺的月份引擎静默跳过）
+    demo_openings(tx, &actor, first_month, first_tax_period)?;
+
+    // 最早的演示月（2026-08）：也是封账流程，欠款在这一个月就开始记账；返回的编号没有用（补发挂在
+    // 2026-11 上，不用改）
+    build_closed_month(
+        tx,
+        &ctx,
+        &actor,
+        first_month,
+        first_pay_day,
+        first_tax_period,
+        this_month,
+    )?;
+    outcome
+        .months
+        .push(format!("{}（已封账）", first_month.display()));
     let closed_id = build_closed_month(
         tx,
         &ctx,
@@ -453,7 +490,7 @@ fn build_closed_month(
     let changes = entry_changes(tx, &manual_rows(month, this_month))?;
     set_entries_in(tx, ctx, actor, &period, &changes, EntrySource::Single).map_err(fold)?;
 
-    // 一处不计发：魏二十五，原因"借调"（S10 起两个演示月都不计发：参保照缴，每月全额记欠款，
+    // 一处不计发：魏二十五，原因"借调"（S10 起各演示月都不计发：参保照缴，每月全额记欠款，
     // 余额逐月增长、没有一笔补扣——开发方案第三章第 6 条）
     let wei = employee_id_by_no(tx, "E2011031")?;
     set_included_in(tx, ctx, actor, &period, wei, false, (WEI_OFF_REASON, "")).map_err(fold)?;
@@ -745,7 +782,8 @@ fn demo_standards(
             voided: false,
         };
         match after {
-            // 内退：固定月金额，来源 early_retirement（交付分册 3.4）；WP33 还没有实施，示例数据直接写。
+            // 内退：固定月金额，来源 early_retirement（交付分册 3.4）。WP33 实施后走和服务层一模一样的
+            // 路径——办内退时用税前数生成（from_early_retirement_in），日志、备注都和服务层一样。
             // 姜二十七另有一段从编辑中的月份起上调到 4,600.00（S10）：她上月（已封账）的生活费不够扣
             // 社保记了欠款，这个月标准调高之后实发为正——计算自动补扣上月的欠款，还剩一部分没还完
             //（开发方案第三章第 5 条：编辑中的月份能看到自动补扣和未还余额）
@@ -754,26 +792,7 @@ fn demo_standards(
                 let amount = early_retirement_before_tax(seed.name).ok_or_else(|| {
                     StorageError::Invalid(format!("示例员工 {} 没有内退生活费", seed.name))
                 })?;
-                let mut standard = SalaryStandard {
-                    source: StandardSource::EarlyRetirement,
-                    note: String::from("办内退时由内退信息表的税前数生成"),
-                    ..standard_for(PayMethod::Monthly, YearMonth::of(since), amount)
-                };
-                repo::pay::insert_salary_standard(tx, &mut standard, actor.at, actor.operator)?;
-                audit_in(
-                    tx,
-                    actor.at,
-                    actor.operator,
-                    codes::audit::REGISTER,
-                    codes::entity::SALARY_STANDARD,
-                    &standard.id.to_string(),
-                    format!(
-                        "办内退时生成 {}（{employee_no}）的薪酬标准：自 {} 起按固定月金额",
-                        seed.name,
-                        standard.effective_from.display()
-                    ),
-                )
-                .map_err(fold)?;
+                from_early_retirement_in(tx, actor, employee_id, since, amount).map_err(fold)?;
                 if seed.no == "E2002018" {
                     let mut raised = standard_for(PayMethod::Monthly, this_month.0, 460_000);
                     save_salary_standard_in(tx, actor, &mut raised).map_err(fold)?;
@@ -915,25 +934,27 @@ fn demo_deductions(
     Ok(())
 }
 
-/// 这个纳税年度的期初累计数（交付分册 3.5）：给已封账那个月的税款所属期的上一期；
-/// 已封账那个月的税款所属期正好是 1 月时不写（累计全零，不用录）。
-/// 每个人的数按"每月金额不变"推出来：月应发按已封账那个月生效的那段薪酬标准，
+/// 这个纳税年度的期初累计数（交付分册 3.5）：给最早的演示月的税款所属期的上一期
+/// （`at` 固定时是截至 2026-08、n=8）；最早的演示月的税款所属期正好是 1 月时不写（累计全零，不用录）。
+/// 每个人的数按"每月金额不变"推出来：月应发按最早的演示月生效的那段薪酬标准
+/// （赵六那会儿还是调薪前的旧年薪、戚二十八那会儿还在岗按年薪制——三个月份里生效标准不同的人，
+/// 期初就按最早那个月的段推，之后月份的累计由引擎用快照接着算），
 /// 三险一金按代扣档（其他单位代缴的两项不算）、扣除按扣除记录里这一期应扣的月合计，
 /// 已预扣税额按累计预扣法对累计数算出（负数按 0）。幂等：那一年一行都没有才写。
 fn demo_openings(
     tx: &Transaction<'_>,
     actor: &Actor<'_>,
-    last_month: PayMonth,
-    last_tax_period: TaxPeriod,
+    first_month: PayMonth,
+    first_tax_period: TaxPeriod,
 ) -> Result<(), StorageError> {
     // 1 月是纳税年度第一期：没有"上一期"，不写
-    if last_tax_period.is_first_of_year() {
+    if first_tax_period.is_first_of_year() {
         return Ok(());
     }
-    let as_of = last_tax_period
+    let as_of = first_tax_period
         .previous()
         .ok_or_else(|| StorageError::Invalid("示例月份太早，期初累计数放不下".to_string()))?;
-    let tax_year = last_tax_period.tax_year();
+    let tax_year = first_tax_period.tax_year();
     // 幂等：那一年一行都没有才写
     if !repo::pay::tax_openings(tx, tax_year)?.is_empty() {
         return Ok(());
@@ -948,7 +969,7 @@ fn demo_openings(
             .ok_or_else(|| StorageError::Invalid(format!("参数「{key}」是空的")))
     };
     let rule_ratio = |key: &'static str| -> Result<Decimal, StorageError> {
-        let rule = pay_rule::effective(&rules, key, last_month.0).ok_or_else(|| {
+        let rule = pay_rule::effective(&rules, key, first_month.0).ok_or_else(|| {
             StorageError::Invalid(format!("推期初累计数要用参数「{key}」，库里还没有"))
         })?;
         pay_rule::parse_ratio(rule.value_text.trim()).map_err(|error| {
@@ -982,16 +1003,16 @@ fn demo_openings(
             | Some(SeedAfter::JoinsThisMonth) => continue,
             _ => {}
         }
-        let (employee_no, _) = seed_identity(seed, after, last_month);
+        let (employee_no, _) = seed_identity(seed, after, first_month);
         let employee_id = employee_id_by_no(tx, &employee_no)?;
-        // 月应发：已封账那个月生效的那段标准（交付分册 3.5 的推法）
+        // 月应发：最早的演示月生效的那段标准（交付分册 3.5 的推法）
         let segments = repo::pay::salary_standards(tx, Some(employee_id), false)?;
         payroll::check_segments(&segments).map_err(|error| StorageError::Invalid(error.message))?;
         let gross = segments
             .iter()
             .find(|segment| {
-                segment.effective_from <= last_month.0
-                    && segment.effective_to.is_none_or(|end| last_month.0 <= end)
+                segment.effective_from <= first_month.0
+                    && segment.effective_to.is_none_or(|end| first_month.0 <= end)
             })
             .map(|segment| match segment.method {
                 PayMethod::Annual => {
@@ -1005,7 +1026,7 @@ fn demo_openings(
             .map_err(|error: hr_domain::DomainError| StorageError::Invalid(error.message))?
             .ok_or_else(|| {
                 StorageError::Invalid(format!(
-                    "示例员工 {}（{employee_no}）推不出已封账月份生效的薪酬标准",
+                    "示例员工 {}（{employee_no}）推不出最早演示月份生效的薪酬标准",
                     seed.name
                 ))
             })?;

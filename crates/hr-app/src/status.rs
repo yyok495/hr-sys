@@ -17,6 +17,7 @@ use hr_domain::model::{
     ChangeFields, ChangeRef, DepartmentId, Departure, EarlyRetirement, EmployeeId,
     EmploymentChange, JobGradeId, PositionId, RecordId,
 };
+use hr_domain::pay_model::{PayMonth, StandardSource};
 use hr_domain::status_flow;
 use hr_storage::repo;
 
@@ -225,6 +226,14 @@ impl HrService {
                 allowance_before_tax_cents,
                 allowance_after_tax_cents,
             } => {
+                // WP33：税前生活费必填——办内退要用它生成一条"固定月金额"的薪酬标准，之后的生活费
+                // 由薪酬标准维护；税后只是"办内退时的标准"，可以不填。两个都仍查不为负
+                if allowance_before_tax_cents.is_none() {
+                    issues.error(
+                        "allowance_before_tax_cents",
+                        "办内退要填税前生活费，系统按它生成薪酬标准",
+                    );
+                }
                 for cents in [allowance_before_tax_cents, allowance_after_tax_cents]
                     .into_iter()
                     .flatten()
@@ -372,6 +381,8 @@ impl HrService {
                 };
                 write_departure(tx, &mut departure, &now, &self.operator)?;
             }
+            // 生成成功时拼进这次变动的日志摘要（"；已生成自 YYYY-MM 起的薪酬标准"）
+            let mut generated = String::new();
             if let StatusExtra::EarlyRetire {
                 allowance_before_tax_cents,
                 allowance_after_tax_cents,
@@ -386,6 +397,26 @@ impl HrService {
                     voided: false,
                 };
                 write_early_retirement(tx, &mut early, &now, &self.operator)?;
+                // WP33：税前数生成一条"固定月金额"的薪酬标准（生活费从此由薪酬标准维护）。
+                // 和写内退记录在同一个事务里，生成失败（例如重叠）整个变动撤销。
+                // 校验保证税前数必填；这里仍按"有值才生成"写，防御别的调用方
+                if let Some(cents) = allowance_before_tax_cents {
+                    let actor = crate::pay::periods::Actor {
+                        at: &now,
+                        operator: &self.operator,
+                    };
+                    crate::pay::standards::from_early_retirement_in(
+                        tx,
+                        &actor,
+                        id,
+                        effective_date,
+                        cents,
+                    )?;
+                    generated = format!(
+                        "；已生成自 {} 起的薪酬标准",
+                        PayMonth::of(effective_date).display()
+                    );
+                }
             }
             self.audit(
                 tx,
@@ -393,7 +424,7 @@ impl HrService {
                 ENTITY_EMPLOYEE,
                 &id.0.to_string(),
                 format!(
-                    "{}：{}（{}），生效 {}",
+                    "{}：{}（{}），生效 {}{generated}",
                     ctx.names.dict(codes::dict::CHANGE_TYPE, &kind),
                     crate::service::describe_change(&before, &after),
                     employee.input.name,
@@ -565,6 +596,8 @@ impl HrService {
                 .into_iter()
                 .filter(|date| *date <= change.effective_date)
                 .max();
+            // 撤销内退时对随它生成的薪酬标准的处理结果，追加进撤销日志（undo_generated_standard）
+            let mut standard_note = String::new();
             match change.change_type.as_str() {
                 codes::change_type::LEAVE | codes::change_type::RETIRE => {
                     if let Some(departure) =
@@ -581,6 +614,18 @@ impl HrService {
                     )? {
                         repo::records::void_early_retirement(tx, early.id, &now, &self.operator)?;
                     }
+                    // WP33：办内退时生成的那段"固定月金额"的薪酬标准一并作废；
+                    // 没能跟着恢复的前一段，提醒去薪酬标准里检查
+                    let actor = crate::pay::periods::Actor {
+                        at: &now,
+                        operator: &self.operator,
+                    };
+                    standard_note = undo_generated_standard(
+                        tx,
+                        &actor,
+                        change.employee_id,
+                        change.effective_date,
+                    )?;
                 }
                 _ => {}
             }
@@ -592,7 +637,7 @@ impl HrService {
                 ENTITY_CHANGE,
                 &change_id.0.to_string(),
                 format!(
-                    "撤销 {}（{}）在 {} 的变动「{}」，恢复为变动前（{}）；原因：{reason}",
+                    "撤销 {}（{}）在 {} 的变动「{}」，恢复为变动前（{}）；原因：{reason}{standard_note}",
                     employee.input.name,
                     employee.input.employee_no,
                     dates::format_day(change.effective_date),
@@ -606,6 +651,45 @@ impl HrService {
             Ok(undone)
         })
     }
+}
+
+/// 撤销内退变动时，作废随这次内退生成的薪酬标准（WP33）：`source = early_retirement`、
+/// 生效月份等于这次内退生效月份的那一段，作废原因固定写"撤销内退变动"（走薪酬标准作废用例，
+/// 它自己的日志和"前一段恢复"的判断都在那里）。这次内退登记于升级之前、或生成的那段已经被人
+/// 作废时，没有要作废的标准，什么都不动。
+///
+/// 返回要追加进撤销日志摘要的一句提醒：前一段被这次内退截止到了它生效月份的上一个月、但这次内退
+/// 生成的**不是**最晚一段（作废用例只在最晚一段时恢复前一段）时，是
+/// "原薪酬标准仍截止在 ×× 月，请到薪酬标准里检查"；其余情况是空串。
+fn undo_generated_standard(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &crate::pay::periods::Actor<'_>,
+    employee_id: EmployeeId,
+    effective_date: Date,
+) -> Result<String, AppError> {
+    let generation_month = PayMonth::of(effective_date);
+    // 没作废的各段，按生效月份排列
+    let standards = repo::pay::salary_standards(tx, Some(employee_id), false)?;
+    let Some(index) = standards.iter().position(|standard| {
+        standard.source == StandardSource::EarlyRetirement
+            && standard.effective_from == generation_month.0
+    }) else {
+        return Ok(String::new());
+    };
+    // 前一段正好截止在内退生效月份的上一个月，说明那次衔接是这次内退留下的
+    let month_before = generation_month.0.previous();
+    let was_cut = index > 0
+        && month_before.is_some_and(|month| standards[index - 1].effective_to == Some(month));
+    let is_latest = index + 1 == standards.len();
+    crate::pay::standards::void_salary_standard_in(tx, actor, standards[index].id, "撤销内退变动")?;
+    if was_cut && !is_latest {
+        // 后面还有别的段，作废用例不会把前一段恢复成一直有效——截止是事实，提醒去检查
+        return Ok(format!(
+            "；原薪酬标准仍截止在 {}，请到薪酬标准里检查",
+            month_before.map_or_else(String::new, |month| month.display())
+        ));
+    }
+    Ok(String::new())
 }
 
 /// 现行一段的内退记录里日期最新的那条；`since` 是这一段的开始日期。

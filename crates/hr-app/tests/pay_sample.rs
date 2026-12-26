@@ -388,15 +388,19 @@ fn arrears_of<'a>(rows: &'a [ArrearsRow], name: &str) -> &'a ArrearsRow {
 fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
     let (service, dir) = open_sample("payroll");
 
-    // 两个演示月份跟着 with_sample 的固定时间戳走：2026-11 已封账、2026-12 编辑中
+    // 三个月份跟着 with_sample 的固定时间戳走：2026-08 和 2026-11 已封账、2026-12 编辑中；
+    // 2026-08 在社保 2026-09 换挡之前（发放日 2026-09-15、税款所属期 2026-09）
     let periods = service.pay_periods().expect("工资月份");
-    assert_eq!(periods.len(), 2, "{:?}", periods);
+    assert_eq!(periods.len(), 3, "{:?}", periods);
     let editing = &periods[0];
     let closed = &periods[1];
+    let first = &periods[2];
     assert_eq!(editing.month, PayMonth::parse("2026-12").expect("月份"));
     assert_eq!(closed.month, PayMonth::parse("2026-11").expect("月份"));
+    assert_eq!(first.month, PayMonth::parse("2026-08").expect("月份"));
     assert_eq!(editing.status, PeriodStatus::Open);
     assert_eq!(closed.status, PeriodStatus::Closed);
+    assert_eq!(first.status, PeriodStatus::Closed);
     assert_eq!(
         closed.tax_period,
         TaxPeriod::parse("2026-12").expect("税期")
@@ -405,8 +409,10 @@ fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
         editing.tax_period,
         TaxPeriod::parse("2027-01").expect("税期")
     );
+    assert_eq!(first.tax_period, TaxPeriod::parse("2026-09").expect("税期"));
     assert_eq!(closed.planned_pay_date, day("2026-12-15"));
     assert_eq!(editing.planned_pay_date, day("2027-01-15"));
+    assert_eq!(first.planned_pay_date, day("2026-09-15"));
     // 时间是传入的 `at`，不是"现在"
     assert_eq!(closed.closed_at, AT);
     assert_eq!(closed.closed_by, "示例用户");
@@ -455,6 +461,29 @@ fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
     assert_eq!(amount(zhang, pay_item::GROSS_PAY), cents("23,200.00"));
     assert_social_cells(zhang, rounding_of, base_by_grade("R11"), &[], &[]);
     assert_chain(zhang, 0);
+
+    // ---- 已封账的 2026-08：名单同 2026-11（33 人，邹三十还没入职）；它是这个月份存在的意义——
+    // ---- 社保 2026-09 换挡之前的月份，换挡前后截断基数不同、同一人同一项目的代扣不同
+    let first_view = service.payroll(first.month).expect("最早月份的工资表");
+    assert_eq!(first_view.lines.len(), 33);
+    assert!(
+        !line_of(&first_view, "魏二十五").included,
+        "魏二十五在 2026-08 同样借调不计发"
+    );
+    // 张三丰：基数 40,000.00 高过两个年度的社保上限，但上限不同——
+    // 2026-08 还是换挡前的 2025 年度上限 21,789.00，代扣养老 = 21,789.00 × 8% = 1,743.12；
+    // 2026-11 已经换挡到 2026 年度上限 22,017.00，同一项 = 22,017.00 × 8% = 1,761.36
+    let zhang_first = line_of(&first_view, "张三丰");
+    assert_eq!(
+        amount(zhang_first, pay_item::SOCIAL_PENSION),
+        cents("1,743.12"),
+        "换挡前按 21,789.00 截断"
+    );
+    assert_eq!(
+        amount(zhang, pay_item::SOCIAL_PENSION),
+        cents("1,761.36"),
+        "换挡后按 22,017.00 截断——同一人同一项目，两个月的代扣不同"
+    );
 
     // 钱七（R5）：基数 15,000.00 在上下限之间，不截断
     let qian = line_of(&closed_view, "钱七");
@@ -737,20 +766,31 @@ fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
     );
 
     // ---- 欠款台账：三类人的余额（应扣合计与补扣都能从基数和比例推出来）----
+    // 内退档（基数 22,017.00）的个人部分合计：2026-08 社保上限还是换挡前的 21,789.00 →
+    // 1,743.12(K) + 65.37(M，四舍五入到分) + 435.78(O) + 1.00(大病) = 2,245.27；
+    // 公积金的换挡只是上限 32,470.00 → 32,543.00 的变化，基数 22,017.00 低于两个上限、两个月都不截断，
+    // P = 22,017.00 × 8% = 1,761.36 → 到元 = 1,761.00；合计 2026-08 是 4,006.27、
+    // 2026-11 起社保上限换到 22,017.00 → 1,761.36 + 66.05 + 440.34 + 1.00 + 1,761.00 = 4,029.75
     let arrears = service.arrears_list().expect("欠款清单");
-    // 内退的陶二十六：两个月各记一笔（实发不够扣的差额），没有补扣
+    // 内退的陶二十六：三个月各记一笔（实发不够扣的差额），没有补扣。
+    // 2026-08：3,800.00 − 4,006.27 = −206.27（换挡前的社保上限）；2026-11、2026-12：3,800.00 − 4,029.75 = −229.75
     let tao_row = arrears_of(&arrears, "陶二十六");
-    assert_eq!(tao_row.balance_cents, 2 * cents("229.75"));
+    assert_eq!(tao_row.balance_cents, cents("206.27") + 2 * cents("229.75"));
     assert_eq!(
         tao_row.earliest_month,
-        Some(PayMonth::parse("2026-11").expect("月份")),
-        "最早一笔未还的欠款在已封账的那个月"
+        Some(PayMonth::parse("2026-08").expect("月份")),
+        "最早一笔未还的欠款在最早的演示月份"
     );
-    assert_eq!(tao_row.entries.len(), 2, "两个月各一笔，都是计算自动记的");
-    // 内退的姜二十七：上月欠 825.75，这个月补扣 567.25，还剩 262.50 没还完
+    assert_eq!(tao_row.entries.len(), 3, "三个月各一笔，都是计算自动记的");
+    // 内退的姜二十七：2026-08 欠 3,200.00 − 4,006.27 = 806.27、2026-11 欠 3,200.00 − 4,029.75 = 829.75，
+    // 编辑中的月份生活费上调到 4,600.00，计算自动补扣 567.25（补扣前实发：4,600.00 − 4,029.75 − 工会 3.00），
+    // 还剩 806.27 + 829.75 − 567.25 = 1,068.77 没还完
     let jiang_row = arrears_of(&arrears, "姜二十七");
-    assert_eq!(jiang_row.balance_cents, cents("829.75") - cents("567.25"));
-    assert_eq!(jiang_row.entries.len(), 2);
+    assert_eq!(
+        jiang_row.balance_cents,
+        cents("806.27") + cents("829.75") - cents("567.25")
+    );
+    assert_eq!(jiang_row.entries.len(), 3);
     let jiang_back_deducts = adjustments_of(&service, editing.month, "姜二十七");
     let back_deduct = jiang_back_deducts
         .iter()
@@ -759,15 +799,17 @@ fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
     assert!(back_deduct.auto, "补扣是系统生成的（清单里标「系统生成」）");
     assert_eq!(back_deduct.record.amount_cents, -cents("567.25"));
     assert!(
-        back_deduct.record.reason.contains("2026-11"),
-        "补扣的原因带「自 YYYY-MM 起」：{}",
+        back_deduct.record.reason.contains("2026-08"),
+        "补扣的原因带「自 YYYY-MM 起」，从最早一笔未还的欠款算起：{}",
         back_deduct.record.reason
     );
-    // 借调的魏二十五：不计发但参保照缴，每月全额记欠款、逐月增长，没有一笔补扣
+    // 借调的魏二十五：不计发但参保照缴，每月全额记欠款、逐月增长，没有一笔补扣。
+    // 她的基数 15,000.00 在换挡前后的上下限之内（4,357.00～21,789.00 / 4,403.00～22,017.00），
+    // 三个月的个人部分合计都是 2,746.00
     let wei_row = arrears_of(&arrears, "魏二十五");
     let wei_monthly = cents("2,746.00");
-    assert_eq!(wei_row.balance_cents, 2 * wei_monthly);
-    assert_eq!(wei_row.entries.len(), 2, "两个月各一笔全额");
+    assert_eq!(wei_row.balance_cents, 3 * wei_monthly);
+    assert_eq!(wei_row.entries.len(), 3, "三个月各一笔全额");
     let wei_adjustments = adjustments_of(&service, editing.month, "魏二十五");
     assert!(
         wei_adjustments
@@ -833,7 +875,13 @@ fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
         .expect_err("已封账月份不能再封");
     assert!(again.to_string().contains("封账"), "{again}");
 
-    // 个税资料的几处演示（交付分册 3.5）：期初累计数还是启用自动计算之前口径的历史数据
+    // 个税资料的几处演示（交付分册 3.5）：期初累计数还是启用自动计算之前口径的历史数据，
+    // 给最早的演示月（2026-08）的税款所属期的上一期——截至 2026-08、n=8。
+    // 张三丰（截至 2026-08 的口径，月应发按 2026-08 生效的那段标准，和 2026-11 一样是 23,200.00）：
+    // 累计收入 = 8 × 23,200.00 = 185,600.00；三险一金 = 8 × 3,931.00 = 31,448.00；
+    // 专项扣除（子女教育 2,000.00 + 赡养老人 3,000.00）= 8 × 5,000.00 = 40,000.00；
+    // 累计应纳税所得额 = 185,600.00 − 8×5,000.00 − 31,448.00 − 40,000.00 = 74,152.00，
+    // 落在预扣率第二档（36,000～144,000：10%、速算扣除 2,520.00）→ 74,152.00×10% − 2,520.00 = 4,895.20
     let openings = service.tax_openings(2026).expect("期初累计数");
     let zhang_opening = openings
         .iter()
@@ -841,19 +889,19 @@ fn the_sample_library_calculates_both_months_and_replays_the_closed_one() {
         .expect("张三丰的期初累计数");
     assert_eq!(
         zhang_opening.as_of_month,
-        TaxPeriod::parse("2026-11").expect("税期")
+        TaxPeriod::parse("2026-08").expect("税期")
     );
-    assert_eq!(zhang_opening.cumulative_income_cents, cents("255,200.00"));
+    assert_eq!(zhang_opening.cumulative_income_cents, cents("185,600.00"));
     assert_eq!(
         zhang_opening.cumulative_special_deduction_cents,
-        cents("43,241.00")
+        cents("31,448.00")
     );
     assert_eq!(
         zhang_opening.cumulative_extra_deduction_cents,
-        cents("55,000.00")
+        cents("40,000.00")
     );
-    assert_eq!(zhang_opening.cumulative_tax_cents, cents("7,675.90"));
-    assert_eq!(zhang_opening.months_employed, 11);
+    assert_eq!(zhang_opening.cumulative_tax_cents, cents("4,895.20"));
+    assert_eq!(zhang_opening.months_employed, 8);
     let zou_openings = openings
         .iter()
         .filter(|row| row.employee_id == employee_id(&service, "邹三十"))
@@ -1215,7 +1263,7 @@ fn a_library_that_already_has_a_later_period_skips_the_demo_payroll() {
             .any(|view| view.key == "pay.pay_day" && view.current.is_some()),
         "发薪日照填"
     );
-    // 期初累计数也写了（那个库的"已封账月份的税款所属期"按 top_up 当天推）
+    // 期初累计数只在新建月份的路径上写，跳过工资表时不写（要回插演示月份得先清掉已有的工资月份）
     // 不作具体断言：日期随运行日变化，这里只确认没有因为跳过工资表而整步失败
     let _ = service.tax_openings(2026);
 }
@@ -1259,12 +1307,12 @@ fn topping_up_an_existing_library_keeps_its_payroll_untouched() {
         back_pay.record.tax_method,
         hr_domain::pay_model::TaxMethod::None
     );
-    // 补发挂在已封账的那个月上（pay_period_ids 新的在前：第 1 项是编辑中的月份）
+    // 补发挂在已封账的那个月上（pay_period_ids 新的在前：第 1 项是编辑中的月份、第 2 项是 2026-11）
     let ids = service.pay_period_ids().expect("月份和编号");
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), 3, "三个月份：2026-12、2026-11、2026-08");
     assert_eq!(
         back_pay.record.origin_period_id,
         Some(ids[1].1),
-        "补发挂在已封账的那个月上"
+        "补发挂在已封账的那个月（2026-11）上"
     );
 }

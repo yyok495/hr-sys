@@ -254,6 +254,10 @@ pub(crate) fn detail_of(employee: &Employee, records: &Records, ctx: &Context) -
                 allowance_before_tax_cents: record.allowance_before_tax_cents,
                 allowance_after_tax_cents: record.allowance_after_tax_cents,
             }),
+        // "现行生活费"和"最近一期实发"要查薪酬标准和已封账工资表，employee_detail 拿到这份之后
+        // 再补（办了内退的人才有值）；这里先置空
+        early_current_cents: None,
+        early_last_net_cents: None,
         retirement: crate::retirement::view_of(input, ctx),
     }
 }
@@ -312,7 +316,17 @@ impl HrService {
                 id,
                 status_flow::is_departure(&employee.input.employment_status),
             )?;
-            Ok(Some(detail_of(&employee, &records, &ctx)))
+            let mut detail = detail_of(&employee, &records, &ctx);
+            // WP33：办了内退的人，详情"内退"一栏多两行"现行生活费（薪酬标准）"和"最近一期实发"，
+            // 都算到今天的工资月份；数据来自薪酬标准和已封账工资表的快照
+            if records.early_retirement.is_some() {
+                let month = hr_domain::pay_model::PayMonth::of(ctx.today);
+                detail.early_current_cents =
+                    crate::pay::standards::standard_amount_on(storage, id, month)?;
+                detail.early_last_net_cents =
+                    crate::pay::closing::latest_closed_net_in(storage, id, month)?;
+            }
+            Ok(Some(detail))
         })
     }
 

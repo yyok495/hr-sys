@@ -1023,6 +1023,36 @@ pub(crate) fn correct_pay_date_in(
     })
 }
 
+/// 不晚于 `upto` 的最近一期已封账工资表里，这个人**计发**时的实发（WP33：内退名册的"税后金额"、
+/// 员工详情的"最近一期实发"都从这里取）；没有这样的月份就是 `None`。
+///
+/// 读的是那个月快照的 `result_json`（已封账月份以快照为准），不看 `pay_entry`。从最晚的月份往回找：
+/// 那个月有快照、这一行是计发的、实发算出来了，就是它；这个月没他的行、不计发或算不出来，再往前找——
+/// 要的是"最近一次真正发到手的那个数"。
+pub(crate) fn latest_closed_net_in(
+    conn: &Connection,
+    employee: EmployeeId,
+    upto: PayMonth,
+) -> Result<Option<i64>, AppError> {
+    // pay_periods 按月份从新到旧排好，从前往后找就是"不晚于 upto 的最近一期"
+    for period in repo::pay::pay_periods(conn)? {
+        if period.status != PeriodStatus::Closed || period.month > upto {
+            continue;
+        }
+        let Some(snapshot) = repo::pay::pay_snapshot(conn, period.id, employee)? else {
+            continue;
+        };
+        let line =
+            hr_domain::snapshot::decode_result(&snapshot.result_json).map_err(AppError::Domain)?;
+        if line.included
+            && let Some(net_cents) = line.net_cents
+        {
+            return Ok(Some(net_cents));
+        }
+    }
+    Ok(None)
+}
+
 /// [`HrService::replay_period`] 的只读部分：对着库里存的快照复算、比对。在调用方的连接上做。
 fn replay_in(conn: &Connection, month: PayMonth) -> Result<ReplayReport, AppError> {
     let period = period_by_month(conn, month)?;

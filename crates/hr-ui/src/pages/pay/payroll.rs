@@ -1366,8 +1366,8 @@ impl PayrollPage {
         .detach();
     }
 
-    /// 工资条写完了：提示几个人；这个月用到了自己加的工资项目时换成提醒——它们不在工资条上（版式只定了预置项目
-    /// 排在哪一栏，`hr_app::pay::slips` 的说明）。
+    /// 工资条写完了：提示几个人。自己加的工资项目按属性排进对应的栏（`hr_app::pay::slips`），都会出现在
+    /// 工资条上，不再有"不在工资条上"的提醒。
     fn payslips_done(
         &mut self,
         result: Result<PaySlipExport, AppError>,
@@ -1381,16 +1381,11 @@ impl PayrollPage {
                 let month = self
                     .displayed
                     .map_or_else(|| "这个月".to_string(), month_title);
-                let mut text = format!("已导出 {month}工资条：{} 人", exported.people);
-                if exported.unlisted.is_empty() {
-                    support::success(text, window, cx);
-                } else {
-                    text.push_str(&format!(
-                        "。本月用到了自己加的工资项目「{}」，它们不在工资条上",
-                        exported.unlisted.join("」「")
-                    ));
-                    support::warn(text, window, cx);
-                }
+                support::success(
+                    format!("已导出 {month}工资条：{} 人", exported.people),
+                    window,
+                    cx,
+                );
                 self.slips_exported = Some(exported);
             }
             Err(error) => support::failure(format!("导出没有完成：{error}"), window, cx),

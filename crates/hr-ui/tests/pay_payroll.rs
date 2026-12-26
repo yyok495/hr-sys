@@ -2878,7 +2878,7 @@ fn exporting_lists_what_is_exported_then_writes_the_file(cx: &mut TestAppContext
 }
 
 /// 工资条（WP38）：编辑中的月份有"工资条…"，点了直接问保存位置（没有要选的地方，不开对话框），后台写文件、
-/// 提示几个人、记一条不带金额的日志；用到了自己加的工资项目时，结果里列出来（提示它们不在工资条上）。
+/// 提示几个人、记一条不带金额的日志；自己加的工资项目有人填了数也照样导出（它按属性排进对应的栏）。
 #[gpui_kit::test]
 fn exporting_payslips_writes_the_file_and_logs_how_many_people(cx: &mut TestAppContext) {
     let (window, service, shell, page) = open_payroll(cx);
@@ -2929,11 +2929,8 @@ fn exporting_payslips_writes_the_file_and_logs_how_many_people(cx: &mut TestAppC
     assert!(target.is_file(), "工资条要写出来：{}", target.display());
     assert_eq!(
         state(&page, cx, |page, _| page.slips_exported().cloned()),
-        Some(PaySlipExport {
-            people: included,
-            unlisted: Vec::new(),
-        }),
-        "返回的人数 = 计发的人数；示例里没有自己加的项目"
+        Some(PaySlipExport { people: included }),
+        "返回的人数 = 计发的人数"
     );
     let audits = pay_audit(&service);
     assert!(
@@ -2949,7 +2946,8 @@ fn exporting_payslips_writes_the_file_and_logs_how_many_people(cx: &mut TestAppC
             .collect::<Vec<_>>()
     );
 
-    // 自己加的工资项目有人填了数：结果里列出来（工资条上没有它）
+    // 自己加的工资项目有人填了数：照样导出（它按属性排进对应的栏，落在哪一栏由服务层的
+    // 集成测试 `crates/hr-app/tests/pay_slips.rs` 逐格核对；界面这边不读 Excel）
     let mut item = PayItem {
         id: PayItemId(0),
         code: String::new(),
@@ -2998,8 +2996,7 @@ fn exporting_payslips_writes_the_file_and_logs_how_many_people(cx: &mut TestAppC
     settle(window, &page, cx);
     assert!(again.is_file());
     let exported = state(&page, cx, |page, _| page.slips_exported().cloned()).expect("导出了");
-    assert_eq!(exported.people, included);
-    assert_eq!(exported.unlisted, vec![item.name.clone()]);
+    assert_eq!(exported.people, included, "自己加的项目不改变计发的人数");
 }
 
 // ---------------------------------------------------------------------------

@@ -26,12 +26,13 @@ use std::collections::HashMap;
 
 use hr_domain::DomainError;
 use hr_domain::Issues;
+use hr_domain::civil::Date;
 use hr_domain::clock;
 use hr_domain::dates::YearMonth;
 use hr_domain::model::codes;
 use hr_domain::model::{Employee, EmployeeId};
 use hr_domain::pay_model::{
-    PayMonth, PeriodStatus, SalaryStandard, SalaryStandardId, StandardSource,
+    PayMethod, PayMonth, PeriodStatus, SalaryStandard, SalaryStandardId, StandardSource,
 };
 use hr_domain::payroll;
 use hr_storage::repo;
@@ -176,6 +177,147 @@ pub(crate) fn link_previous_in(
     latest.effective_to = Some(cut_to);
     repo::pay::update_salary_standard(tx, latest, at, operator)?;
     Ok(Some(before))
+}
+
+// ---------- 办内退时生成（WP33） ----------
+
+/// 用内退信息表的税前数生成一条"固定月金额"的薪酬标准（存储与服务分册 5.4，WP33）：
+/// 生效月份是内退开始日期所在的月、一直有效、来源 `early_retirement`，并把这个人生效月份最晚的
+/// 那一段截止到它的上一个月（和 [`save_salary_standard_in`] 的衔接是同一段代码 [`link_previous_in`]）。
+///
+/// 校验和登记薪酬标准的用例一样：这个人要存在且没作废、金额不为负、衔接之后和其余各段不重叠——
+/// 重叠时报 [`AppError::Domain`]（领域层的话原样带出来），调用方的事务整个撤销。
+/// 之后调生活费到「工资 › 薪酬标准」改这一段的金额；内退信息表上的两个金额只是"办内退时的标准"，不再参与计算。
+pub(crate) fn from_early_retirement_in(
+    tx: &Transaction<'_>,
+    actor: &Actor<'_>,
+    employee: EmployeeId,
+    start_date: Date,
+    amount_before_tax_cents: i64,
+) -> Result<SalaryStandardId, AppError> {
+    let Actor { at, operator } = *actor;
+    let mut standard = SalaryStandard {
+        id: SalaryStandardId(0),
+        employee_id: employee,
+        method: PayMethod::Monthly,
+        effective_from: YearMonth::of(start_date),
+        effective_to: None,
+        amount_cents: amount_before_tax_cents,
+        source: StandardSource::EarlyRetirement,
+        note: String::from("办内退时由内退信息表的税前数生成"),
+        voided: false,
+    };
+
+    // 这一段自己：金额不为负（一直有效、来源已定，查不出别的）
+    if let Err(error) = payroll::check_segments(std::slice::from_ref(&standard)) {
+        return Err(one_issue(single_segment_issue(&standard, error)));
+    }
+    // 这个人要存在且没作废（和登记薪酬标准的用例同一句）
+    let who = repo::employee::employee(tx, employee)?;
+    let Some(who) = who.filter(|who| !who.voided) else {
+        return Err(one_issue(DomainError::new(
+            FIELD_EMPLOYEE,
+            "请选择一名没有作废的员工",
+        )));
+    };
+    let label = label_of(&who.input.employee_no, &who.input.name);
+
+    // 接在后面：这个人最晚的一段自动截止到内退生效月份的上一个月；之后查不重叠
+    let mut others = live_standards_of(tx, employee)?;
+    let cut = link_previous_in(tx, at, operator, &standard, &mut others)?;
+    let mut segments = others;
+    segments.push(standard.clone());
+    payroll::check_segments(&segments)?;
+
+    // 不重叠查过之后同一个月不会再有第二段，这里只是把"已经有一条一样的"翻译出来
+    repo::pay::insert_salary_standard(tx, &mut standard, at, operator).map_err(|error| {
+        if error.is_unique_violation() {
+            AppError::message(format!(
+                "{label}在 {} 已经有一段薪酬标准",
+                standard.effective_from.display()
+            ))
+        } else {
+            AppError::Storage(error)
+        }
+    })?;
+
+    // 日志（不写金额）；衔接上了，上一个月就一定算得出来（link_previous_in 已经查过）
+    let mut summary = format!("办内退时生成 {label}的薪酬标准：{}", describe(&standard));
+    if cut.is_some()
+        && let Some(cut_to) = standard.effective_from.previous()
+    {
+        summary.push_str(&format!("，原来的一段截止到 {}", cut_to.display()));
+    }
+    audit_in(
+        tx,
+        at,
+        operator,
+        codes::audit::REGISTER,
+        codes::entity::SALARY_STANDARD,
+        &standard.id.to_string(),
+        summary,
+    )?;
+    Ok(standard.id)
+}
+
+/// 截止 `month` 所在月生效的那一段薪酬标准的每月金额（WP33：内退名册的"税前金额"、员工详情的
+/// "现行生活费"都从这里取）。生效的那一段不是固定月金额（例如被手工改过发法）时是 `None`——
+/// "每月金额"对年薪制的那一段没有意义。
+pub(crate) fn standard_amount_on(
+    conn: &Connection,
+    employee: EmployeeId,
+    month: PayMonth,
+) -> Result<Option<i64>, AppError> {
+    let segments = live_standards_of(conn, employee)?;
+    Ok(effective_segment(&segments, month)?
+        .filter(|segment| segment.method == PayMethod::Monthly)
+        .map(|segment| segment.amount_cents))
+}
+
+/// 预查"给这个人再生成一段自 `from` 起、一直有效的薪酬标准"会不会重叠（导入内退名册的校验用，
+/// 写入之前就把这样的行拦下来）。重叠时返回给使用者看的错误文字（领域层 [`payroll::check_segments`]
+/// 的原话），不重叠时是 `None`。
+///
+/// 按 [`save_salary_standard_in`] 的同一套判断模拟：新的一段生效月份晚于最晚的一段 P、而 P 还没截止时，
+/// 生成会先把 P 截止到它的上一个月，截止之后不重叠就不算重叠——这里只在内存里模拟，库里不动。
+pub(crate) fn early_retirement_overlap(
+    conn: &Connection,
+    employee: EmployeeId,
+    from: YearMonth,
+) -> Result<Option<String>, AppError> {
+    let mut others = live_standards_of(conn, employee)?;
+    let candidate = SalaryStandard {
+        id: SalaryStandardId(0),
+        employee_id: employee,
+        method: PayMethod::Monthly,
+        effective_from: from,
+        effective_to: None,
+        amount_cents: 0,
+        source: StandardSource::EarlyRetirement,
+        note: String::new(),
+        voided: false,
+    };
+    // 与 link_previous_in 同一套条件：能接在后面就先把最晚的一段截止掉再查
+    if let Some(latest) = others.last_mut()
+        && candidate.effective_from > latest.effective_from
+        && latest
+            .effective_to
+            .is_none_or(|effective_to| effective_to >= candidate.effective_from)
+    {
+        match candidate.effective_from.previous() {
+            Some(cut_to) => latest.effective_to = Some(cut_to),
+            None => {
+                return Ok(Some(format!(
+                    "办内退要生成的薪酬标准自 {} 起，月份太早，前面那一段没有办法截止到它的上一个月",
+                    from.display()
+                )));
+            }
+        }
+    }
+    others.push(candidate);
+    Ok(payroll::check_segments(&others)
+        .err()
+        .map(|error| error.message))
 }
 
 // ---------- 追溯提示 ----------

@@ -33,7 +33,11 @@ struct RecordSpec {
     label: &'static str,
 }
 
-/// 新增或修改一条从表记录并记日志。`write` 负责真正的写入。
+/// 新增或修改一条从表记录并记日志。`write` 负责真正的写入；`after` 在写入成功之后、记日志之前
+/// 在同一个事务里做别的事（目前只有内退新增要接着生成薪酬标准，WP33），报错同样让整个事务撤销。
+// 八个参数是六种从表记录共用这一条写入路径的代价：记录本身、怎么写、写完还要做什么、怎么记日志，
+// 各是不同的一件东西；收成结构体只会把同样的名字再抄一遍。
+#[allow(clippy::too_many_arguments)]
 fn write_record<T>(
     service: &HrService,
     spec: RecordSpec,
@@ -41,6 +45,7 @@ fn write_record<T>(
     record: &mut T,
     id_of: impl Fn(&T) -> RecordId,
     write: impl FnOnce(&Transaction<'_>, &mut T, &str, &str) -> Result<(), StorageError>,
+    after: impl FnOnce(&Transaction<'_>) -> Result<(), AppError>,
     summary: impl FnOnce(&T) -> String,
 ) -> Result<(), AppError> {
     let RecordSpec { entity, label } = spec;
@@ -62,6 +67,7 @@ fn write_record<T>(
             err if err.is_foreign_key_violation() => AppError::message("这名员工不存在"),
             other => other.into(),
         })?;
+        after(tx)?;
         let id = id_of(record).0.to_string();
         service.audit(
             tx,
@@ -157,6 +163,7 @@ impl HrService {
                     repo::records::update_contract(tx, record, at, by)
                 }
             },
+            |_| Ok(()),
             |record| {
                 format!(
                     "{}第 {} 次签订的劳动合同（{} 起）",
@@ -226,6 +233,7 @@ impl HrService {
                     repo::records::update_education(tx, record, at, by)
                 }
             },
+            |_| Ok(()),
             |record| {
                 format!(
                     "{}教育背景：{} {}",
@@ -299,6 +307,7 @@ impl HrService {
                     repo::records::update_qualification(tx, record, at, by)
                 }
             },
+            |_| Ok(()),
             |record| {
                 format!(
                     "{}{}：{}",
@@ -359,6 +368,7 @@ impl HrService {
                     repo::records::update_assessment(tx, record, at, by)
                 }
             },
+            |_| Ok(()),
             |record| {
                 format!(
                     "{} {year} 年度考核：{}",
@@ -414,6 +424,7 @@ impl HrService {
                     repo::records::update_departure(tx, record, at, by)
                 }
             },
+            |_| Ok(()),
             |record| {
                 format!(
                     "{}离职记录：{} {}",
@@ -439,8 +450,17 @@ impl HrService {
     }
 
     /// 登记或修改内退信息（补录、更正用）。
+    ///
+    /// **新增**且税前生活费有值时，顺带用它生成一条"固定月金额"的薪酬标准（WP33）；
+    /// **修改**时不碰薪酬标准——内退信息表上的两个金额是"办内退时的标准"，之后调生活费
+    /// 到「工资 › 薪酬标准」改。
     pub fn save_early_retirement(&self, record: &mut EarlyRetirement) -> Result<(), AppError> {
         let creating = record.id.0 == 0;
+        let generate = creating.then_some((
+            record.employee_id,
+            record.start_date,
+            record.allowance_before_tax_cents,
+        ));
         write_record(
             self,
             RecordSpec {
@@ -456,6 +476,19 @@ impl HrService {
                 } else {
                     repo::records::update_early_retirement(tx, record, at, by)
                 }
+            },
+            |tx| {
+                // 新增且税前数有值才生成（导入的口径一致）；生成失败（重叠等）整个保存撤销
+                if let Some((employee, start_date, Some(cents))) = generate {
+                    let actor = crate::pay::periods::Actor {
+                        at: &hr_domain::clock::now_text(),
+                        operator: self.operator(),
+                    };
+                    crate::pay::standards::from_early_retirement_in(
+                        tx, &actor, employee, start_date, cents,
+                    )?;
+                }
+                Ok(())
             },
             |record| {
                 format!(

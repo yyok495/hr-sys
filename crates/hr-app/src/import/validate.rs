@@ -569,6 +569,42 @@ fn check_person(
     // 各从表
     let records = build_records(&mut checking, person);
 
+    // WP33：导入内退名册时，写入阶段会用税前数生成一段"固定月金额"的薪酬标准（import/write.rs）。
+    // 这里预查"生成之后会不会重叠"，重叠算这一行的错误，免得走到写入阶段才把整个导入挡下。
+    // 只查真正会生成的那几行：税前数有值、这一行会被写入（新增或更新），而且（更新已有档案时）
+    // 这个人还没有内退记录——库里已有内退记录的更新不写内退记录，也就不会生成
+    if person.kind == RosterKind::EarlyRetired
+        && action != RowAction::Skip
+        && records
+            .early_retirement
+            .as_ref()
+            .is_some_and(|record| record.allowance_before_tax_cents.is_some())
+        && (action == RowAction::Insert
+            || existing.as_ref().is_none_or(|found| {
+                repo::records::early_retirement(conn, found.id, false)
+                    .is_ok_and(|record| record.is_none())
+            }))
+    {
+        let start_date = records
+            .early_retirement
+            .as_ref()
+            .map_or(ctx.today, |record| record.start_date);
+        let month = hr_domain::dates::YearMonth::of(start_date);
+        // 新增的人还没有档案，库里查不到他的标准，必然不重叠；更新的人按他档案的编号查。
+        // 查库出错时不给这一行报错：真有重叠会在写入阶段被挡下，整个导入撤销
+        let overlap = match existing.as_ref() {
+            None => None,
+            Some(found) => crate::pay::standards::early_retirement_overlap(conn, found.id, month)
+                .unwrap_or_default(),
+        };
+        if let Some(overlap) = overlap {
+            checking.error(
+                "allowance_before_tax",
+                format!("办内退要生成自 {} 起的薪酬标准：{overlap}", month.display()),
+            );
+        }
+    }
+
     // 领域层的规则放在最后：这时部门等都有了着落，"将要新增"的档案先占一个编号
     if action != RowAction::Skip {
         let for_check = EmployeeInput {

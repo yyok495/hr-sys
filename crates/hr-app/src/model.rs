@@ -116,6 +116,11 @@ pub struct EmployeeDetail {
     pub past_departures: Vec<LeaveRecord>,
     /// 现行一段的内退信息；没有办理过内退时是 `None`。
     pub early_retirement: Option<EarlyRetireRecord>,
+    /// 办了内退的人的"现行生活费"：现行薪酬标准的每月金额（WP33 起生活费由薪酬标准维护）。
+    /// 没办内退、或还没有现行的一段薪酬标准（升级前办的）时是 `None`。
+    pub early_current_cents: Option<i64>,
+    /// 办了内退的人的"最近一期实发"：最近一期已封账工资表里算出来的实发；还没有已封账的工资表时是 `None`。
+    pub early_last_net_cents: Option<i64>,
     /// 退休年龄类别、法定退休日期和退休计划。
     pub retirement: RetirementView,
 }

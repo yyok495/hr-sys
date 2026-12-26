@@ -8,7 +8,7 @@ use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt};
 use gpui_kit::{
     AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Styled, TestSupportExt, div, px,
+    StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 
 use hr_app::{EmployeeDetail, RecordId};
@@ -17,6 +17,7 @@ use super::records::RecordKind;
 use super::{DetailTab, EmployeesPage, cents_text, muted_note, or_none};
 use crate::grid::{TagKind, status_tag};
 use crate::metrics::{inline_button, inline_danger_button, standard_button};
+use crate::support::Go;
 use crate::widgets;
 
 /// 一段"名称: 值"列表按分栏的宽度一行放几对：每对至少放得下标签和大约五个字的值；
@@ -43,6 +44,35 @@ fn wide_section_list(width: Pixels) -> DescriptionList {
         .columns(columns_for(width, px(112.)))
         .label_width(px(112.))
         .bordered(false)
+}
+
+/// 同上，但标签栏再宽一些（144px）：详情"内退"一栏的标签有十个字（"内退时生活费（税前）"），
+/// 塞进 112px 的标签栏会折成两行（2026-12-26 真实窗口看到的）。窄的时候每一项独占一行，宽了按宽度多排。
+fn early_section_list(width: Pixels) -> DescriptionList {
+    DescriptionList::horizontal()
+        .columns(columns_for(width, px(144.)))
+        .label_width(px(144.))
+        .bordered(false)
+}
+
+/// 详情"内退"一栏一行排几对、各项占几格：标签栏比别的列表宽，要按它自己的宽度另算
+/// （分栏窄时每一项独占一行；宽了前四项各占一格，最后一项占满这一行剩下的）。
+fn early_spans(width: Pixels) -> (usize, usize) {
+    let columns = columns_for(width, px(144.));
+    if columns >= 3 {
+        (1, columns - 1)
+    } else {
+        (2, 2)
+    }
+}
+
+/// 金额（"分"）显示成 `X 元`；没有时是"—"。详情"内退"一栏的两个新行（现行生活费、最近一期实发）
+/// 用它：没有现行标准、还没有工资表时不是"未登记"，是本来就没有这一笔。
+fn yuan_or_dash(cents: Option<i64>) -> String {
+    cents.map_or_else(
+        || "—".to_string(),
+        |cents| format!("{} 元", hr_domain::money::format_cents(cents)),
+    )
 }
 
 /// "退休"一栏的各项：名称和值。算不出法定退休日期时只有一句说明。
@@ -541,24 +571,63 @@ impl EmployeesPage {
                         cx,
                     )
                 });
+                // WP33/WP34：内退信息表上的两个金额只是"办内退时的标准"；现在发多少由薪酬标准
+                // 维护（点"去修改…"跳过去改），最近一次实发来自最近一期已封账的工资表。
+                // 两个值各带一个编号和无障碍名称：界面测试靠它们确认数确实画出来了
+                let employee_id = detail.row.id;
+                let go_edit = inline_button("employee-early-go")
+                    .label("去修改…")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.nav.go(Go::SalaryStandard(employee_id), window, cx)
+                    }));
+                let current_text = yuan_or_dash(detail.early_current_cents);
+                let current_value = div()
+                    .id("employee-early-current")
+                    .aria_label(current_text.clone())
+                    .test_support()
+                    .h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(current_text)
+                    .child(go_edit);
+                // 标签压在十个字以内（"内退时生活费（税前）"），配上 144px 的标签栏正好一行；
+                // 标签里的"办内退时的"说明这两个数只是当时的标准，现在发多少看下一行
+                let (early_short, early_rest) = early_spans(width);
                 pane = pane
                     .child(widgets::section_header("内退", header, cx))
                     .child(
-                        wide_section_list(width)
+                        early_section_list(width)
                             .child(
                                 DescriptionItem::new("开始日期")
                                     .value(early.start_on.clone())
-                                    .span(short),
+                                    .span(early_short),
                             )
                             .child(
-                                DescriptionItem::new("月生活费（税前）")
+                                DescriptionItem::new("内退时生活费（税前）")
                                     .value(cents_text(early.allowance_before_tax_cents))
-                                    .span(short),
+                                    .span(early_short),
                             )
                             .child(
-                                DescriptionItem::new("月生活费（税后）")
+                                DescriptionItem::new("内退时生活费（税后）")
                                     .value(cents_text(early.allowance_after_tax_cents))
-                                    .span(columns - 2 * short),
+                                    .span(early_short),
+                            )
+                            .child(
+                                DescriptionItem::new("现行生活费")
+                                    .value(current_value.into_any_element())
+                                    .span(early_short),
+                            )
+                            .child(
+                                DescriptionItem::new("最近一期实发")
+                                    .value(
+                                        div()
+                                            .id("employee-early-last-net")
+                                            .aria_label(yuan_or_dash(detail.early_last_net_cents))
+                                            .test_support()
+                                            .child(yuan_or_dash(detail.early_last_net_cents))
+                                            .into_any_element(),
+                                    )
+                                    .span(early_rest),
                             ),
                     );
             }

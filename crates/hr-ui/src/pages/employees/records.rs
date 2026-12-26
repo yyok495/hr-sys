@@ -4,7 +4,7 @@
 //! 离职和内退正常应到「状态变动」办理（那里会同时改状态、留履历）；这里的表单用于补录和更正。
 //! 服务层按字段报回的问题就地显示在对应输入项下面。
 
-use gpui_kit::component::form::{Field, Form};
+use gpui_kit::component::form::{Field, Form, field};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, StyledExt};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -20,7 +20,10 @@ use hr_app::{
 };
 use hr_domain::dates;
 
-use crate::support::{DateFieldState, FormReader, Pick, date_field, pick_field, text_field};
+use crate::metrics::standard_input;
+use crate::support::{
+    DateFieldState, FormReader, Pick, date_field, locked_text_field, pick_field, text_field,
+};
 
 /// 员工详情页签里的一类记录。界面测试按它指明要新增、修改或作废的是哪一种。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -978,6 +981,8 @@ impl RecordForm {
         else {
             return div().into_any_element();
         };
+        // WP34：两个金额是"办内退时的标准"，只读——发的时候由系统按月计算，
+        // 现在的生活费到「工资 › 薪酬标准」里改，改这里不影响发放
         Form::new()
             .columns(2)
             .child(self.date(
@@ -988,22 +993,19 @@ impl RecordForm {
                 &["start_date"],
                 cx,
             ))
-            .child(self.text(
+            .child(locked_text_field(
                 "rec-allowance-before",
-                "内退月生活费（税前，元）",
+                "办内退时的标准（税前）",
                 allowance_before,
-                false,
-                &["allowance_before_tax_cents"],
-                cx,
+                "发的时候由系统按月计算，现行的生活费到「工资 › 薪酬标准」修改",
             ))
-            .child(self.text(
-                "rec-allowance-after",
-                "内退月生活费（税后，元）",
-                allowance_after,
-                false,
-                &["allowance_after_tax_cents"],
-                cx,
-            ))
+            .child(
+                field().label("办内退时的标准（税后）").child(
+                    standard_input(allowance_after)
+                        .readonly(true)
+                        .id("rec-allowance-after"),
+                ),
+            )
             .into_any_element()
     }
 

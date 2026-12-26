@@ -222,6 +222,11 @@ pub struct RosterPerson<'a> {
     pub qualifications: &'a [Qualification],
     pub departure: Option<&'a Departure>,
     pub early_retirement: Option<&'a EarlyRetirement>,
+    /// 内退名册"税前金额"列：这个人现行薪酬标准的每月金额（WP33 起生活费由薪酬标准维护，
+    /// 内退信息表上的两个金额只是"办内退时的标准"，不再参与计算）。没有现行标准时是 `None`。
+    pub early_retirement_amount_cents: Option<i64>,
+    /// 内退名册"税后金额"列：最近一期已封账工资表里算出来的实发；没有已封账的工资表时是 `None`。
+    pub early_retirement_net_cents: Option<i64>,
     pub assessments: &'a [Assessment],
 }
 
@@ -729,14 +734,13 @@ pub fn build_row(
                     Some(months) => Integer(i64::from(months)),
                     None => Text(String::new()),
                 },
+                // 两个金额不再读内退信息表：税前是现行薪酬标准的每月金额，税后是最近一期已封账
+                // 工资表的实发，都由服务层从外面传进来（WP33）
                 amount_cell(
-                    early.and_then(|early| early.allowance_before_tax_cents),
+                    person.early_retirement_amount_cents,
                     options.reveal_sensitive,
                 ),
-                amount_cell(
-                    early.and_then(|early| early.allowance_after_tax_cents),
-                    options.reveal_sensitive,
-                ),
+                amount_cell(person.early_retirement_net_cents, options.reveal_sensitive),
                 Text(input.remark.clone()),
             ]
         }
@@ -992,6 +996,8 @@ mod tests {
             qualifications: &qualifications,
             departure: None,
             early_retirement: None,
+            early_retirement_amount_cents: None,
+            early_retirement_net_cents: None,
             assessments: &[],
         };
         let options = RosterOptions {
@@ -1111,6 +1117,8 @@ mod tests {
             qualifications: &[],
             departure: None,
             early_retirement: None,
+            early_retirement_amount_cents: None,
+            early_retirement_net_cents: None,
             assessments: &[],
         };
         let policy = crate::retirement::current_policy_rules();
@@ -1235,6 +1243,8 @@ mod tests {
             qualifications: &[],
             departure: None,
             early_retirement: None,
+            early_retirement_amount_cents: None,
+            early_retirement_net_cents: None,
             assessments: &[],
         };
         let options = options_at_cutoff(&[]);
@@ -1293,6 +1303,8 @@ mod tests {
             qualifications: &[],
             departure: Some(&departure),
             early_retirement: None,
+            early_retirement_amount_cents: None,
+            early_retirement_net_cents: None,
             assessments: &assessments,
         };
         let options = options_at_cutoff(&[]);
@@ -1349,10 +1361,13 @@ mod tests {
             id: RecordId(1),
             employee_id: crate::model::EmployeeId(1),
             start_date: date(2024, 5, 1),
+            // 内退信息表上的两个金额只是"办内退时的标准"（WP33 起名册不再读它们）：
+            // 故意给一个和下面外面传进来的不同的数，证明名册读的是外面传的那份
             allowance_before_tax_cents: Some(420_000),
-            allowance_after_tax_cents: None,
+            allowance_after_tax_cents: Some(410_000),
             voided: false,
         };
+        // 名册的两个金额从外面传：税前是现行薪酬标准的每月金额，税后是最近一期已封账工资表的实发
         let person = RosterPerson {
             employee: &employee,
             unit_name: "示例单位",
@@ -1365,6 +1380,8 @@ mod tests {
             qualifications: &[],
             departure: None,
             early_retirement: Some(&early),
+            early_retirement_amount_cents: Some(380_000),
+            early_retirement_net_cents: Some(310_000),
             assessments: &[],
         };
         let rules = [retirement("male", 60, 0)];
@@ -1389,7 +1406,7 @@ mod tests {
             "2024-05-01",
             "256",
             "***",
-            "",
+            "***",
             "",
         ];
         assert_eq!(texts(&masked), expected);
@@ -1398,8 +1415,9 @@ mod tests {
             ..options_at_cutoff(&rules)
         };
         let revealed = build_row(RosterKind::EarlyRetired, &person, &FakeContext, &options, 2);
-        assert_eq!(revealed[7], RosterCell::Cents(420_000));
-        assert_eq!(revealed[7].display(), "4,200.00");
+        assert_eq!(revealed[7], RosterCell::Cents(380_000));
+        assert_eq!(revealed[7].display(), "3,800.00");
+        assert_eq!(revealed[8], RosterCell::Cents(310_000));
         // 没录退休年龄表时月数留空
         let row = texts(&build_row(
             RosterKind::EarlyRetired,
@@ -1409,6 +1427,20 @@ mod tests {
             2,
         ));
         assert_eq!(row[6], "");
+        // 两笔数都没有时（升级前登记的内退、还没有工资表），两列留空
+        let without = RosterPerson {
+            early_retirement_amount_cents: None,
+            early_retirement_net_cents: None,
+            ..person
+        };
+        let empty = texts(&build_row(
+            RosterKind::EarlyRetired,
+            &without,
+            &FakeContext,
+            &options,
+            2,
+        ));
+        assert_eq!(&empty[7..9], ["", ""]);
     }
 
     #[test]

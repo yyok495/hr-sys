@@ -105,7 +105,6 @@ pub struct ChangeForm {
     severance_amount: Entity<InputState>,
     severance_note: Entity<InputState>,
     allowance_before: Entity<InputState>,
-    allowance_after: Entity<InputState>,
     department: Pick,
     position: Pick,
     job_grade: Pick,
@@ -137,8 +136,8 @@ impl ChangeForm {
         let note = text("", "写进展历，可以留空", cx);
         let severance_amount = text("", "没有补偿就留空", cx);
         let severance_note = text("", "", cx);
+        // WP34：办内退只填税前生活费——系统按它生成薪酬标准，税后不再登记
         let allowance_before = text("", "元 / 月", cx);
-        let allowance_after = text("", "元 / 月", cx);
 
         // 变动为：能去哪些状态由流转表决定；变动类型跟着它变
         let targets: Vec<StatusTarget> = material.targets.to_vec();
@@ -202,7 +201,6 @@ impl ChangeForm {
             &severance_amount.clone(),
             &severance_note.clone(),
             &allowance_before.clone(),
-            &allowance_after.clone(),
         ] {
             cx.subscribe_in(state, window, |this, _, event: &InputEvent, _, cx| {
                 // 只认内容改动：光标移进、移出不清提示（见 support::content_changed）
@@ -229,7 +227,6 @@ impl ChangeForm {
             severance_amount,
             severance_note,
             allowance_before,
-            allowance_after,
             department,
             position,
             job_grade,
@@ -440,17 +437,14 @@ impl ChangeForm {
                         ),
                     }
                 } else if self.is_early_retirement(cx) {
+                    // WP34：只填税前生活费；税后不再登记（服务层也不再要它）
                     StatusExtra::EarlyRetire {
                         allowance_before_tax_cents: reader.cents(
                             &self.allowance_before,
                             "allowance_before_tax_cents",
                             "内退月生活费（税前）",
                         ),
-                        allowance_after_tax_cents: reader.cents(
-                            &self.allowance_after,
-                            "allowance_after_tax_cents",
-                            "内退月生活费（税后）",
-                        ),
+                        allowance_after_tax_cents: None,
                     }
                 } else {
                     StatusExtra::None
@@ -530,18 +524,16 @@ impl ChangeForm {
                         self.leave_reason.name(cx)
                     ));
                 } else if self.is_early_retirement(cx) {
-                    // 没填的写"未登记"，填了的带上单位，拼进同一句话才读得顺
-                    let money = |text: String| {
-                        if text.is_empty() {
-                            "未登记".to_string()
-                        } else {
-                            format!("{text} 元")
-                        }
+                    // WP34 起只填税前一个数，它是必填的（系统按它生成薪酬标准）：没填就直说"还没填"，
+                    // 别写"未登记"（读起来像可以不填）；发放由系统按月计算
+                    let allowance = reader.text(&self.allowance_before);
+                    let money = if allowance.is_empty() {
+                        "还没填（必填）".to_string()
+                    } else {
+                        format!("{allowance} 元")
                     };
                     lines.push(format!(
-                        "同时登记内退信息：月生活费（税前）{}、（税后）{}。",
-                        money(reader.text(&self.allowance_before)),
-                        money(reader.text(&self.allowance_after))
+                        "同时登记内退信息：月生活费（税前）{money}，发的时候由系统按月计算。"
                     ));
                 }
             }
@@ -605,7 +597,6 @@ impl ChangeForm {
             "severance_amount_cents" => write(&self.severance_amount, value, window, cx),
             "severance_note" => write(&self.severance_note, value, window, cx),
             "allowance_before_tax_cents" => write(&self.allowance_before, value, window, cx),
-            "allowance_after_tax_cents" => write(&self.allowance_after, value, window, cx),
             "department" => self.department.select(value, window, cx),
             "position" => self.position.select(value, window, cx),
             "job_grade" => self.job_grade.select(value, window, cx),
@@ -757,23 +748,15 @@ impl ChangeForm {
                     cx,
                 ));
         } else if self.is_early_retirement(cx) {
-            form = form
-                .child(self.text(
-                    "change-allowance-before",
-                    "内退月生活费（税前，元）",
-                    &self.allowance_before,
-                    false,
-                    &["allowance_before_tax_cents"],
-                    cx,
-                ))
-                .child(self.text(
-                    "change-allowance-after",
-                    "内退月生活费（税后，元）",
-                    &self.allowance_after,
-                    false,
-                    &["allowance_after_tax_cents"],
-                    cx,
-                ));
+            // WP34：只留税前一个金额——系统按它生成薪酬标准，发放由系统按月计算
+            form = form.child(self.text(
+                "change-allowance-before",
+                "内退月生活费（税前，元）",
+                &self.allowance_before,
+                false,
+                &["allowance_before_tax_cents"],
+                cx,
+            ));
         }
         form.into_any_element()
     }

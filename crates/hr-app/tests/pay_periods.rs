@@ -881,7 +881,7 @@ fn early_retired_people_are_taken_as_monthly_pay() {
     // 丁：在岗，但有"固定月金额"的薪酬标准 → 按标准
     let ding = f.on_duty("T0004", "测试丁");
     f.standard(ding, PayMethod::Monthly, "2027-01", "5,000.00");
-    // 戊：内退，但薪酬标准是年薪制 → 按标准
+    // 戊：内退（WP33 起办内退会自动生成一段固定月金额的薪酬标准），现行那段被改成年薪制 → 按标准
     let wu = f.on_duty("T0005", "测试戊");
     f.status(
         wu,
@@ -889,7 +889,16 @@ fn early_retired_people_are_taken_as_monthly_pay() {
         "2026-09-01",
         early_retire(),
     );
-    f.standard(wu, PayMethod::Annual, "2026-01", "120,000.00");
+    let mut generated = f.raw(|conn| {
+        let mut all = repo::pay::salary_standards(conn, Some(wu), false).expect("读薪酬标准");
+        assert_eq!(all.len(), 1, "办内退生成了一段");
+        all.remove(0)
+    });
+    generated.method = PayMethod::Annual;
+    generated.amount_cents = yuan("120,000.00");
+    f.service
+        .save_salary_standard(&mut generated)
+        .expect("把现行那段改成年薪制");
     // 己：在岗，"固定月金额"的标准下个月才生效 → 这个月按状态
     let ji = f.on_duty("T0006", "测试己");
     f.standard(ji, PayMethod::Monthly, "2027-02", "5,000.00");

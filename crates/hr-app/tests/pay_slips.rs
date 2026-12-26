@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use calamine::{Data, Reader, open_workbook_auto};
-use hr_app::pay::slips::PaySlipExport;
 use hr_app::pay::view::{EntryChange, EntrySource, PayLineView, PayrollView};
 use hr_app::{AppError, HrService};
 use hr_domain::model::codes;
@@ -28,7 +27,7 @@ use hr_domain::money::parse_cents;
 use hr_domain::pay_model::codes::pay_item;
 use hr_domain::pay_model::{
     AdjustmentKind, PayAdjustment, PayAdjustmentId, PayItem, PayItemId, PayItemKind, PayMethod,
-    PayMonth, PayPeriod, PaySource, Rounding, TaxAttribute, TaxMethod,
+    PayMonth, PayPeriod, PaySource, PeriodStatus, Rounding, TaxAttribute, TaxMethod,
 };
 use hr_storage::repo;
 use rusqlite::Connection;
@@ -481,17 +480,24 @@ impl Fixture {
         (read(&path), exported.people)
     }
 
-    /// 走服务层新增一个自定义的手工金额项目（计不发、不计社保、与计税无关），名称以 `name` 给；返回它的编码。
-    fn custom_item(&self, name: &str) -> String {
+    /// 走服务层新增一个自定义的手工金额项目（计不发、不计社保、与计税无关），名称、种类和两个属性
+    /// 由调用方给；返回它的编码。
+    fn custom_item_with(
+        &self,
+        name: &str,
+        kind: PayItemKind,
+        in_gross: bool,
+        in_social_total: bool,
+    ) -> String {
         let mut item = PayItem {
             id: PayItemId(0),
             code: String::new(),
             name: name.to_string(),
-            kind: PayItemKind::Earning,
+            kind,
             source: PaySource::Manual,
             formula: None,
-            in_gross: false,
-            in_social_total: false,
+            in_gross,
+            in_social_total,
             tax_attribute: TaxAttribute::None,
             in_union_base: false,
             rounding: Rounding::Cent,
@@ -506,6 +512,39 @@ impl Fixture {
             .save_pay_item(&mut item)
             .expect("新增自定义项目");
         item.code
+    }
+
+    /// 按编码读一个工资项目（停用的也读得到）。
+    fn item(&self, code: &str) -> PayItem {
+        self.service
+            .pay_items()
+            .expect("读工资项目")
+            .into_iter()
+            .find(|item| item.code == code)
+            .unwrap_or_else(|| panic!("没有工资项目 {code}"))
+    }
+
+    /// 停用一个自定义项目（走服务层的"修改"，同 `pay_rules.rs` 的先例）。
+    fn deactivate(&self, code: &str) {
+        let mut item = self.item(code);
+        item.status = ItemStatus::Inactive;
+        self.service.save_pay_item(&mut item).expect("停用项目");
+    }
+
+    /// 改一格自定义的文字项目；保存后服务层自动重算。
+    fn manual_text(&self, employee: EmployeeId, code: &str, text: &str) {
+        self.service
+            .set_entries(
+                pay(MONTH),
+                &[EntryChange {
+                    employee,
+                    item_code: code.to_string(),
+                    amount_text: None,
+                    text: Some(text.to_string()),
+                }],
+                EntrySource::Single,
+            )
+            .expect("改自定义文字项");
     }
 
     /// 页面数据。
@@ -702,24 +741,108 @@ const RIGHT_SET: &[&str] = &[
     pay_item::REMARK,
 ];
 
+/// 自己加的项目在期望里的去处（桶的下标）：和实现那边的 [`hr_app::pay::slips`] 一套规矩，这里独立写一份。
+/// 0 左栏应发前、1 左栏社保合计前、2 右栏扣款合计前、3 右栏实发前（调整款项之前）、4 右栏备注前。
+const BEFORE_GROSS: usize = 0;
+const BEFORE_SOCIAL_TOTAL: usize = 1;
+const BEFORE_DEDUCTION_TOTAL: usize = 2;
+const BEFORE_NET: usize = 3;
+const BEFORE_REMARK: usize = 4;
+/// 桶的个数。
+const ANCHOR_SLOTS: usize = 5;
+
+/// 把桶里的期望行插到锚点行前面：0、1 进左栏，其余进右栏。
+fn flush_anchored(
+    which: usize,
+    anchored: &mut [Vec<ExpectedRow>; ANCHOR_SLOTS],
+    left: &mut Vec<ExpectedRow>,
+    right: &mut Vec<ExpectedRow>,
+) {
+    let rows = std::mem::take(&mut anchored[which]);
+    if which <= BEFORE_SOCIAL_TOTAL {
+        left.extend(rows);
+    } else {
+        right.extend(rows);
+    }
+}
+
 /// 从页面数据推出一段的期望明细（交付分册 1.4 的规则）：项目按当时的显示顺序；金额为空的项目不列，
 /// 填了 0.00 的照列，小计一定列；大病医疗并成一行（名目取排在前的一项）；调整款项一行一笔，插在实发之前；
-/// 备注没填不列。
+/// 备注没填不列。自己加的项目按属性归栏（同实现：应发区、社保区、扣款合计前、实发区、备注前）；
+/// 停用的项目编辑中不列、已封账照列（`status`）。
 fn expected_rows(
     line: &PayLineView,
     items: &[PayItem],
     records: &[SlipRecord],
+    status: PeriodStatus,
 ) -> (Vec<ExpectedRow>, Vec<ExpectedRow>) {
     let cents_of = |code: &str| line.amounts.get(code).copied().flatten();
     let mut left = Vec::new();
     let mut right = Vec::new();
+    let mut anchored: [Vec<ExpectedRow>; ANCHOR_SLOTS] = Default::default();
     let mut medical_merged = false;
     for item in items {
         let code = item.code.as_str();
-        let to_left = LEFT_SET.contains(&code);
-        let to_right = RIGHT_SET.contains(&code);
-        if !to_left && !to_right {
+        // 停用的项目编辑中的月份不列，已封账的照列（同工资表导出的先例）
+        if item.status != ItemStatus::Active && status != PeriodStatus::Closed {
             continue;
+        }
+        if !LEFT_SET.contains(&code) && !RIGHT_SET.contains(&code) {
+            if item.builtin {
+                // 工号、姓名这类档案栏、年度薪酬那种输入项不进工资条
+                continue;
+            }
+            // 自己加的项目按属性收进对应的桶
+            let which = match item.kind {
+                PayItemKind::Input => match item.source {
+                    PaySource::Employee | PaySource::Standard => continue,
+                    _ => BEFORE_NET,
+                },
+                PayItemKind::Text => BEFORE_REMARK,
+                PayItemKind::Subtotal => BEFORE_GROSS,
+                PayItemKind::Earning | PayItemKind::Deduction => {
+                    if item.in_gross {
+                        BEFORE_GROSS
+                    } else if item.kind == PayItemKind::Deduction && item.in_social_total {
+                        BEFORE_SOCIAL_TOTAL
+                    } else if item.kind == PayItemKind::Deduction {
+                        BEFORE_DEDUCTION_TOTAL
+                    } else {
+                        BEFORE_NET
+                    }
+                }
+            };
+            let value = if item.kind == PayItemKind::Text {
+                match line.texts.get(code) {
+                    Some(text) if !text.is_empty() => ExpectedValue::Text(text.clone()),
+                    _ => continue,
+                }
+            } else {
+                match cents_of(code) {
+                    Some(cents) => ExpectedValue::Cents(cents),
+                    None if item.kind == PayItemKind::Subtotal => ExpectedValue::Empty,
+                    None => continue,
+                }
+            };
+            anchored[which].push(ExpectedRow {
+                label: ExpectedLabel::Name(item.name.clone()),
+                value,
+            });
+            continue;
+        }
+        // 走到锚点行，把收着的自定义项目插到它前面
+        match code {
+            pay_item::GROSS_PAY => {
+                flush_anchored(BEFORE_GROSS, &mut anchored, &mut left, &mut right)
+            }
+            pay_item::SOCIAL_TOTAL => {
+                flush_anchored(BEFORE_SOCIAL_TOTAL, &mut anchored, &mut left, &mut right)
+            }
+            pay_item::DEDUCTION_TOTAL => {
+                flush_anchored(BEFORE_DEDUCTION_TOTAL, &mut anchored, &mut left, &mut right)
+            }
+            pay_item::REMARK => flush_anchored(BEFORE_REMARK, &mut anchored, &mut left, &mut right),
+            _ => {}
         }
         let is_medical =
             code == pay_item::SOCIAL_MEDICAL || code == pay_item::SOCIAL_CRITICAL_ILLNESS;
@@ -755,8 +878,9 @@ fn expected_rows(
             label: ExpectedLabel::Name(item.name.clone()),
             value,
         };
-        // 调整款项一行一笔，插在实发工资之前
+        // 调整款项一行一笔，插在实发工资之前；直接进出实发的自定义项目还要排在它们之前
         if code == pay_item::NET_PAY {
+            flush_anchored(BEFORE_NET, &mut anchored, &mut left, &mut right);
             for record in records {
                 let mut parts = vec![record.kind_label.clone()];
                 if let Some(month) = record.origin_month {
@@ -770,12 +894,14 @@ fn expected_rows(
                 });
             }
         }
-        if to_left {
+        if LEFT_SET.contains(&code) {
             left.push(expected);
         } else {
             right.push(expected);
         }
     }
+    // 备注没填时把文字项插到右栏末尾（备注列了的话上面已经冲过，桶已空，无害）
+    flush_anchored(BEFORE_REMARK, &mut anchored, &mut left, &mut right);
     (left, right)
 }
 
@@ -817,8 +943,9 @@ fn assert_section(
     line: &PayLineView,
     items: &[PayItem],
     records: &[SlipRecord],
+    status: PeriodStatus,
 ) {
-    let (left, right) = expected_rows(line, items, records);
+    let (left, right) = expected_rows(line, items, records, status);
     assert_eq!(
         section.rows.len(),
         left.len().max(right.len()),
@@ -1015,7 +1142,7 @@ fn every_amount_matches_the_payroll_view() {
     ] {
         let section = find_section(&sections, employee_no);
         let line = line_of(&view, employee_no);
-        assert_section(section, line, &view.items, records);
+        assert_section(section, line, &view.items, records, view.period.status);
     }
 
     // 备注只有甲有
@@ -1199,11 +1326,6 @@ fn extension_log_failures_and_closed_month() {
         .export_pay_slips(pay(MONTH), f.out("没有扩展名"))
         .expect("导出工资条");
     assert_eq!(exported.people, 3);
-    assert!(
-        exported.unlisted.is_empty(),
-        "场景里没有自定义项目：{:?}",
-        exported.unlisted
-    );
     assert!(f.out("没有扩展名.xlsx").is_file(), "补上了 .xlsx");
 
     let logs = f.export_logs();
@@ -1298,45 +1420,220 @@ fn a_month_with_nobody_paid_is_not_exported() {
     assert!(f.export_logs().is_empty(), "没有记日志");
 }
 
-/// 自己加的工资项目不进工资条（版式只定了预置项目排在哪一栏）：这个月有计发的人填了数的，导出的结果里按显示顺序
-/// 列出来，界面好提醒"工资条上没有它"；没人填的不算用到；名字取项目现在的名称。
+/// 自己加的工资项目按属性归栏（版式只定了预置项目的位置）：勾"计入应发"的发放项、扣减项和自定义小计
+/// 排进左栏"应发工资"之前；计入社保合计的扣减项排进左栏"社保合计"之前；其它扣款排进右栏"扣款合计"之前
+/// （个税之后）；直接进出实发的发放项和手工输入项排进右栏"实发工资"之前（调整款项之前）；文字排在
+/// "备注"之前。金额为空的不列、0.00 的照列、只有不计发的人填了数的不列；停用的项目编辑中的月份不列、
+/// 已封账的月份照列。预置项目的位置不变由 `every_amount_matches_the_payroll_view` 逐格核对
+/// （它的场景没有自定义项目，走的就是预置的那套位置）。
 #[test]
-fn custom_items_with_amounts_are_reported_as_unlisted() {
+fn custom_items_are_listed_in_their_anchor_slots() {
     let f = Fixture::new("自定义");
-    let (people, _) = scenario(&f);
-    let first = f.custom_item("交通补贴（编造）");
-    let second = f.custom_item("夜班津贴（编造）");
-    let empty = f.custom_item("高原补贴（编造）");
-    f.manual(people.jia, &first, "88.00");
-    f.manual(people.yi, &second, "5.00");
+    let (people, records) = scenario(&f);
+
+    // 每种去向各一个项目；登记先后就是显示顺序（同一种里按显示顺序排）
+    let gross_earning = f.custom_item_with("交通补贴（编造）", PayItemKind::Earning, true, false);
+    let gross_deduction =
+        f.custom_item_with("工服押金扣款（编造）", PayItemKind::Deduction, true, false);
+    let social_deduction = f.custom_item_with(
+        "补充公积金个人（编造）",
+        PayItemKind::Deduction,
+        false,
+        true,
+    );
+    let other_deduction =
+        f.custom_item_with("水电费扣款（编造）", PayItemKind::Deduction, false, false);
+    let input_manual = f.custom_item_with("年度补贴基数（编造）", PayItemKind::Input, false, false);
+    let direct_earning = f.custom_item_with("节日加发（编造）", PayItemKind::Earning, false, false);
+    // 小计不填数：小计一定列，没数时空格子占位
+    let _subtotal = f.custom_item_with("补贴小计（编造）", PayItemKind::Subtotal, false, false);
+    let text_item = f.custom_item_with("伙食说明（编造）", PayItemKind::Text, false, false);
+    let zero_filled = f.custom_item_with("高原补贴（编造）", PayItemKind::Earning, true, false);
+    let unused_later = f.custom_item_with("夜班津贴（编造）", PayItemKind::Earning, true, false);
+    let stopped = f.custom_item_with("加班补贴（编造）", PayItemKind::Earning, true, false);
+
+    // 甲名下各填一格：金额项填数、文字项填文字、小计不填（小计一定列，没数时空格子占位）
+    f.manual(people.jia, &gross_earning, "88.00");
+    f.manual(people.jia, &gross_deduction, "10.00");
+    f.manual(people.jia, &social_deduction, "30.00");
+    f.manual(people.jia, &other_deduction, "5.00");
+    f.manual(people.jia, &input_manual, "55.00");
+    f.manual(people.jia, &direct_earning, "66.00");
+    f.manual_text(people.jia, &text_item, "按出差天数补贴（编造）");
+    f.manual(people.jia, &stopped, "20.00");
+    // 乙填一格 0.00：这一行照列；夜班津贴这会儿也有数（下面把乙关掉计发再验证）
+    f.manual(people.yi, &zero_filled, "0.00");
+    f.manual(people.yi, &unused_later, "3.00");
+    f.deactivate(&stopped);
 
     let (sheet, count) = f.export("有自定义项目");
     assert_eq!(count, 3);
+    let sections = parse_sections(&sheet);
+    let jia = find_section(&sections, "T0001");
+    let yi = find_section(&sections, "T0002");
+
+    // 左栏里"应发工资"之前：预置的应发区项目位置不变，自己加的小计、发放项、扣减项按显示顺序排在它们后面
+    let jia_left = left_labels(jia);
+    let gross_at = position_of(&jia_left, "应发工资");
     assert_eq!(
-        export_again(&f).unlisted,
+        jia_left[..gross_at].to_vec(),
         vec![
-            "交通补贴（编造）".to_string(),
-            "夜班津贴（编造）".to_string()
+            "固定工资",
+            "预发绩效",
+            "考勤扣款",
+            "驻村补贴",
+            "交通补贴（编造）",
+            "工服押金扣款（编造）",
+            "补贴小计（编造）"
         ],
-        "列的是有人填了数的两个（按显示顺序）；没人填的（{empty}）不列"
-    );
-    assert!(
-        !format!("{sheet:?}").contains("交通补贴") && !format!("{sheet:?}").contains("夜班津贴"),
-        "工资条上不列自定义项目"
+        "应发工资之前：预置项目在前，自己加的按显示顺序排在后面（补贴小计登记在最后）"
     );
 
-    // 填了数的两个人都不计发了：这些项目只剩不计发的人有数，不算用到
-    f.exclude(people.jia, OFF_SECONDMENT);
-    f.exclude(people.yi, OFF_SECONDMENT);
+    // "社保合计"之前是计入社保合计的扣减项
+    let social_at = position_of(&jia_left, "代扣代缴社保公积金合计");
     assert!(
-        export_again(&f).unlisted.is_empty(),
-        "只有不计发的人填了数的项目不算用到"
+        jia_left[gross_at..social_at].contains(&"补充公积金个人（编造）"),
+        "社保合计之前有计入社保合计的扣减项：{:?}",
+        &jia_left[gross_at..social_at]
+    );
+
+    // 右栏："扣款合计"之前（个税之后）是其它扣款
+    let jia_right = right_labels(jia);
+    let deduction_at = position_of(&jia_right, "扣款合计");
+    assert_eq!(
+        jia_right[deduction_at - 2..deduction_at].to_vec(),
+        vec!["代扣个人所得税", "水电费扣款（编造）"],
+        "其它扣款排在个税之后、扣款合计之前"
+    );
+    // "实发工资"之前先是手工输入项和直接进实发的发放项（按显示顺序）、再是三笔调整款项
+    let net_at = position_of(&jia_right, "实发工资");
+    let before_net = &jia_right[net_at - 5..net_at];
+    assert_eq!(
+        before_net[0], "年度补贴基数（编造）",
+        "手工输入项排在调整款项之前"
+    );
+    assert_eq!(
+        before_net[1], "节日加发（编造）",
+        "直接进实发的发放项排在调整款项之前"
+    );
+    for (index, record) in records.iter().enumerate() {
+        assert!(
+            before_net[2 + index].contains(record.kind_label.as_str()),
+            "第 {} 笔调整款项的名目「{}」里应当有种类「{}」",
+            index,
+            before_net[2 + index],
+            record.kind_label
+        );
+    }
+    // 文字项排在备注之前；备注是右栏最后一行
+    assert_eq!(
+        jia_right[jia_right.len() - 2..].to_vec(),
+        vec!["伙食说明（编造）", "备注"],
+        "文字项紧挨着备注之前"
+    );
+
+    // 金额为空的不列：甲没填的高原补贴不在甲的段里
+    assert!(
+        !jia_left.contains(&"高原补贴（编造）"),
+        "甲没填的高原补贴不在甲的段里"
+    );
+    // 0.00 的照列：乙填了 0.00 的高原补贴在乙的段里（值是 0.00）
+    let yi_left = left_labels(yi);
+    let zero_at = position_of(&yi_left, "高原补贴（编造）");
+    assert_eq!(yi.rows[zero_at][1], Value::Number(0.0), "填了 0.00 的照列");
+    assert!(
+        !yi_left.contains(&"加班补贴（编造）"),
+        "停用的项目编辑中不列（甲填了数也不列）：乙的段里同样没有"
+    );
+
+    // 把乙关掉计发：他名下的高原补贴、夜班津贴只剩不计发的人有数，不算用到
+    f.exclude(people.yi, OFF_SECONDMENT);
+    let (sheet_without, count_without) = f.export("乙不计发");
+    assert_eq!(count_without, 2);
+    let text_without = sheet_text(&sheet_without);
+    assert!(
+        !text_without.contains("高原补贴"),
+        "不计发的人填的数不算用到"
+    );
+    assert!(
+        !text_without.contains("夜班津贴"),
+        "不计发的人填的数不算用到"
+    );
+    // 乙原样回来，继续核对封账后的样子
+    f.service
+        .set_included(pay(MONTH), people.yi, true, "", "")
+        .expect("恢复计发");
+
+    // 已封账的月份照列（停用的也列），数值和封账前一致
+    f.service
+        .close_period(pay(MONTH), day(PAY_DATE), "测试：封账核对归栏（编造）")
+        .expect("封账");
+    let exported = f
+        .service
+        .export_pay_slips(pay(MONTH), f.out("封账后有自定义项目"))
+        .expect("已封账的月份照样能导出");
+    assert_eq!(exported.people, 3);
+    let closed = read(&f.out("封账后有自定义项目.xlsx"));
+    let closed_sections = parse_sections(&closed);
+    let closed_jia = find_section(&closed_sections, "T0001");
+    let closed_left = left_labels(closed_jia);
+    let stopped_at = closed_left
+        .iter()
+        .position(|label| *label == "加班补贴（编造）")
+        .expect("已封账的月份停用的项目照列");
+    assert_eq!(
+        closed_left[stopped_at + 1],
+        "应发工资",
+        "停用的项目还排在应发工资之前"
+    );
+    assert_eq!(
+        closed_jia.rows[stopped_at][1],
+        Value::Number(20.0),
+        "停用的项目的数照列"
     );
 }
 
-/// 再导一次（文件写在临时目录里，不看），只要导出的结果。
-fn export_again(f: &Fixture) -> PaySlipExport {
-    f.service
-        .export_pay_slips(pay(MONTH), f.out("再看一次"))
-        .expect("导出工资条")
+/// 找一个名目在栏里的位置（从上往下第一处）；找不到就失败。
+fn position_of(labels: &[&str], label: &str) -> usize {
+    labels
+        .iter()
+        .position(|found| *found == label)
+        .unwrap_or_else(|| panic!("栏里没有「{label}」这一行：{labels:?}"))
+}
+
+/// 一段里左栏的名目（按行序）；空的当空串。
+fn left_labels(section: &Section) -> Vec<&str> {
+    section
+        .rows
+        .iter()
+        .map(|row| match &row[0] {
+            Value::Text(text) => text.as_str(),
+            _ => "",
+        })
+        .collect()
+}
+
+/// 一段里右栏的名目（按行序）；空的当空串。
+fn right_labels(section: &Section) -> Vec<&str> {
+    section
+        .rows
+        .iter()
+        .map(|row| match &row[2] {
+            Value::Text(text) => text.as_str(),
+            _ => "",
+        })
+        .collect()
+}
+
+/// 整份工作簿的全部文字。
+fn sheet_text(sheet: &Sheet) -> String {
+    sheet
+        .rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|cell| match cell {
+            Value::Text(text) => text.clone(),
+            _ => String::new(),
+        })
+        .collect()
 }

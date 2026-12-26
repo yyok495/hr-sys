@@ -9,6 +9,9 @@
 //! 几条规矩（交付分册 1.4、1.5、1.7）：
 //! - **项目的名称和顺序取当时的工资项目**（`name`、`sort_order`），改了名工资条跟着变；**金额为空的项目不列**
 //!   （没填的手工项），填了 0.00 的照列；小计一定列；大病医疗并进"代扣医疗基本险"那一行（同工资表的 O 列）；
+//! - **自己加的项目按属性归栏**（版式只定了预置项目的位置，自定义的项目按金额流向排进最近的那个锚点，
+//!   详见 [`Anchor`]）；数值来源是"从档案带"或"薪酬标准"的输入类（年度薪酬那种）不列；
+//! - **停用的项目编辑中的月份不列，已封账的照列**（同工资表导出的先例，`pay/export.rs` 的 `is_exported`）；
 //! - **不放身份证号、不放银行卡号**：工资条发给每个人自己，用不着证件号，也没有"显示完整值"的参数；
 //! - **金额是数值格**（`#,##0.00`），"分"换算成元只在写进 Excel 的那一步做，全流程唯一出现 `f64` 的地方就是这里；
 //! - **写完文件才记日志**（`export` / `pay_period`，摘要"导出 ×× 工资条：N 人"），写失败不记；摘要里不写金额、不写路径。
@@ -17,10 +20,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use hr_domain::model::EmployeeId;
+use hr_domain::model::ItemStatus;
 use hr_domain::model::codes;
 use hr_domain::pay_model::codes::pay_item;
 use hr_domain::pay_model::{
-    PayAdjustment, PayItem, PayItemKind, PayMonth, PayPeriod, PayPeriodId, PeriodStatus,
+    PayAdjustment, PayItem, PayItemKind, PayMonth, PayPeriod, PayPeriodId, PaySource, PeriodStatus,
 };
 use hr_storage::repo;
 use rusqlite::Connection;
@@ -28,7 +32,7 @@ use rust_xlsxwriter::{Format, FormatAlign, FormatBorder, Workbook, Worksheet, Xl
 
 use crate::error::AppError;
 use crate::pay::entries::payroll_view_in;
-use crate::pay::view::{PayLineView, PayrollView};
+use crate::pay::view::PayLineView;
 use crate::pay::{add_cents, period_by_month};
 use crate::rosters::{with_extension, yuan};
 use crate::service::{Context, HrService};
@@ -39,6 +43,8 @@ const SHEET_NAME: &str = "工资条";
 const SIGN_LABEL: &str = "签字：________________";
 /// 左栏的项目编码（交付分册 1.4 建议的左栏：发放项、应发小计、各项代扣、社保合计）。
 /// 大病医疗并进"代扣医疗基本险"那一行（同工资表的 O 列）。先后不按这里的排列，按当时工资项目的显示顺序。
+/// 不在这两张表里的**自己加的项目**按 [`Anchor`] 归栏（按金额流向排进最近的锚点），预置的档案栏
+/// （工号、姓名）和年度薪酬那种输入项不进工资条。
 const LEFT_CODES: &[&str] = &[
     pay_item::FIXED_AMOUNT,
     pay_item::FIXED_WAGE,
@@ -78,41 +84,6 @@ const MAX_LABEL_WIDTH: f64 = 30.0;
 pub struct PaySlipExport {
     /// 写了几个人（计发的人数；不计发的人没有段）。
     pub people: usize,
-    /// 这个月用到了、却不进工资条的项目：使用者自己加的项目，在计发的人身上有数的（项目现在的名称，按显示顺序）。
-    /// 版式（交付分册 1.4）只定了预置项目各排在哪一栏，自己加的项目列进去该排在哪还没有定，所以先不列；
-    /// 界面导出之后提醒一句，免得工资条上的数和工资表对不上却没人知道。
-    pub unlisted: Vec<String>,
-}
-
-/// 这个月用到了、却不进工资条的项目（[`PaySlipExport::unlisted`]）：预置项目之外的，计发的人身上有数的
-/// （文字项有文字）。金额为空的不算用到。
-fn unlisted_items(view: &PayrollView) -> Vec<String> {
-    view.items
-        .iter()
-        .filter(|item| {
-            !item.builtin
-                && !LEFT_CODES.contains(&item.code.as_str())
-                && !RIGHT_CODES.contains(&item.code.as_str())
-        })
-        .filter(|item| {
-            view.lines
-                .iter()
-                .filter(|line| line.included)
-                .any(|line| match item.kind {
-                    PayItemKind::Text => line
-                        .texts
-                        .get(item.code.as_str())
-                        .is_some_and(|text| !text.is_empty()),
-                    _ => line
-                        .amounts
-                        .get(item.code.as_str())
-                        .copied()
-                        .flatten()
-                        .is_some(),
-                })
-        })
-        .map(|item| item.name.clone())
-        .collect()
 }
 
 /// 明细的一栏：左栏（发放、应发和各项代扣）或右栏（个税、合计和实发）。
@@ -140,6 +111,36 @@ struct SlipRow {
     value: SlipValue,
     /// 小计一行加粗，好让人一眼看到应发、合计和实发。
     subtotal: bool,
+}
+
+/// 自己加的工资项目（编码不在两张预置编码表里的）在工资条上的去处：版式（交付分册 1.4）只定了预置项目
+/// 各排在哪一栏，自定义的项目按**金额流向**排进离它最近的那个锚点行之前——发放的排进应发区、扣的排进
+/// 各自的合计区、直接进出实发的排进实发区、文字排在备注前。同一种里按当时工资项目的显示顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    /// 左栏、"应发工资"之前：勾了"计入应发"的发放项和扣减项、自定义的小计。
+    Gross,
+    /// 左栏、"社保合计"之前：计入社保合计的扣减项（没勾"计入应发"）。
+    SocialTotal,
+    /// 右栏、"扣款合计"之前（个税之后）：其它扣款——不进应发、不进社保合计的扣减项。
+    DeductionTotal,
+    /// 右栏、"实发工资"之前、本月的调整款项之前：直接进出实发的发放项和扣减项。
+    Net,
+    /// 右栏、"备注"之前：手工填的文字（备注不列时排在右栏最后）。
+    Remark,
+}
+
+/// 锚点的个数（[`Anchor`] 的取值数）。
+const ANCHOR_COUNT: usize = 5;
+
+impl Anchor {
+    /// 左栏锚点的行插进左栏，其余插进右栏。
+    fn side(self) -> Side {
+        match self {
+            Anchor::Gross | Anchor::SocialTotal => Side::Left,
+            Anchor::DeductionTotal | Anchor::Net | Anchor::Remark => Side::Right,
+        }
+    }
 }
 
 /// 要写进工资条的一笔调整款项（一次性发放、补发补扣、税款差额）。
@@ -209,24 +210,57 @@ fn slip_adjustments(
 /// 明细的两栏（交付分册 1.4）。项目的名称和先后取当时的工资项目（`name`、显示顺序）；金额为空的项目不列
 /// （没填的手工项），填了 0.00 的照列；小计一定列；备注是文字，没填的也不列。大病医疗并成一行，名目取排在前的
 /// 那一项的名称（同工资表的 O 列）；调整款项一行一笔，插在实发工资之前——实发 ＝ 税后 − 工会经费 ＋ 这些款项。
+/// 停用的项目编辑中的月份不列、已封账的照列（`status`，同工资表导出的先例）。
+///
+/// 装配是分段的：单趟按显示顺序走一遍项目，预置项目直接进各自的栏；自己加的项目先按 [`Anchor`] 收进
+/// 桶里，走到锚点行（应发工资、社保合计、扣款合计、实发工资）时再整段插到它前面——不用反复 `Vec::insert`。
 fn detail_rows(
     line: &PayLineView,
     items: &[PayItem],
     adjustments: &[SlipAdjustment],
+    status: PeriodStatus,
 ) -> Result<(Vec<SlipRow>, Vec<SlipRow>), AppError> {
     let mut left = Vec::new();
     let mut right = Vec::new();
+    let mut anchored: [Vec<SlipRow>; ANCHOR_COUNT] = Default::default();
     let mut medical_merged = false;
     for item in items {
         let code = item.code.as_str();
+        // 停用的项目编辑中的月份不列，已封账的照列（预置的项目锁着不能停用，这里是同一条规矩）
+        if item.status != ItemStatus::Active && status != PeriodStatus::Closed {
+            continue;
+        }
+        if !LEFT_CODES.contains(&code) && !RIGHT_CODES.contains(&code) {
+            if item.builtin {
+                // 工号、姓名这类档案栏、年度薪酬那种输入项不进工资条
+                continue;
+            }
+            // 自己加的项目：按属性收进对应的锚点，走到锚点行时再插
+            collect_anchored_row(item, line, &mut anchored);
+            continue;
+        }
         let side = if LEFT_CODES.contains(&code) {
             Side::Left
-        } else if RIGHT_CODES.contains(&code) {
-            Side::Right
         } else {
-            // 工号、姓名这类档案栏、年度薪酬和使用者自己加的项目不进工资条
-            continue;
+            Side::Right
         };
+        // 走到锚点行：先把收着的自定义项目整段插到它前面
+        match code {
+            pay_item::GROSS_PAY => {
+                flush_anchor(Anchor::Gross, &mut anchored, &mut left, &mut right)
+            }
+            pay_item::SOCIAL_TOTAL => {
+                flush_anchor(Anchor::SocialTotal, &mut anchored, &mut left, &mut right)
+            }
+            pay_item::DEDUCTION_TOTAL => {
+                flush_anchor(Anchor::DeductionTotal, &mut anchored, &mut left, &mut right)
+            }
+            pay_item::REMARK => {
+                // 备注没填时这一行不列，收尾还会再冲一次（桶已空，无害）；文字项都排在备注之前
+                flush_anchor(Anchor::Remark, &mut anchored, &mut left, &mut right)
+            }
+            _ => {}
+        }
         // 大病医疗并成一行，排在后的一项不再单独成行
         let is_medical =
             code == pay_item::SOCIAL_MEDICAL || code == pay_item::SOCIAL_CRITICAL_ILLNESS;
@@ -256,8 +290,9 @@ fn detail_rows(
                 None => continue,
             }
         };
-        // 本月的调整款项一行一笔，插在实发工资之前
+        // 本月的调整款项一行一笔，插在实发工资之前；直接进出实发的自定义项目还要排在它们之前
         if code == pay_item::NET_PAY {
+            flush_anchor(Anchor::Net, &mut anchored, &mut left, &mut right);
             for adjustment in adjustments {
                 push_row(
                     side,
@@ -282,7 +317,74 @@ fn detail_rows(
             },
         );
     }
+    // 备注没填（或排在项目清单最后没触发）时把文字项插到右栏末尾
+    flush_anchor(Anchor::Remark, &mut anchored, &mut left, &mut right);
     Ok((left, right))
+}
+
+/// 自己加的项目按属性归到 [`Anchor`]（同一种里按当时的显示顺序——调用方就是按显示顺序走项目的）。
+/// 金额为空的不收（和预置项目同一条规矩）；小计照收，没数时空格子占位；文字有内容才收。
+fn collect_anchored_row(item: &PayItem, line: &PayLineView, anchored: &mut [Vec<SlipRow>]) {
+    let anchor = match item.kind {
+        // 从档案、薪酬标准带过来的输入项不是本月发的钱（年度薪酬那种），不列；
+        // 手工录的输入项按"其余有金额的"处理，排进实发之前的那个区
+        PayItemKind::Input => match item.source {
+            PaySource::Employee | PaySource::Standard => return,
+            _ => Anchor::Net,
+        },
+        PayItemKind::Text => Anchor::Remark,
+        PayItemKind::Subtotal => Anchor::Gross,
+        PayItemKind::Earning | PayItemKind::Deduction => {
+            if item.in_gross {
+                // 发放项、扣减项都一样：进了应发就排进应发区
+                Anchor::Gross
+            } else if item.kind == PayItemKind::Deduction {
+                // 扣减项：勾了"计入社保合计"的排进社保区，其余是其它扣款
+                if item.in_social_total {
+                    Anchor::SocialTotal
+                } else {
+                    Anchor::DeductionTotal
+                }
+            } else {
+                // 不进应发的发放项：直接进出实发
+                Anchor::Net
+            }
+        }
+    };
+    let value = if item.kind == PayItemKind::Text {
+        match line.texts.get(item.code.as_str()) {
+            Some(text) if !text.is_empty() => SlipValue::Text(text.clone()),
+            _ => return,
+        }
+    } else {
+        match line.amounts.get(item.code.as_str()).copied().flatten() {
+            Some(cents) => SlipValue::Cents(cents),
+            None if item.kind == PayItemKind::Subtotal => SlipValue::Empty,
+            None => return,
+        }
+    };
+    anchored[anchor as usize].push(SlipRow {
+        label: item.name.clone(),
+        value,
+        subtotal: item.kind == PayItemKind::Subtotal,
+    });
+}
+
+/// 把收着的自定义项目整段插到锚点行前面：左栏锚点进左栏，其余进右栏。桶是空的就什么都不动。
+fn flush_anchor(
+    anchor: Anchor,
+    anchored: &mut [Vec<SlipRow>; ANCHOR_COUNT],
+    left: &mut Vec<SlipRow>,
+    right: &mut Vec<SlipRow>,
+) {
+    let rows = std::mem::take(&mut anchored[anchor as usize]);
+    if rows.is_empty() {
+        return;
+    }
+    match anchor.side() {
+        Side::Left => left.extend(rows),
+        Side::Right => right.extend(rows),
+    }
 }
 
 /// 把一行放进它那一栏。
@@ -488,12 +590,12 @@ impl HrService {
     /// 没算过的月份报错。版式：段头一行左边"{公司简称} ×年×月工资条"、右边工号、姓名、部门；明细左右两栏并排，
     /// 每栏"项目｜金额"；本月的调整款项（一次性发放、补发补扣、税款差额）一行一笔插在工会经费和实发之间，
     /// 段尾右侧留"签字："。项目的名称和顺序取当时的工资项目，改了名工资条跟着变；金额为空的项目不列，
-    /// 填了 0.00 的照列，小计一定列。不放身份证号、不放银行卡号。
+    /// 填了 0.00 的照列，小计一定列；自己加的项目按属性归栏（[`Anchor`]），停用的项目编辑中不列、已封账照列。
+    /// 不放身份证号、不放银行卡号。
     ///
     /// `path` 没带扩展名时补 `.xlsx`。写完文件记一条操作日志（`export` / `pay_period`），摘要"导出 ×× 工资条：N 人"
     /// 不含金额、不含路径；写失败不记。
     ///
-    /// 返回写了几个人，和这个月用到了却不进工资条的项目（自己加的项目，[`PaySlipExport::unlisted`]）。
     /// 一个人都没计发的月份不导出（写出一张空表没有意义），报错说明原因。
     pub fn export_pay_slips(
         &self,
@@ -523,6 +625,7 @@ impl HrService {
                     adjustments
                         .get(&line.employee_id)
                         .map_or(&[][..], Vec::as_slice),
+                    view.period.status,
                 )?;
                 Ok(SlipSection {
                     people: format!(
@@ -540,7 +643,6 @@ impl HrService {
                 view.period.month.display()
             )));
         }
-        let unlisted = unlisted_items(&view);
         let count = sections.len();
 
         let month_text = month_text(view.period.month);
@@ -566,9 +668,6 @@ impl HrService {
                 "",
             )
         })?;
-        Ok(PaySlipExport {
-            people: count,
-            unlisted,
-        })
+        Ok(PaySlipExport { people: count })
     }
 }

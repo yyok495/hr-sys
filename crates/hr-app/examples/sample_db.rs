@@ -34,7 +34,7 @@ fn main() {
         );
         println!("填了参数：{}", result.filled_parameters.join("、"));
         if result.payroll.is_empty() {
-            // 跳过工资示例时原因在结果里（两个演示月份都在，或者库里已经有别的工资月份）
+            // 跳过工资示例时原因在结果里（编辑中和已封账的演示月份都在，或者库里已经有别的工资月份）
             if let Some(reason) = result.payroll_skipped {
                 println!("工资示例：{reason}");
             } else {

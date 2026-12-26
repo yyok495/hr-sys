@@ -148,6 +148,22 @@ impl HrService {
                 picked.push((order, number, employee, records));
             }
             picked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            // WP33：内退名册的两个金额不再读内退信息表——税前取现行薪酬标准的每月金额，
+            // 税后取最近一期已封账工资表的实发，都算到截止日所在的月；其余名册不用
+            let month = hr_domain::pay_model::PayMonth::of(cutoff);
+            let early_amounts = if kind == RosterKind::EarlyRetired {
+                picked
+                    .iter()
+                    .map(|(_, _, employee, _)| {
+                        Ok((
+                            crate::pay::standards::standard_amount_on(storage, employee.id, month)?,
+                            crate::pay::closing::latest_closed_net_in(storage, employee.id, month)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<(Option<i64>, Option<i64>)>, AppError>>()?
+            } else {
+                vec![(None, None); picked.len()]
+            };
             let (rows, people): (Vec<_>, Vec<_>) = picked
                 .iter()
                 .enumerate()
@@ -163,6 +179,7 @@ impl HrService {
                             .filter(|track| !track.is_empty())
                             .map(|track| ctx.names.dict(codes::dict::JOB_TRACK, track))
                     });
+                    let (early_amount, early_net) = early_amounts[index];
                     let person = RosterPerson {
                         employee,
                         unit_name: &ctx.names.unit_name(employee.input.unit_id),
@@ -175,6 +192,8 @@ impl HrService {
                         qualifications: &records.qualifications,
                         departure: records.departure.as_ref(),
                         early_retirement: records.early_retirement.as_ref(),
+                        early_retirement_amount_cents: early_amount,
+                        early_retirement_net_cents: early_net,
                         assessments: &records.assessments,
                     };
                     let row = roster::build_row(kind, &person, &ctx, &options, index as u32 + 1);

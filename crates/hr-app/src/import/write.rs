@@ -196,8 +196,21 @@ fn write_person(
     }
     if let Some(mut record) = records.early_retirement.clone() {
         record.employee_id = id;
+        // 库里已有内退记录的人不更新（一期起就这样），也就不会生成薪酬标准
         if repo::records::early_retirement(tx, id, false)?.is_none() {
             repo::records::insert_early_retirement(tx, &mut record, at, by)?;
+            // WP33：税前数有值时用它生成一条"固定月金额"的薪酬标准（和办内退的用例同一主体）；
+            // 生成失败让整个导入撤销。校验阶段已经预查过重叠，正常走不到这一步失败
+            if let Some(cents) = record.allowance_before_tax_cents {
+                let actor = crate::pay::periods::Actor { at, operator: by };
+                crate::pay::standards::from_early_retirement_in(
+                    tx,
+                    &actor,
+                    id,
+                    record.start_date,
+                    cents,
+                )?;
+            }
         }
     }
     Ok(())
