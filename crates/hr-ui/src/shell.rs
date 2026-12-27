@@ -46,8 +46,8 @@ use crate::theme;
 const APP_NAME: &str = "HR_SYS";
 /// 标题栏和侧栏品牌区里跟在应用名后面的说明。
 const APP_TAGLINE: &str = "人事管理系统";
-/// 程序版本（状态栏）。
-const APP_VERSION: &str = "v0.1.0";
+/// 程序版本（状态栏）：取自程序的版本号，升版本只改工作区 `Cargo.toml` 里的 `[workspace.package]`。
+const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// 全局搜索框的元素编号。
 const SEARCH_ID: &str = "global-search";
 /// 到期提醒按钮的元素编号。

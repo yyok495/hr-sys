@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "HR_SYS"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui-kit",
  "hr-app",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "hr-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "calamine",
  "hr-domain",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "hr-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "jiff 1.1.0",
  "rust_decimal",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "hr-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hr-domain",
  "rusqlite",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "hr-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui-kit",
  "hr-app",
@@ -5430,7 +5430,7 @@ dependencies = [
 
 [[package]]
 name = "p0-validation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "calamine",
