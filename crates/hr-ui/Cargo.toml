@@ -17,6 +17,9 @@ hr-domain = { path = "../hr-domain" }
 gpui-kit = { workspace = true, features = ["test-support"] }
 # 照片测试现画编造的图片
 image = { workspace = true }
+# 缴费参数页的用例要往库里直接写旧版（v0.1.0）格式的参数记录——那个键已经不再登记，经服务层存不进去；
+# 只在测试构建里用，工作区自己的 crate（hr-app 本来就依赖它），不是新的外部依赖
+hr-storage = { path = "../hr-storage" }
 
 [lints]
 workspace = true

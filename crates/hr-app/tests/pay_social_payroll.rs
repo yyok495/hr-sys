@@ -369,7 +369,7 @@ fn an_enabled_month_computes_the_deductions_from_enrollment_and_base() {
     assert!(view.problems.is_empty(), "{:?}", view.problems);
     assert!(view.warnings.is_empty(), "{:?}", view.warnings);
     // 甲、乙的社保四险都按下限 4,403.00 算：养老 352.24、失业 13.21、医疗 88.06、大病 1.00；
-    // 公积金用自己那套上下限（一类区下限 2,270.00）：乙的 4,000.00 不截断 → 200.00，
+    // 公积金用自己那套上下限（本单位的一个下限，参考值按一类区 2,270.00）：乙的 4,000.00 不截断 → 200.00，
     // 甲的 4,403.00 → 220.15 → 到元 220.00
     for (who, hpf, total, label) in [
         (jia, 22_000i64, 67_451i64, "甲"),
@@ -464,6 +464,90 @@ fn a_rate_version_applies_from_its_effective_month() {
     );
 }
 
+/// v0.1.0 留下的库：公积金上下限按三个档位存，另有两版"本单位用哪一档"（2026-01 起一类区、2027-03 起二类区）。
+/// 升级之后不改库，算出来的数不变：下限按缴费月份当月的档位定，和旧版程序一个数；
+/// 另存一版现行存法的（2027-03 起上限 + 一个下限）之后，从那个月起只看新的一版，更早的月份照旧。
+#[test]
+fn a_legacy_database_with_three_hpf_tiers_computes_the_same_amounts() {
+    let f = Fixture::new("legacy_tiers");
+    f.seed_rules_except(&["social.hpf_"]);
+    let legacy = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+    let put = |key: &str, effective: &str, value: &str| {
+        f.raw(|conn| {
+            let mut rule = PayRule {
+                id: PayRuleId(0),
+                rule_key: key.to_string(),
+                effective_from: hr_domain::dates::YearMonth::parse(effective)
+                    .expect("测试年月有效"),
+                value_text: value.to_string(),
+                note: String::new(),
+                voided: false,
+            };
+            repo::pay::insert_pay_rule(conn, &mut rule, AT, BY).expect("写旧版的记录");
+        })
+    };
+    put(pay_rule::keys::HPF_BOUNDS, "2026-01", legacy);
+    put(pay_rule::keys::HPF_DISTRICT, "2026-01", "class1");
+    put(pay_rule::keys::HPF_DISTRICT, "2027-03", "class2");
+    let jia = f.person("T0001", "测试甲");
+    f.enroll(jia, Some("1,000.00")); // 低于任何一个档的下限：按下限算
+    enable_auto(&f);
+    f.create_calculated(LAST_MONTH, LAST_MONTH_PAY_DATE);
+    f.create_calculated(MONTH, MONTH_PAY_DATE);
+
+    // 2027-02：一类区下限 2,270.00 × 5% = 113.50 → 到元 114.00
+    let view = f.view(LAST_MONTH);
+    assert!(view.problems.is_empty(), "{:?}", view.problems);
+    assert_eq!(
+        amount(&view, jia, pay_item::SOCIAL_HPF),
+        Some(11_400),
+        "上月按一类区的下限"
+    );
+    // 2027-03：二类区下限 2,120.00 × 5% = 106.00
+    let view = f.view(MONTH);
+    assert!(view.problems.is_empty(), "{:?}", view.problems);
+    assert_eq!(
+        amount(&view, jia, pay_item::SOCIAL_HPF),
+        Some(10_600),
+        "本月按二类区的下限"
+    );
+
+    // 参数清单给界面的是定下来的那一个下限（不是三档的原文）：按今天那个月的档位定，
+    // 所以是一类区或二类区的数，看用例在 2027-03 之前还是之后跑
+    let shown = f
+        .service
+        .pay_rules()
+        .expect("读参数清单")
+        .into_iter()
+        .find(|view| view.key == pay_rule::keys::HPF_BOUNDS)
+        .expect("清单里应当有公积金上下限");
+    assert!(shown.current_is_legacy, "库里那一版还是旧版的存法");
+    let current = shown.current.expect("有现行的一版").value_text;
+    assert!(
+        current == r#"{"upper":"32543.00","lower":"2270.00"}"#
+            || current == r#"{"upper":"32543.00","lower":"2120.00"}"#,
+        "定下来的那一个下限：{current}"
+    );
+
+    // 另存一版现行存法的（2027-03 起，下限 2,000.00）：本月重算按新的一版，上月照旧
+    put(
+        pay_rule::keys::HPF_BOUNDS,
+        "2027-03",
+        r#"{"upper":"32543.00","lower":"2000.00"}"#,
+    );
+    f.calculate(MONTH);
+    // 2,000.00 × 5% = 100.00
+    assert_eq!(
+        amount(&f.view(MONTH), jia, pay_item::SOCIAL_HPF),
+        Some(10_000)
+    );
+    assert_eq!(
+        amount(&f.view(LAST_MONTH), jia, pay_item::SOCIAL_HPF),
+        Some(11_400),
+        "上月不受影响"
+    );
+}
+
 /// `own` 而缺基数：这个人进"算不出来"，那一格是空的，别人照算。
 #[test]
 fn own_without_a_base_goes_to_problems_and_the_cell_stays_empty() {
@@ -504,11 +588,11 @@ fn own_without_a_base_goes_to_problems_and_the_cell_stays_empty() {
 }
 
 /// 没启用的库（第 1 步的样子）：K～P 照旧手工录，计算不报错、不碰社保——
-/// 连十个社保参数一版都没有的库也一样（K～P 是手工项，计算根本不读参数）。
+/// 连九个社保参数一版都没有的库也一样（K～P 是手工项，计算根本不读参数）。
 #[test]
 fn a_step1_style_month_keeps_the_manual_entries_and_no_errors() {
     let f = Fixture::new("step1_style");
-    // 十个 `social.*` 键一个版本都不登
+    // 九个 `social.*` 键一个版本都不登
     f.seed_rules_except(&[pay_rule::keys::SOCIAL_PREFIX]);
     let jia = f.person("T0001", "测试甲");
     f.create(MONTH, MONTH_PAY_DATE);

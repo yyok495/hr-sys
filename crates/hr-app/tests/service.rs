@@ -2750,7 +2750,7 @@ fn sample_people_can_be_topped_up_into_an_existing_database() {
         "全部示例员工，含已作废的那一个"
     );
     // WP39 之后示例数据还填工资规则的演示参数（交付分册 3.6）：退休两项在前，登记清单的全部键跟着——
-    // 二期第 2 步起清单里还有社保的十个键（参考值就是示例要填的昆明数），demo_rules 一并填上
+    // 二期第 2 步起清单里还有社保的九个键（参考值就是示例要填的昆明数），demo_rules 一并填上
     assert!(
         first
             .filled_parameters

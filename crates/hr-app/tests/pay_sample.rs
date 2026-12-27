@@ -1115,7 +1115,6 @@ fn the_social_scenarios_each_have_their_person_in_the_sample() {
         current_of("social.critical_illness"),
         r#"{"unit":"37.70","person":"1.00"}"#
     );
-    assert_eq!(current_of("social.hpf_district"), "class1");
 
     // 换挡的两版上下限（第 7 条的参数基础）：现行是 2026-09 起的 2026 年度数，前面还有一版换挡前的旧数
     let bounds = rules
@@ -1149,10 +1148,28 @@ fn the_social_scenarios_each_have_their_person_in_the_sample() {
         hpf.current.as_ref().expect("设置过了").effective_from,
         switch_month
     );
+    // 公积金上下限只存本单位的一个下限（示例按一类区）；2026-12-27 起不再分档、没有"用哪一档"的参数
+    assert_eq!(
+        hpf.current.as_ref().map(|rule| rule.value_text.as_str()),
+        Some(r#"{"upper":"32543.00","lower":"2270.00"}"#)
+    );
+    assert!(!hpf.current_is_legacy, "新生成的示例库是现行的存法");
     assert_eq!(
         hpf.versions.len(),
         2,
         "公积金上下限也是两版（年初的旧数 + 9 月起的新数）"
+    );
+    assert_eq!(
+        hpf.versions
+            .iter()
+            .find(|rule| rule.effective_from != switch_month)
+            .map(|rule| rule.value_text.as_str()),
+        Some(r#"{"upper":"32470.00","lower":"2170.00"}"#),
+        "换挡前用 2025 年度的数（一类区的下限）"
+    );
+    assert!(
+        !rules.iter().any(|view| view.key == "social.hpf_district"),
+        "「本单位公积金下限用哪一档」不再登记，清单里没有它"
     );
 }
 

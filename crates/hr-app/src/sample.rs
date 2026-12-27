@@ -1179,7 +1179,7 @@ pub fn top_up(storage: &mut Storage, at: &str, by: &str) -> Result<TopUp, Storag
 pub struct TopUp {
     /// 补进去的示例员工的姓名，按示例的顺序。
     pub added: Vec<&'static str>,
-    /// 库里原来没有、这次填上的示例参数（工资规则 + 社保的十个键）。
+    /// 库里原来没有、这次填上的示例参数（工资规则 + 社保的九个键）。
     pub filled_parameters: Vec<&'static str>,
     /// 这次补上的工资示例的月份（"YYYY-MM 已封账""YYYY-MM 编辑中"；补缺幂等、两次都在时是空）。
     pub payroll: Vec<String>,

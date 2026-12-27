@@ -3,12 +3,16 @@
 //!
 //! 三样东西：
 //!
-//! - **参数的值文本 ⇄ 行**（`parse_*` / `format_*`）：十个 `social.*` 键全是结构化的 JSON 或选择项，
+//! - **参数的值文本 ⇄ 行**（`parse_*` / `format_*`）：九个 `social.*` 键全是结构化的 JSON，
 //!   界面上的编辑器和历史版本对话框只能用这里的函数，不自己拼 JSON（同 `pay_rule` 里三个结构化键的做法——
 //!   金额在 JSON 里是十进制元文本，不是 JSON 数字，红线 6）。`parse_*` 顺带做校验。
 //! - **取好装成的类型**（[`SocialParams`]）：由 `pay_rule::resolve` 按缴费月份（归期 [`pay_rule::RuleScope::Contribution`]）
-//!   装进 `PayRuleSet.social`。十个键**全部有版本**才是 `Some`——缺任何一个都按"参数没设置齐"处理，
+//!   装进 `PayRuleSet.social`。九个键**全部有版本**才是 `Some`——缺任何一个都按"参数没设置齐"处理，
 //!   让人进"算不出来"，不拿半套参数猜着算（0.4"缺参数不炸"）。
+//! - **旧库的公积金三档**（2026-12-27 起不分档）：v0.1.0 把公积金下限按昆明的三个区类分档存，
+//!   另有一个参数选"本单位用哪一档"；现在只存本单位的一个下限，那两个东西都不再登记。旧库里的记录
+//!   不删不改写，读得到：[`parse_social_hpf_bounds`] 认新旧两种存法，[`hpf_bounds_in_month`] 把旧的那一种
+//!   按当时的档位定成本单位的一个下限。
 //! - **计算函数**：[`contribution`]（截断 → 精确乘）、[`round_product`]（按项目取整）、[`critical_illness_person`]、
 //!   [`unit_contribution`]（单位部分，只在缴费明细表出现）。金额一律整数"分" ＋ [`Decimal`]，禁止浮点（红线 6）；
 //!   取整只在最后一步做一次（总纲 2.2），到元、到十元用的取整函数和工会经费是同一个（`payroll::round_decimal_to_multiple`）。
@@ -31,8 +35,10 @@ use crate::pay_rule::keys;
 // 十进制数或整数"分"超出能计算的范围时的说明（领域分册 1.4，与 payroll_run 同一句）。
 const OUT_OF_RANGE: &str = "金额超出系统能计算的范围";
 
-/// 本单位公积金下限用哪一档（`social.hpf_district` 的取值；0.3 假设 5：默认"一类区"，
-/// 本单位实际属哪一类区未核实，由使用者录）。
+/// 旧版程序（v0.1.0）里"本单位公积金下限用哪一档"的取值（`social.hpf_district` 的存库文字）。
+/// 公积金的下限现在只存本单位的一个数，这个参数不再登记（2026-12-27 使用者定：不分档，全国通用）；
+/// 留着它只是为了读旧库——那时「公积金缴存基数上下限」存着三个档位的下限，用哪一档看这个参数当月的那一版
+/// （[`hpf_bounds_in_month`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HpfDistrict {
     /// 一类区（昆明主城区：五华、盘龙、西山、官渡、呈贡、晋宁、安宁市、嵩明县）。
@@ -51,7 +57,7 @@ impl HpfDistrict {
         HpfDistrict::Class3,
     ];
 
-    /// 存库用的文字（`pay_rule` 选择项的编码）。
+    /// 存库用的文字（旧版 `pay_rule` 选择项的编码）。
     pub const fn as_str(self) -> &'static str {
         match self {
             HpfDistrict::Class1 => "class1",
@@ -100,9 +106,11 @@ pub struct Bounds {
     pub upper_cents: i64,
 }
 
-/// 公积金的上下限：三个档位的下限都带着，用哪一档由 `social.hpf_district` 决定（昆明参考第 4 节）。
+/// 旧版程序（v0.1.0）存的公积金上下限：三个档位的下限都带着（昆明的下限跟着最低工资标准的区类走）。
+/// 现在的存法只有本单位的一个下限（[`Bounds`]）；读到这一种时按当时的 `social.hpf_district` 取
+/// [`HpfTiers::lower_for`]，见 [`hpf_bounds_in_month`]。只读不写：新保存的一律是现在这一种。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HpfBounds {
+pub struct HpfTiers {
     pub upper_cents: i64,
     /// 一类区的下限（值文本里的 `lower` 栏）。
     pub lower_class1: i64,
@@ -110,7 +118,7 @@ pub struct HpfBounds {
     pub lower_class3: i64,
 }
 
-impl HpfBounds {
+impl HpfTiers {
     /// 本单位那一档的下限。
     pub fn lower_for(self, district: HpfDistrict) -> i64 {
         match district {
@@ -119,6 +127,15 @@ impl HpfBounds {
             HpfDistrict::Class3 => self.lower_class3,
         }
     }
+}
+
+/// `social.hpf_bounds` 的值文本解出来是哪一种存法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HpfBoundsValue {
+    /// 现行的存法：上限加本单位的一个下限（和四个社保险种的上下限同一种写法）。
+    Single(Bounds),
+    /// 旧版程序（v0.1.0）的存法：三个档位的下限都存着，见 [`HpfTiers`]。
+    Tiered(HpfTiers),
 }
 
 /// 大病医疗的固定加项（答复④）：个人部分每月固定金额、不乘基数；单位部分只在缴费明细表出现。
@@ -138,19 +155,19 @@ pub struct SocialParams {
     pub rates: BTreeMap<String, KindRates>,
     /// 养老、失业、医疗（含生育）、工伤四个险种共用的基数上下限（云南口径，昆明参考第 2 节）。
     pub insurance_bounds: Bounds,
-    /// 公积金的上下限（下限按档位取，见 [`bounds_of`]）。
-    pub hpf_bounds: HpfBounds,
-    /// 本单位公积金下限用哪一档（`social.hpf_district` 的取值）。
-    pub hpf_district: HpfDistrict,
+    /// 公积金的上下限：下限是本单位的那一个数。旧库按三个档位存的，这里已经是按当月档位定下来的那一个
+    /// （见 [`bounds_of`]、[`hpf_bounds_in_month`]）。
+    pub hpf_bounds: Bounds,
     /// 大病医疗的固定加项。
     pub critical_illness: CriticalIllness,
 }
 
 // ---------- 按缴费月份装参数（pay_rule::resolve 调用） ----------
 
-/// 社保的十个键。`is_for_calculation` 不含它们（缺版本不报"还没有设置"），归期是缴费月份；
+/// 社保的九个键。`is_for_calculation` 不含它们（缺版本不报"还没有设置"），归期是缴费月份；
 /// 取版、校验、装 [`SocialParams`] 都按这份清单，改键名只改这一处。
-const SOCIAL_KEYS: [&str; 10] = [
+/// 旧版的 `social.hpf_district` 不在其中（不再登记），只在 [`hpf_bounds_in_month`] 里读旧库时找。
+const SOCIAL_KEYS: [&str; 9] = [
     keys::RATE_PENSION,
     keys::RATE_UNEMPLOYMENT,
     keys::RATE_MEDICAL,
@@ -160,15 +177,17 @@ const SOCIAL_KEYS: [&str; 10] = [
     keys::BASE_BOUNDS,
     keys::HPF_BOUNDS,
     keys::CRITICAL_ILLNESS,
-    keys::HPF_DISTRICT,
 ];
 
 /// 按缴费月份取齐社保参数（二期第 2 步开发方案 1.2 的"两分支"）：
 ///
-/// - 十个键**一个版本都没有** → `Ok(None)`（旧快照、没启用自动计算的库走这条路，计算里根本不碰社保）；
+/// - 九个键**一个版本都没有** → `Ok(None)`（旧快照、没启用自动计算的库走这条路，计算里根本不碰社保）；
 /// - **有版本但值不对** → 整月报错（`field` 是键，文字指向缴费参数页）；
 /// - 有版本但不齐（部分键还没存）→ 也是 `Ok(None)`，让人进"算不出来"、文字指去缴费参数页——
 ///   不拿半套参数猜着算。已有的版本照样校验，坏值藏不住。
+///
+/// 旧库的公积金上下限存着三个档位时，本单位的下限按当月的 `social.hpf_district` 定（[`hpf_bounds_in_month`]）；
+/// 找不到那一版记录的（那时本来也算不出来）和缺参数一样是 `Ok(None)`，不拿某一档猜着算。
 ///
 /// `contribution_month` 是缴费月份；缴费月份默认等于工资月份（二期方案 5.8），调用方传工资月份即可。
 ///
@@ -186,8 +205,7 @@ pub fn assemble(
     // 有版本但值不对在这里就报错，哪怕最后装不成 SocialParams
     let mut rates = BTreeMap::new();
     let mut insurance_bounds: Option<Bounds> = None;
-    let mut hpf_bounds: Option<HpfBounds> = None;
-    let mut hpf_district: Option<HpfDistrict> = None;
+    let mut hpf_bounds: Option<Bounds> = None;
     let mut critical_illness: Option<CriticalIllness> = None;
     let mut missing: Vec<&str> = Vec::new();
     for key in SOCIAL_KEYS {
@@ -210,19 +228,27 @@ pub fn assemble(
                 rates.insert(kind.as_str().to_string(), kind_rates);
             }
             ParsedValue::Bounds(bounds) => insurance_bounds = Some(bounds),
-            ParsedValue::HpfBounds(bounds) => hpf_bounds = Some(bounds),
+            ParsedValue::HpfBounds(HpfBoundsValue::Single(bounds)) => hpf_bounds = Some(bounds),
+            // 旧库的三个档位：上面只是校验过它合法，本单位用哪一档要配着当月的档位记录，下面再定
+            ParsedValue::HpfBounds(HpfBoundsValue::Tiered(_)) => {}
             ParsedValue::CriticalIllness(illness) => critical_illness = Some(illness),
-            ParsedValue::District(district) => hpf_district = Some(district),
         }
     }
     if !missing.is_empty() {
         return Ok(None);
     }
+    let hpf_bounds = match hpf_bounds {
+        Some(bounds) => bounds,
+        None => match hpf_bounds_at(rules, contribution_month)? {
+            Some(bounds) => bounds,
+            // 旧库存着三个档位、却没有当月"用哪一档"的记录：那时本来就算不出来，照旧是 None
+            None => return Ok(None),
+        },
+    };
     Ok(Some(SocialParams {
         rates,
         insurance_bounds: insurance_bounds.expect("上下限那一步已装"),
-        hpf_bounds: hpf_bounds.expect("公积金上下限那一步已装"),
-        hpf_district: hpf_district.expect("档位那一步已装"),
+        hpf_bounds,
         critical_illness: critical_illness.expect("大病固定加项那一步已装"),
     }))
 }
@@ -231,9 +257,8 @@ pub fn assemble(
 enum ParsedValue {
     Rate(SocialKind, KindRates),
     Bounds(Bounds),
-    HpfBounds(HpfBounds),
+    HpfBounds(HpfBoundsValue),
     CriticalIllness(CriticalIllness),
-    District(HpfDistrict),
 }
 
 fn parse_value(key: &'static str, value: &str) -> Result<ParsedValue, DomainError> {
@@ -267,7 +292,6 @@ fn parse_value(key: &'static str, value: &str) -> Result<ParsedValue, DomainErro
         keys::CRITICAL_ILLNESS => Ok(ParsedValue::CriticalIllness(parse_critical_illness(
             key, value,
         )?)),
-        keys::HPF_DISTRICT => Ok(ParsedValue::District(parse_hpf_district(key, value)?)),
         _ => Err(DomainError::general(format!(
             "「{key}」不是社保的键，装不成社保参数"
         ))),
@@ -306,7 +330,8 @@ struct BoundsJson {
     lower: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 旧版程序（v0.1.0）存的公积金上下限的形状：三个档位的下限都带着。只用来读旧库，不再写出。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HpfBoundsJson {
     upper: String,
@@ -448,12 +473,26 @@ pub fn format_social_bounds(bounds: &Bounds) -> String {
     serde_json::to_string(&row).expect("上下限的行只有字符串，序列化不会失败")
 }
 
-/// 公积金上下限的值文本 → 行：`{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}`。
-/// `lower` 是一类区的下限；四栏都要有值，上限不小于三个下限。
-pub fn parse_social_hpf_bounds(key: &'static str, value: &str) -> Result<HpfBounds, DomainError> {
+/// `social.hpf_bounds` 的值文本 → 上下限。新旧两种存法都认：
+/// - 现行（2026-12-27 起）：`{"upper":"32543.00","lower":"2270.00"}`，本单位的一个下限，写法同 [`parse_social_bounds`]；
+/// - 旧版（v0.1.0）：`{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}`，
+///   `lower` 是一类区的下限，四栏都要有值、上限不小于三个下限。
+///
+/// 读到旧版的那一种时"本单位用哪一档"这里不管（见 [`hpf_bounds_at`]）。两种都不是时报的是现行写法的错。
+pub fn parse_social_hpf_bounds(
+    key: &'static str,
+    value: &str,
+) -> Result<HpfBoundsValue, DomainError> {
+    // 形状是旧版的三档就按旧版校验、报它的错；两种形状都不是，报的是现行写法的错
+    if let Ok(row) = serde_json::from_str::<HpfBoundsJson>(value) {
+        return check_hpf_tiers(key, &row).map(HpfBoundsValue::Tiered);
+    }
+    parse_social_bounds(key, value).map(HpfBoundsValue::Single)
+}
+
+/// 旧版那一种存法的四个栏：都要有值，上限不小于三个下限（只读旧库）。
+fn check_hpf_tiers(key: &'static str, row: &HpfBoundsJson) -> Result<HpfTiers, DomainError> {
     let label = label_of(key);
-    let row: HpfBoundsJson =
-        serde_json::from_str(value).map_err(|error| shape_error(key, label, error))?;
     let upper_cents = required_cents(key, "上限", &row.upper)?;
     let lower_class1 = required_cents(key, "一类区下限", &row.lower)?;
     let lower_class2 = required_cents(key, "二类区下限", &row.lower_class2)?;
@@ -470,7 +509,7 @@ pub fn parse_social_hpf_bounds(key: &'static str, value: &str) -> Result<HpfBoun
             ));
         }
     }
-    Ok(HpfBounds {
+    Ok(HpfTiers {
         upper_cents,
         lower_class1,
         lower_class2,
@@ -478,15 +517,87 @@ pub fn parse_social_hpf_bounds(key: &'static str, value: &str) -> Result<HpfBoun
     })
 }
 
-/// 公积金上下限的行 → 值文本。不校验。
-pub fn format_social_hpf_bounds(bounds: &HpfBounds) -> String {
-    let row = HpfBoundsJson {
-        upper: plain_yuan(bounds.upper_cents),
-        lower: plain_yuan(bounds.lower_class1),
-        lower_class2: plain_yuan(bounds.lower_class2),
-        lower_class3: plain_yuan(bounds.lower_class3),
+/// 按缴费月份取本单位的公积金上下限，新旧两种存法都认。这个月没有版本是 `Ok(None)`；
+/// 旧版的三个档位按**同一个月**有效的 `social.hpf_district` 定下限（和旧版程序算的时候一样），
+/// 没有那一版也是 `Ok(None)`。有版本但值不对才报错（`field` 是键）。
+pub fn hpf_bounds_at(rules: &[PayRule], month: YearMonth) -> Result<Option<Bounds>, DomainError> {
+    let Some(version) = pay_rule::effective(rules, keys::HPF_BOUNDS, month) else {
+        return Ok(None);
     };
-    serde_json::to_string(&row).expect("公积金上下限的行只有字符串，序列化不会失败")
+    hpf_bounds_in_month(rules, version, month)
+}
+
+/// `month` 这个月用到的公积金上下限还是旧版的三档时，同一个月有效的 `social.hpf_district` 那一版；
+/// 现行的存法、或者根本没有档位记录时是 `None`。
+///
+/// 算工资取参数是按登记清单逐键取的，而档位那一键已经不再登记——不给计算带着它，[`assemble`] 就定不下
+/// 本单位的下限、旧库整月"算不出来"（2026-12-27 端到端的测试抓到过）。`hr-app` 的 `calculation_rules` 靠它补上。
+pub fn legacy_district_version(
+    rules: &[PayRule],
+    month: YearMonth,
+) -> Result<Option<&PayRule>, DomainError> {
+    let Some(bounds) = pay_rule::effective(rules, keys::HPF_BOUNDS, month) else {
+        return Ok(None);
+    };
+    match parse_social_hpf_bounds(keys::HPF_BOUNDS, bounds.value_text.trim())? {
+        HpfBoundsValue::Single(_) => Ok(None),
+        HpfBoundsValue::Tiered(_) => Ok(pay_rule::effective(rules, keys::HPF_DISTRICT, month)),
+    }
+}
+
+/// 某一版公积金上下限放到 `month` 这个月，是本单位的哪一个上下限。现行的存法哪个月都一样；
+/// 旧版的三个档位看 `month` 这个月有效的 `social.hpf_district`（作废的记录跳过），没有那一版是 `Ok(None)`——
+/// 不拿某一档猜着算。历史版本表显示某一版时用它（见 `hr-app` 的 `pay_rule_views`）。
+pub fn hpf_bounds_in_month(
+    rules: &[PayRule],
+    version: &PayRule,
+    month: YearMonth,
+) -> Result<Option<Bounds>, DomainError> {
+    match parse_social_hpf_bounds(keys::HPF_BOUNDS, version.value_text.trim())? {
+        HpfBoundsValue::Single(bounds) => Ok(Some(bounds)),
+        HpfBoundsValue::Tiered(tiers) => {
+            let Some(district) = pay_rule::effective(rules, keys::HPF_DISTRICT, month) else {
+                return Ok(None);
+            };
+            let district = parse_hpf_district(keys::HPF_DISTRICT, district.value_text.trim())?;
+            Ok(Some(Bounds {
+                upper_cents: tiers.upper_cents,
+                lower_cents: tiers.lower_for(district),
+            }))
+        }
+    }
+}
+
+/// 写进封账快照（`pay_period.rule_versions_json`）的公积金上下限值文本：现行的存法原样带出；
+/// 旧版的三个档位换成按 `month` 那个月定下来的本单位上下限（现在的写法），以后照着快照复算不用再找
+/// 档位的记录。定不下来的（没有档位记录）原样带出——那时装参数本来就是 `None`。
+pub fn hpf_snapshot_text(
+    rules: &[PayRule],
+    version: &PayRule,
+    month: YearMonth,
+) -> Result<String, DomainError> {
+    match parse_social_hpf_bounds(keys::HPF_BOUNDS, version.value_text.trim())? {
+        HpfBoundsValue::Single(_) => Ok(version.value_text.clone()),
+        HpfBoundsValue::Tiered(_) => Ok(hpf_bounds_in_month(rules, version, month)?.map_or_else(
+            || version.value_text.clone(),
+            |bounds| format_social_bounds(&bounds),
+        )),
+    }
+}
+
+/// 新存的一版公积金上下限只收现行的存法（上限加本单位的一个下限）。旧版按三个档位存的那一种，
+/// 库里已有的照旧读得出来（[`parse_social_hpf_bounds`]、`pay_rule::validate_rule` 新旧都认），但不再往里存。
+pub fn check_new_hpf_bounds(key: &'static str, value: &str) -> Result<(), DomainError> {
+    match parse_social_hpf_bounds(key, value)? {
+        HpfBoundsValue::Single(_) => Ok(()),
+        HpfBoundsValue::Tiered(_) => Err(DomainError::new(
+            key,
+            format!(
+                "「{}」现在只存上限和本单位的一个下限，不再按三个档位存；请填本单位所在区类的下限",
+                label_of(key)
+            ),
+        )),
+    }
 }
 
 /// 大病固定加项的值文本 → 行：`{"unit":"37.70","person":"1.00"}`，两栏都要有值、不为负。
@@ -512,15 +623,19 @@ pub fn format_critical_illness(illness: &CriticalIllness) -> String {
     serde_json::to_string(&row).expect("大病固定加项的行只有字符串，序列化不会失败")
 }
 
-/// `social.hpf_district` 的值文本 → 档位：只能是 class1 / class2 / class3。
+/// 旧版那个参数在登记清单里的名称（现在不在清单里了，报错文字还要用它）。
+const LEGACY_DISTRICT_LABEL: &str = "本单位公积金下限用哪一档";
+
+/// 旧版 `social.hpf_district` 的值文本 → 档位：只能是 class1 / class2 / class3。读旧库用，新的值不再存。
 pub fn parse_hpf_district(key: &'static str, value: &str) -> Result<HpfDistrict, DomainError> {
     let text = value.trim();
     HpfDistrict::from_code(text).ok_or_else(|| {
         DomainError::new(
             key,
             format!(
-                "「{}」只能是「一类区」「二类区」「三类区」之一（写成 class1 / class2 / class3），现在填的是「{text}」",
-                label_of(key)
+                "旧版存的「{LEGACY_DISTRICT_LABEL}」只能是 class1 / class2 / class3，现在存的是「{text}」；\
+                 请到缴费参数里把「{}」重新保存一遍",
+                label_of(keys::HPF_BOUNDS)
             ),
         )
     })
@@ -535,13 +650,11 @@ fn plain_yuan(cents: i64) -> String {
 
 // ---------- 计算 ----------
 
-/// 一个险种算个人部分要用的上下限：四个社保险种共用一套（云南口径），公积金按本单位的档位取下限。
+/// 一个险种算个人部分要用的上下限：四个社保险种共用一套（云南口径），公积金用本单位的那一个下限
+/// （旧库按档位存的，装参数时已经定下来了）。
 pub fn bounds_of(params: &SocialParams, kind: SocialKind) -> Bounds {
     match kind {
-        SocialKind::Hpf => Bounds {
-            lower_cents: params.hpf_bounds.lower_for(params.hpf_district),
-            upper_cents: params.hpf_bounds.upper_cents,
-        },
+        SocialKind::Hpf => params.hpf_bounds,
         SocialKind::Pension
         | SocialKind::Medical
         | SocialKind::Unemployment
@@ -655,13 +768,7 @@ mod tests {
         SocialParams {
             rates,
             insurance_bounds: bounds(440_300, 2_201_700),
-            hpf_bounds: HpfBounds {
-                upper_cents: 3_254_300,
-                lower_class1: 227_000,
-                lower_class2: 212_000,
-                lower_class3: 197_000,
-            },
-            hpf_district: HpfDistrict::Class1,
+            hpf_bounds: bounds(227_000, 3_254_300),
             critical_illness: CriticalIllness {
                 unit_cents: 3_770,
                 person_cents: 100,
@@ -669,7 +776,7 @@ mod tests {
         }
     }
 
-    // ---------- 边界 1：基数按上下限截断；公积金按下限档位 ----------
+    // ---------- 边界 1：基数按上下限截断；公积金用本单位的那一个下限 ----------
 
     #[test]
     fn base_is_clamped_to_the_bounds() {
@@ -699,23 +806,12 @@ mod tests {
     }
 
     #[test]
-    fn hpf_uses_the_district_lower_bound() {
+    fn hpf_uses_the_units_own_lower_bound() {
         let kunming = kunming();
         let hpf = SocialKind::Hpf;
-        // 一类区下限 2,270.00；二类 2,120.00；三类 1,970.00；上限共用 32,543.00
-        assert_eq!(
-            bounds_of(&kunming, hpf),
-            Bounds {
-                lower_cents: 227_000,
-                upper_cents: 3_254_300
-            }
-        );
-        let mut other = kunming.clone();
-        other.hpf_district = HpfDistrict::Class2;
-        assert_eq!(bounds_of(&other, hpf).lower_cents, 212_000);
-        other.hpf_district = HpfDistrict::Class3;
-        assert_eq!(bounds_of(&other, hpf).lower_cents, 197_000);
-        // 四个社保险种共用一套：养老、医疗、失业和公积金的取法不同源
+        // 本单位的一个下限 2,270.00、上限 32,543.00（示例按一类区的数填）
+        assert_eq!(bounds_of(&kunming, hpf), bounds(227_000, 3_254_300));
+        // 四个社保险种共用另一套：养老、医疗和公积金的取法不同源
         assert_eq!(
             bounds_of(&kunming, SocialKind::Medical),
             kunming.insurance_bounds
@@ -950,19 +1046,47 @@ mod tests {
             let error = parse_social_bounds(keys::BASE_BOUNDS, bad).expect_err("不该通过");
             assert_eq!(error.field, Some(keys::BASE_BOUNDS), "{bad}");
         }
-        // 公积金的四栏
-        let text = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+        // 公积金上下限：现行的存法是上限加本单位的一个下限，写法同社保上下限
+        let text = r#"{"upper":"32543.00","lower":"2270.00"}"#;
         let parsed = parse_social_hpf_bounds(keys::HPF_BOUNDS, text).expect("参考值合法");
-        assert_eq!(parsed.lower_for(HpfDistrict::Class1), 227_000);
-        assert_eq!(parsed.lower_for(HpfDistrict::Class2), 212_000);
-        assert_eq!(parsed.lower_for(HpfDistrict::Class3), 197_000);
-        assert_eq!(format_social_hpf_bounds(&parsed), text);
+        assert_eq!(parsed, HpfBoundsValue::Single(bounds(227_000, 3_254_300)));
+        assert_eq!(
+            format_social_bounds(&bounds(227_000, 3_254_300)),
+            text,
+            "参考值就是规范写法"
+        );
+        let error = parse_social_hpf_bounds(
+            keys::HPF_BOUNDS,
+            r#"{"upper":"2270.00","lower":"32543.00"}"#,
+        )
+        .expect_err("上限不能低于下限");
+        assert!(error.message.contains("上限"), "{}", error.message);
+        // 旧版（v0.1.0）按三个档位存的：照旧认得出来；上限低于任何一个下限被拦
+        let legacy = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+        let tiers = match parse_social_hpf_bounds(keys::HPF_BOUNDS, legacy).expect("旧版的存法合法")
+        {
+            HpfBoundsValue::Tiered(tiers) => tiers,
+            other => panic!("旧版的三档应解成 Tiered，现在是 {other:?}"),
+        };
+        assert_eq!(tiers.lower_for(HpfDistrict::Class1), 227_000);
+        assert_eq!(tiers.lower_for(HpfDistrict::Class2), 212_000);
+        assert_eq!(tiers.lower_for(HpfDistrict::Class3), 197_000);
         let error = parse_social_hpf_bounds(
             keys::HPF_BOUNDS,
             r#"{"upper":"1970.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
         )
         .expect_err("上限不能低于任何一个下限");
         assert!(error.message.contains("上限"), "{}", error.message);
+        // 新旧混着写、少一档、金额栏是数字都不是
+        for bad in [
+            r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00"}"#,
+            r#"{"upper":"32543.00","lower":"2270.00","lower_class3":"1970.00"}"#,
+            r#"{"upper":32543,"lower":"2270.00"}"#,
+            r#"{"upper":"32543.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
+        ] {
+            let error = parse_social_hpf_bounds(keys::HPF_BOUNDS, bad).expect_err("不该通过");
+            assert_eq!(error.field, Some(keys::HPF_BOUNDS), "{bad}");
+        }
         // 大病固定加项
         let text = r#"{"unit":"37.70","person":"1.00"}"#;
         let parsed = parse_critical_illness(keys::CRITICAL_ILLNESS, text).expect("参考值合法");
@@ -974,7 +1098,7 @@ mod tests {
             }
         );
         assert_eq!(format_critical_illness(&parsed), text);
-        // 档位的选择项
+        // 旧版的档位记录：读得出来；认不出的报错指向缴费参数里的公积金上下限
         assert_eq!(
             parse_hpf_district(keys::HPF_DISTRICT, " class1 "),
             Ok(HpfDistrict::Class1)
@@ -983,14 +1107,15 @@ mod tests {
             parse_hpf_district(keys::HPF_DISTRICT, "no_such")
                 .expect_err("不该通过")
                 .message,
-            "「本单位公积金下限用哪一档」只能是「一类区」「二类区」「三类区」之一（写成 class1 / class2 / class3），现在填的是「no_such」"
+            "旧版存的「本单位公积金下限用哪一档」只能是 class1 / class2 / class3，现在存的是「no_such」；\
+             请到缴费参数里把「公积金缴存基数上下限」重新保存一遍"
         );
         for district in HpfDistrict::ALL {
             assert!(!district.label().is_empty());
         }
     }
 
-    /// 十个键的参考值（`pay_rule::RULES` 里的 default）都要能解析——"按现行政策填入"填的就是它们。
+    /// 九个键的参考值（`pay_rule::RULES` 里的 default）都要能解析——"按现行政策填入"填的就是它们。
     #[test]
     fn reference_values_parse() {
         for key in SOCIAL_KEYS {
@@ -1066,8 +1191,8 @@ mod tests {
         let rules = reference_social_rules(ym(2027, 1));
         let params = assemble(&rules, ym(2027, 3))
             .expect("参考值都能解析")
-            .expect("十个键都有版本");
-        assert_eq!(params.hpf_district, HpfDistrict::Class1);
+            .expect("九个键都有版本");
+        assert_eq!(params.hpf_bounds, bounds(227_000, 3_254_300));
         assert_eq!(params.insurance_bounds.upper_cents, 2_201_700);
         assert_eq!(
             params
@@ -1102,6 +1227,140 @@ mod tests {
         assert_eq!(
             assemble(&reference_social_rules(ym(2028, 1)), ym(2027, 3)),
             Ok(None)
+        );
+    }
+
+    /// v0.1.0 留下的库：公积金上下限按三个档位存，另有一版"本单位用哪一档"。装参数时按缴费月份当月的
+    /// 档位定下本单位的下限，和旧版程序算出来的一个数；档位记录找不到的月份是 None（那时本来也算不出来）；
+    /// 档位记录的值坏了照样报错；另存一版现行存法的之后，新旧各管各的月份。
+    #[test]
+    fn legacy_tiers_resolve_by_the_district_of_that_month() {
+        const LEGACY: &str = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+        // 参考值的九个键，换掉公积金上下限那一版，再加旧版的档位记录：1 月起一类区、6 月起二类区
+        let mut rules = reference_social_rules(ym(2027, 1));
+        rules.retain(|rule| rule.rule_key != keys::HPF_BOUNDS);
+        rules.push(rule(80, keys::HPF_BOUNDS, ym(2027, 1), LEGACY));
+        rules.push(rule(81, keys::HPF_DISTRICT, ym(2027, 1), "class1"));
+        rules.push(rule(82, keys::HPF_DISTRICT, ym(2027, 6), "class2"));
+        let bounds_in = |rules: &[PayRule], month: YearMonth| {
+            assemble(rules, month)
+                .expect("旧库的记录都合法")
+                .expect("九个键都有版本，档位也对得上")
+                .hpf_bounds
+        };
+        assert_eq!(
+            bounds_in(&rules, ym(2027, 3)),
+            bounds(227_000, 3_254_300),
+            "1～5 月一类区"
+        );
+        assert_eq!(
+            bounds_in(&rules, ym(2027, 6)),
+            bounds(212_000, 3_254_300),
+            "6 月起二类区"
+        );
+        // hpf_bounds_at 和装参数取的是同一个数（封账快照、参数页的显示都靠它）
+        assert_eq!(
+            hpf_bounds_at(&rules, ym(2027, 7)),
+            Ok(Some(bounds(212_000, 3_254_300)))
+        );
+        assert_eq!(
+            hpf_bounds_at(&rules, ym(2026, 12)),
+            Ok(None),
+            "版本生效之前没有"
+        );
+
+        // 作废的档位记录跳过：取值回到前一版
+        let mut voided = rule(83, keys::HPF_DISTRICT, ym(2027, 9), "class3");
+        voided.voided = true;
+        rules.push(voided);
+        assert_eq!(
+            bounds_in(&rules, ym(2027, 10)).lower_cents,
+            212_000,
+            "9 月那版作废了，还是二类区"
+        );
+
+        // 档位记录一版都没有：和缺参数一样是 None，不拿一类区猜着算
+        let no_district: Vec<PayRule> = rules
+            .iter()
+            .filter(|rule| rule.rule_key != keys::HPF_DISTRICT)
+            .cloned()
+            .collect();
+        assert_eq!(assemble(&no_district, ym(2027, 3)), Ok(None));
+        assert_eq!(hpf_bounds_at(&no_district, ym(2027, 3)), Ok(None));
+
+        // 档位记录的值坏了：整月报错，field 是那个键，文字指向缴费参数
+        let mut broken = no_district.clone();
+        broken.push(rule(84, keys::HPF_DISTRICT, ym(2027, 1), "class9"));
+        let error = assemble(&broken, ym(2027, 3)).expect_err("坏值藏不住");
+        assert_eq!(error.field, Some(keys::HPF_DISTRICT));
+        assert!(error.message.contains("缴费参数"), "{}", error.message);
+
+        // 另存一版现行存法的（10 月起）：从那个月起只看它，档位记录不再起作用；9 月及以前照旧
+        let mut mixed = rules.clone();
+        mixed.push(rule(
+            85,
+            keys::HPF_BOUNDS,
+            ym(2027, 10),
+            r#"{"upper":"33000.00","lower":"2300.00"}"#,
+        ));
+        assert_eq!(bounds_in(&mixed, ym(2027, 10)), bounds(230_000, 3_300_000));
+        assert_eq!(bounds_in(&mixed, ym(2027, 9)), bounds(212_000, 3_254_300));
+
+        // 历史版本表显示某一版：按给定的那个月定；那一版生效的时候是哪一档就是哪一档
+        let version = rules
+            .iter()
+            .find(|rule| rule.id.0 == 80)
+            .expect("旧版的三档那一版");
+        assert_eq!(
+            hpf_bounds_in_month(&rules, version, ym(2027, 1)),
+            Ok(Some(bounds(227_000, 3_254_300)))
+        );
+        assert_eq!(
+            hpf_bounds_in_month(&rules, version, ym(2027, 8)),
+            Ok(Some(bounds(212_000, 3_254_300)))
+        );
+        assert_eq!(
+            hpf_bounds_in_month(&no_district, version, ym(2027, 8)),
+            Ok(None),
+            "没有档位记录定不下来，是 None 不是错"
+        );
+    }
+
+    /// 新存的只收现行的存法：旧版的三档读得出来（校验库里的值时新旧都认），但往里存会被拦。
+    #[test]
+    fn only_the_current_shape_can_be_saved() {
+        assert!(
+            pay_rule::validate_rule(
+                keys::HPF_BOUNDS,
+                r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
+            )
+            .is_ok(),
+            "库里已有的旧版记录照样合法"
+        );
+        assert!(
+            check_new_hpf_bounds(
+                keys::HPF_BOUNDS,
+                r#"{"upper":"32543.00","lower":"2270.00"}"#
+            )
+            .is_ok()
+        );
+        let error = check_new_hpf_bounds(
+            keys::HPF_BOUNDS,
+            r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
+        )
+        .expect_err("旧版的三档不再收");
+        assert_eq!(error.field, Some(keys::HPF_BOUNDS));
+        assert_eq!(
+            error.message,
+            "「公积金缴存基数上下限」现在只存上限和本单位的一个下限，不再按三个档位存；请填本单位所在区类的下限"
+        );
+        // 别的毛病照旧报领域层原来的话
+        assert!(
+            check_new_hpf_bounds(
+                keys::HPF_BOUNDS,
+                r#"{"upper":"2270.00","lower":"32543.00"}"#
+            )
+            .is_err()
         );
     }
 }

@@ -383,8 +383,7 @@ pub(super) fn pay_demo_in(
     let ctx = Context::load(tx).map_err(fold)?;
     let actor = Actor { at, operator: by };
 
-    // b. 规则参数（使用者设过的不动）：工资规则在 demo_rules，社保的十个键（费率、上下限两版、
-    //    大病、档位）在示例的社保模块（S10）
+    // b. 规则参数（使用者设过的不动）：工资规则在 demo_rules，社保的九个键在示例的社保模块（S10）
     outcome.filled_parameters = demo_rules(tx, &actor, this_month)?;
     outcome
         .filled_parameters
@@ -695,7 +694,7 @@ pub(super) fn employee_id_by_no(
 /// 工资规则（含发薪日两项）从编辑中的月份往前两年生效；个税参数从上一个纳税年度的 1 月生效。
 /// 发薪日两项没有参考值，演示用"每月 15 日发上个月的工资"（交付分册 3.2）；法定节假日是政策数据，
 /// 系统不预置，演示里写一份空清单（折算只数工作日）。
-/// **社保的十个键不在这里**（S10）：它们的生效月份要分换挡前后两版，由示例的社保模块
+/// **社保的九个键不在这里**（S10）：它们的生效月份要分换挡前后两版，由示例的社保模块
 /// （[`super::social`]）自己写。
 fn demo_rules(
     tx: &Transaction<'_>,

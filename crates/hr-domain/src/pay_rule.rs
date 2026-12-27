@@ -72,11 +72,12 @@ pub mod keys {
     pub const RATE_HPF: &str = "social.rate_hpf";
     /// 四个社保险种共用的基数上下限。
     pub const BASE_BOUNDS: &str = "social.base_bounds";
-    /// 公积金的基数上下限（下限按档位分三档）。
+    /// 公积金的基数上下限（上限加本单位的一个下限）。
     pub const HPF_BOUNDS: &str = "social.hpf_bounds";
     /// 大病医疗的固定加项（个人、单位）。
     pub const CRITICAL_ILLNESS: &str = "social.critical_illness";
-    /// 本单位公积金下限用哪一档。
+    /// v0.1.0 的"本单位公积金下限用哪一档"。2026-12-27 起不再登记（公积金下限不分档），
+    /// 只为读旧库留着：那时公积金上下限存着三个档位，见 `social::hpf_bounds_at`。
     pub const HPF_DISTRICT: &str = "social.hpf_district";
 }
 
@@ -96,12 +97,6 @@ pub const UNION_BASE_CHOICES: &[(&str, &str)] = &[
 pub const PRORATION_BASIS_CHOICES: &[(&str, &str)] = &[
     (ProrationBasis::PAID_DAYS, "在职计薪天数 ÷ 月计薪天数"),
     (ProrationBasis::CALENDAR_DAYS, "在职日历天数 ÷ 当月日历天数"),
-];
-/// `social.hpf_district` 的三个选项：(编码， 界面上的名称)。
-pub const HPF_DISTRICT_CHOICES: &[(&str, &str)] = &[
-    ("class1", "一类区"),
-    ("class2", "二类区"),
-    ("class3", "三类区"),
 ];
 
 /// 参数按哪一种月份取值（二期方案 5.8）。
@@ -368,10 +363,10 @@ pub const RULES: &[RuleSpec] = &[
     RuleSpec {
         key: keys::HPF_BOUNDS,
         label: "公积金缴存基数上下限",
-        default: r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
+        default: r#"{"upper":"32543.00","lower":"2270.00"}"#,
         kind: RuleKind::Structured,
         scope: RuleScope::Contribution,
-        description: "参考值自 2026-09-01 起（已核对原文）。年初到 8 月底的旧数（上限 32,470.00、下限 2,170.00 / 2,020.00 / 1,870.00）另存一条自 2026-01 起的记录。lower 是一类区的下限。",
+        description: "下限填本单位的那一个数。参考值是昆明的：自 2026-09-01 起（已核对原文）上限 32,543.00，下限取一类区（五华、盘龙、西山、官渡、呈贡、晋宁、安宁市、嵩明县）的 2,270.00——昆明的下限跟着最低工资标准的区类走，二类区 2,120.00、三类区 1,970.00，按本单位所在区类填；别的城市按当地公布的数填。年初到 8 月底的旧数（上限 32,470.00、一类区下限 2,170.00）另存一条自 2026-01 起的记录。",
     },
     RuleSpec {
         key: keys::CRITICAL_ILLNESS,
@@ -380,14 +375,6 @@ pub const RULES: &[RuleSpec] = &[
         kind: RuleKind::Structured,
         scope: RuleScope::Contribution,
         description: "个人每月 1.00 元、单位 37.70 元（2021 年标准，只见于搜索摘要；现行标准未核实）。个人部分每月另加、不乘基数；单位部分只在缴费明细表出现。",
-    },
-    RuleSpec {
-        key: keys::HPF_DISTRICT,
-        label: "本单位公积金下限用哪一档",
-        default: "class1",
-        kind: RuleKind::Choice(HPF_DISTRICT_CHOICES),
-        scope: RuleScope::Contribution,
-        description: "下限分区跟着最低工资标准走（已核对原文）：一类区（五华、盘龙、西山、官渡、呈贡、晋宁、安宁市、嵩明县）、二类区、三类区。本单位属哪一类区未核实，由使用者录。",
     },
 ];
 
@@ -554,7 +541,7 @@ pub struct PayRuleSet {
     /// 封账确认框里"变化大"的阈值；只给封账对比用，计算不读它。没有任何版本时是参考值 0.10。
     pub close_change_ratio: Decimal,
     /// 社保公积金的参数（按缴费月份取的；二期第 2 步开发方案 1.2）。
-    /// 十个 `social.*` 键一个版本都没有（或没存齐）时是 `None`——第 4.5 步对每个计发的人记一条
+    /// 九个 `social.*` 键一个版本都没有（或没存齐）时是 `None`——第 4.5 步对每个计发的人记一条
     /// "算不出来"，而不是整月炸掉。它是后来加的字段，旧快照的参数里没有社保键，读到 `None`。
     pub social: Option<crate::social::SocialParams>,
 }
@@ -841,7 +828,7 @@ fn month_of(scope: RuleScope, month: PayMonth, tax_period: TaxPeriod) -> YearMon
 }
 
 /// 算一个月要用到的键：`RULES` 里除了发薪日两项和专项附加扣除参考标准之外的 13 个工资、个税键。
-/// 社保的十个键**不在其中**（二期第 2 步开发方案 1.2）：缺版本不报"还没有设置"，
+/// 社保的九个键**不在其中**（二期第 2 步开发方案 1.2）：缺版本不报"还没有设置"，
 /// 由 `resolve` 调 [`crate::social::assemble`] 走"参数没设置齐 → 让人算不出来"的那条路。
 fn is_for_calculation(key: &str) -> bool {
     !matches!(
@@ -985,8 +972,9 @@ pub fn resolve(
 ///
 /// 表里只有库里真有的版本：缺省取参考值的两个键（`pay.holidays` 当空清单、`pay.close_change_ratio` 取参考值）和
 /// 按条件可缺的 `pay.month_paid_days`，没有任何版本时不在返回的表里；版本齐全时工资、个税是 13 项。
-/// 社保键存了版本的（哪怕十个没存齐）也原样带出——社保参数改动之后，编辑中的月份才会像其他参数一样
-/// 亮"结果不是最新的"（二期第 2 步开发方案 1.2）。
+/// 社保键存了版本的（哪怕九个没存齐）也原样带出——社保参数改动之后，编辑中的月份才会像其他参数一样
+/// 亮"结果不是最新的"（二期第 2 步开发方案 1.2）。只有一处例外：旧库（v0.1.0）按三个档位存的公积金上下限，
+/// 带出来的是按当月档位定下来的那一个下限（现在的写法），以后照着这份快照复算不用再找档位的记录。
 pub fn resolved_versions(
     rules: &[PayRule],
     month: PayMonth,
@@ -1009,10 +997,12 @@ pub fn resolved_versions(
         .filter(|spec| spec.key.starts_with(keys::SOCIAL_PREFIX))
     {
         if let Some(rule) = effective(rules, spec.key, month.0) {
-            versions.insert(
-                spec.key.to_string(),
-                (rule.effective_from, rule.value_text.clone()),
-            );
+            let text = if spec.key == keys::HPF_BOUNDS {
+                crate::social::hpf_snapshot_text(rules, rule, month.0)?
+            } else {
+                rule.value_text.clone()
+            };
+            versions.insert(spec.key.to_string(), (rule.effective_from, text));
         }
     }
     Ok(versions)
@@ -1503,7 +1493,7 @@ mod tests {
 
     #[test]
     fn every_rule_is_registered_once() {
-        assert_eq!(RULES.len(), 26);
+        assert_eq!(RULES.len(), 25);
         let mut keys: Vec<&str> = RULES.iter().map(|spec| spec.key).collect();
         keys.sort_unstable();
         keys.dedup();
@@ -1535,8 +1525,8 @@ mod tests {
                 .iter()
                 .filter(|spec| spec.scope == RuleScope::Contribution)
                 .count(),
-            10,
-            "社保参数按缴费月份取值（二期第 2 步开发方案 1.3）"
+            9,
+            "社保参数按缴费月份取值（二期第 2 步开发方案 1.3；2026-12-27 起公积金下限不分档，少了档位那一键）"
         );
         assert_eq!(default_value(keys::CLOSE_CHANGE_RATIO), Some("0.10"));
         // 没有参考值的三项：发薪日两项由使用者定，法定节假日的参考值是空的
@@ -1568,11 +1558,9 @@ mod tests {
                 Some(*code)
             );
         }
-        for (code, _) in HPF_DISTRICT_CHOICES {
-            assert_eq!(
-                crate::social::HpfDistrict::from_code(code).map(HpfDistrict::as_str),
-                Some(*code)
-            );
+        // 旧版公积金档位的三个编码和取值对得上（读旧库要靠它）
+        for district in crate::social::HpfDistrict::ALL {
+            assert_eq!(HpfDistrict::from_code(district.as_str()), Some(district));
         }
         assert_eq!(UnionBase::from_code("net"), None);
         assert_eq!(ProrationBasis::from_code("by_day"), None);
@@ -2138,8 +2126,8 @@ mod tests {
         let versions = resolved_versions(&rules, pay(2027, 3), tax(2027, 3)).expect("同上");
         assert_eq!(
             versions.len(),
-            21,
-            "表里只有库里真有的版本（12 个工资个税键 + 社保键存了参考值的 10 个，少 1）"
+            20,
+            "表里只有库里真有的版本（12 个工资个税键 + 社保键存了参考值的 9 个，少 1）"
         );
         assert!(!versions.contains_key(keys::CLOSE_CHANGE_RATIO));
         // 有版本时按版本走，不取参考值
@@ -2156,7 +2144,7 @@ mod tests {
             resolved_versions(&rules, pay(2027, 3), tax(2027, 3))
                 .expect("同上")
                 .len(),
-            22
+            21
         );
     }
 
@@ -2169,7 +2157,7 @@ mod tests {
         assert_eq!(set.proration.month_paid_days, dec("0"), "不会被读");
         let versions = resolved_versions(&by_calendar, pay(2027, 3), tax(2027, 3)).expect("同上");
         assert!(!versions.contains_key(keys::MONTH_PAID_DAYS));
-        assert_eq!(versions.len(), 21, "12 个工资个税键少 1，加社保的 10 个");
+        assert_eq!(versions.len(), 20, "12 个工资个税键少 1，加社保的 9 个");
 
         let by_paid_days = revalue(&rules, keys::PRORATION_BASIS, ProrationBasis::PAID_DAYS);
         let error = settle(&by_paid_days).expect_err("按计薪天数折算必须有月计薪天数");
@@ -2189,8 +2177,8 @@ mod tests {
         let versions = resolved_versions(&rules, pay(2027, 3), tax(2027, 3)).expect("参数齐全");
         assert_eq!(
             versions.len(),
-            22,
-            "没有法定节假日，工资个税 12 个键各一版，社保的 10 个键也存了参考值"
+            21,
+            "没有法定节假日，工资个税 12 个键各一版，社保的 9 个键也存了参考值"
         );
         for (key, (effective_from, value_text)) in &versions {
             assert_eq!(*effective_from, ym(2027, 1), "{key}");
@@ -2217,7 +2205,7 @@ mod tests {
             january[keys::PERFORMANCE_RATIO],
             (ym(2026, 1), "0.60".to_string())
         );
-        assert_eq!(january.len(), 22, "社保键存了参考值，也各占一版");
+        assert_eq!(january.len(), 21, "社保键存了参考值，也各占一版");
 
         // 值文本原样带出，不去空白、不改写法
         let rules = revalue(&reference_rules(ym(2027, 1)), keys::FIXED_RATIO, " 0.4500 ");
@@ -2275,7 +2263,7 @@ mod tests {
         );
         // 值文本原样带出，不去空白
         let versions = resolved_versions(&rules, pay(2027, 3), tax(2027, 3)).expect("同上");
-        assert_eq!(versions.len(), 23, "工资个税 13 个键各一版，加社保的 10 个");
+        assert_eq!(versions.len(), 22, "工资个税 13 个键各一版，加社保的 9 个");
         assert!(
             !versions.contains_key(keys::DEDUCTION_STANDARDS),
             "参考标准不参与计算"
@@ -2296,8 +2284,8 @@ mod tests {
             resolved_versions(&rules, pay(2027, 3), tax(2027, 3))
                 .expect("同上")
                 .len(),
-            22,
-            "12 个工资个税键少 1，加社保的 10 个"
+            21,
+            "12 个工资个税键少 1，加社保的 9 个"
         );
         // 按计薪天数折算、没有月计薪天数：两边报同一个错
         let rules = revalue(&rules, keys::PRORATION_BASIS, " paid_days ");
@@ -2361,7 +2349,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{key}：要和 resolve 的结论一致，却是 {error:?}"));
             assert_eq!(
                 versions.len(),
-                if without_days { 21 } else { 22 },
+                if without_days { 20 } else { 21 },
                 "{key}：工资个税键加社保的 10 个"
             );
             assert_eq!(versions[key].1, value, "{key} 原样带出，不去空白");
@@ -2679,7 +2667,7 @@ mod tests {
 
     // ---------- 社保参数（二期第 2 步开发方案 1.2、1.3） ----------
 
-    /// 十个社保键各存一版参考值，从 `from` 起生效。
+    /// 九个社保键各存一版参考值，从 `from` 起生效。
     fn social_rules(from: YearMonth) -> Vec<PayRule> {
         let mut rules = Vec::new();
         for spec in RULES
@@ -2720,7 +2708,7 @@ mod tests {
         // 存齐了就是 Some，参数装得出来
         let set = settle(&reference_rules(ym(2027, 1))).expect("存齐社保参考值");
         let social = set.social.expect("社保参数装出来了");
-        assert_eq!(social.hpf_district, HpfDistrict::Class1);
+        assert_eq!(social.hpf_bounds.lower_cents, 227_000);
         // 存了版本的社保键进版本表，社保参数改动后编辑中月份才会亮"结果不是最新的"
         let versions = resolved_versions(&reference_rules(ym(2027, 1)), pay(2027, 3), tax(2027, 3))
             .expect("同上");
@@ -2748,6 +2736,46 @@ mod tests {
         assert!(!versions.contains_key(keys::BASE_BOUNDS), "没存的不进");
     }
 
+    /// 旧库（v0.1.0）的公积金上下限按三个档位存：写进封账快照的是按那个月的档位定下来的那一个下限
+    /// （现在的写法），档位记录本身不进快照；没有档位记录、定不下来的原样带出。
+    #[test]
+    fn legacy_hpf_tiers_are_snapshotted_in_the_current_shape() {
+        let legacy = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+        let mut rules = reference_rules(ym(2026, 1));
+        for version in rules
+            .iter_mut()
+            .filter(|version| version.rule_key == keys::HPF_BOUNDS)
+        {
+            version.value_text = legacy.to_string();
+        }
+        rules.push(rule(95, keys::HPF_DISTRICT, ym(2026, 1), "class1"));
+        rules.push(rule(96, keys::HPF_DISTRICT, ym(2026, 6), "class2"));
+        let versions = resolved_versions(&rules, pay(2026, 3), tax(2026, 4)).expect("参数齐全");
+        assert_eq!(
+            versions[keys::HPF_BOUNDS],
+            (
+                ym(2026, 1),
+                r#"{"upper":"32543.00","lower":"2270.00"}"#.to_string()
+            ),
+            "3 月用一类区的下限，写成现在的样子"
+        );
+        assert!(
+            !versions.contains_key(keys::HPF_DISTRICT),
+            "档位记录不再进快照：{:?}",
+            versions.keys().collect::<Vec<_>>()
+        );
+        let versions = resolved_versions(&rules, pay(2026, 8), tax(2026, 9)).expect("同上");
+        assert_eq!(
+            versions[keys::HPF_BOUNDS].1,
+            r#"{"upper":"32543.00","lower":"2120.00"}"#,
+            "6 月起二类区"
+        );
+        // 没有档位记录：定不下来，原样带出（装参数那边是 None）
+        rules.retain(|version| version.rule_key != keys::HPF_DISTRICT);
+        let versions = resolved_versions(&rules, pay(2026, 3), tax(2026, 4)).expect("不报错");
+        assert_eq!(versions[keys::HPF_BOUNDS].1, legacy);
+    }
+
     /// 换挡的生效日期（二期方案 5.8 点名的测试，数据用昆明参考第 2、4 节的数）：
     /// 缴费月份是哪个就用哪个的版本——1 月发放的 12 月工资表（税款所属期 2027-01）用 12 月的基数；
     /// 医保基数 9 月换挡、公积金年初换挡 + 9 月上限换挡各一条。
@@ -2761,9 +2789,9 @@ mod tests {
             if version.rule_key == keys::BASE_BOUNDS {
                 version.value_text = r#"{"upper":"21789.00","lower":"4357.00"}"#.to_string();
             }
-            // 公积金按自然年：2026-01 起是年初的旧数（上限 32,470.00，下限 2,170.00 / 2,020.00 / 1,870.00）
+            // 公积金按自然年：2026-01 起是年初的旧数（上限 32,470.00，下限 2,170.00）
             if version.rule_key == keys::HPF_BOUNDS {
-                version.value_text = r#"{"upper":"32470.00","lower":"2170.00","lower_class2":"2020.00","lower_class3":"1870.00"}"#.to_string();
+                version.value_text = r#"{"upper":"32470.00","lower":"2170.00"}"#.to_string();
             }
         }
         rules.push(rule(
@@ -2776,7 +2804,7 @@ mod tests {
             92,
             keys::HPF_BOUNDS,
             ym(2026, 9),
-            r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
+            r#"{"upper":"32543.00","lower":"2270.00"}"#,
         ));
         let bounds_of = |month: PayMonth, tax_period: TaxPeriod| {
             resolve(&rules, month, tax_period)
@@ -2788,12 +2816,12 @@ mod tests {
         let august = bounds_of(pay(2026, 8), tax(2026, 9));
         assert_eq!(august.insurance_bounds.upper_cents, 2_178_900);
         assert_eq!(august.hpf_bounds.upper_cents, 3_247_000);
-        assert_eq!(august.hpf_bounds.lower_class1, 217_000);
+        assert_eq!(august.hpf_bounds.lower_cents, 217_000);
         // 9 月的工资表：换挡后的新数
         let september = bounds_of(pay(2026, 9), tax(2026, 10));
         assert_eq!(september.insurance_bounds.upper_cents, 2_201_700);
         assert_eq!(september.hpf_bounds.upper_cents, 3_254_300);
-        assert_eq!(september.hpf_bounds.lower_class1, 227_000);
+        assert_eq!(september.hpf_bounds.lower_cents, 227_000);
         // 12 月工资 1 月发放：社保按缴费月份（= 工资月份 12 月）取，税款所属期不影响
         let december = bounds_of(pay(2026, 12), tax(2027, 1));
         assert_eq!(december.insurance_bounds.upper_cents, 2_201_700);

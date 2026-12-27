@@ -1,4 +1,4 @@
-//! 缴费参数页的展示装配："自动计算"卡片、十个参数行的卡片，以及"历史版本"对话框和它里面那张表。
+//! 缴费参数页的展示装配："自动计算"卡片、九个参数行的卡片，以及"历史版本"对话框和它里面那张表。
 //!
 //! 这里不计算任何数：现行值、参考值、各版本都来自服务层的 [`PayRuleView`]；每行的一句话摘要
 //! （"单位 16% / 个人 8%"、"4,403.00 ～ 22,017.00"）是拿领域层的解码函数解出来再写成人话
@@ -39,8 +39,6 @@ const LIST_MAX_WIDTH: f32 = 1180.;
 const SUMMARY_WIDTH: f32 = 340.;
 /// 大病两个金额输入框的宽度。
 const ILLNESS_WIDTH: f32 = 120.;
-/// 档位下拉的宽度（同一期工资规则页的选择类参数）。
-const CHOICE_WIDTH: f32 = 240.;
 /// 「自（缴费月份）」这一段说明的宽度：留足八个汉字。
 const FROM_LABEL_WIDTH: f32 = 104.;
 /// 年月栏（输入框加年历按钮）的宽度。
@@ -161,7 +159,7 @@ impl SocialParamsPage {
                         .text_color(cx.theme().muted_foreground)
                         .child(AUTO_NOT_ENABLED),
                 );
-                // 还有参数没设置：先提醒一句（十个参数都存过版本才有人算得出来）
+                // 还有参数没设置：先提醒一句（九个参数都存过版本才有人算得出来）
                 if let Some(text) = self.missing_text() {
                     body = body.child(widgets::hint_line("sp-auto-missing", &text, cx));
                 }
@@ -213,7 +211,7 @@ impl SocialParamsPage {
         )
     }
 
-    /// "缴费参数"卡片：十个参数各一行，按登记清单的顺序。
+    /// "缴费参数"卡片：九个参数各一行，按登记清单的顺序。
     fn render_params_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let count = self.rows.len();
         let count_text = format!("共 {count} 项");
@@ -231,7 +229,7 @@ impl SocialParamsPage {
     }
 
     /// 一行参数：一行之内左边是名称、说明、参考值，中间是值的摘要（结构化的键）或值控件加生效月份
-    /// （行内表单的两个键），右边是「修改…」「历史…」「保存」；说明（可不填）在大病、档位两行的下面。
+    /// （行内表单的键，只有大病），右边是「修改…」「历史…」「保存」；说明（可不填）在大病那一行的下面。
     fn render_row(&self, row: &ParamRow, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
@@ -317,14 +315,11 @@ impl SocialParamsPage {
         // 中间：值的摘要（结构化的键）或值控件（行内表单的两个键），下面挨着出错说明和提醒
         let value_width = if structured {
             SUMMARY_WIDTH
-        } else if row.choice.is_some() {
-            CHOICE_WIDTH
         } else {
             ILLNESS_WIDTH * 2. + 64.
         };
-        let value_control: AnyElement = if let Some(choice) = &row.choice {
-            choice.control(element_id(key, "-value")).into_any_element()
-        } else if let (Some(unit), Some(person)) = (&row.unit, &row.person) {
+        let value_control: AnyElement = if let (Some(unit), Some(person)) = (&row.unit, &row.person)
+        {
             // 大病固定加项：两个金额格，旁边的小字写明哪一格是谁的
             div()
                 .h_flex()
@@ -391,7 +386,7 @@ impl SocialParamsPage {
             .child(div().min_w_0().child(value_control))
             .children(messages);
 
-        // 中段的其余部分：行内表单的两个键带「自（缴费月份）」的年月栏，它的问题画在年月栏那一列下面。
+        // 中段的其余部分：行内表单的键（大病）带「自（缴费月份）」的年月栏，它的问题画在年月栏那一列下面。
         // 这一栏的宽度定死：栏下面画的出错说明是一句长话，栏没有定宽的话它会按整句的自然宽度把这一栏撑开，
         // 把左边的名称块挤成一条窄柱（2026-12-26 使用者在缴费参数页选"二类区"时看到的）
         let from_id = element_id(key, "-from");
@@ -482,7 +477,7 @@ impl SocialParamsPage {
             });
 
         // 第一行：名称块 + 值 + 「自…」 + 按钮；第二行是生效月份的提醒（改过值才有）；
-        // 说明（可不填）在大病、档位两行的最后一行
+        // 说明（可不填）在大病那一行的最后一行
         let mut top = div().h_flex().items_center().gap_3().child(name_block);
         top = top.child(controls);
         top = top.child(buttons);

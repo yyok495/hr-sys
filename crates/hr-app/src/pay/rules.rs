@@ -133,11 +133,14 @@ fn explain_item_write_error(error: StorageError) -> AppError {
 /// 工资规则页面上每个参数一条（`pay_rules`，存储与服务分册 4.5）：按 [`pay_rule::RULES`] 的顺序；`current` 是按 `today`
 /// 所在的月份、依这一类参数的归期取到的那一版（工资规则按工资月份，个税参数按税款所属期——二期开发方案 2.4）；
 /// `versions` 没作废的新在前，`voided` 另列；`reference` 是领域层的参考值，没有参考值的键（发薪日两项、法定节假日）是 `None`。
+///
+/// 旧版程序（v0.1.0）按三个档位存的公积金上下限，给界面之前换成现在的写法（见 [`in_current_shape`]）；
+/// 那时另有一版"本单位用哪一档"的记录，不再登记，这个清单里没有它，库里的记录原样留着。
 pub(crate) fn pay_rule_views(today: Date, rules: &[PayRule]) -> Vec<PayRuleView> {
     pay_rule::RULES
         .iter()
         .map(|spec| {
-            let own: Vec<PayRule> = rules
+            let mut own: Vec<PayRule> = rules
                 .iter()
                 .filter(|rule| rule.rule_key == spec.key)
                 .cloned()
@@ -149,7 +152,21 @@ pub(crate) fn pay_rule_views(today: Date, rules: &[PayRule]) -> Vec<PayRuleView>
                 RuleScope::Contribution => PayMonth::of(today).0,
             };
             // effective 自己会跳过作废的版本
-            let current = pay_rule::effective(&own, spec.key, month).cloned();
+            let current_id = pay_rule::effective(&own, spec.key, month).map(|rule| rule.id);
+            let mut current_is_legacy = false;
+            if spec.key == pay_rule::keys::HPF_BOUNDS {
+                for rule in &mut own {
+                    // 现行的那一版按今天所在的月份定（和计算用的是同一个数），其余各版按自己生效的那个月
+                    let as_of = if Some(rule.id) == current_id {
+                        month
+                    } else {
+                        rule.effective_from
+                    };
+                    let legacy = in_current_shape(rule, rules, as_of);
+                    current_is_legacy |= legacy && Some(rule.id) == current_id;
+                }
+            }
+            let current = current_id.and_then(|id| own.iter().find(|rule| rule.id == id).cloned());
             let (mut versions, mut voided) = (Vec::new(), Vec::new());
             for rule in own {
                 if rule.voided {
@@ -167,11 +184,29 @@ pub(crate) fn pay_rule_views(today: Date, rules: &[PayRule]) -> Vec<PayRuleView>
                 scope: spec.scope.label(),
                 reference: pay_rule::default_value(spec.key).map(str::to_string),
                 current,
+                current_is_legacy,
                 versions,
                 voided,
             }
         })
         .collect()
+}
+
+/// 把一版旧版程序（v0.1.0）按三个档位存的公积金上下限换成现在的写法：上限加本单位的一个下限，
+/// 按哪一档看 `as_of` 那个月有效的 `social.hpf_district`（领域层 `social::hpf_bounds_in_month`）。
+/// 库里的记录不动，只是这份给界面的副本换了写法；定不下来的（没有档位记录）原样留着，界面提示重新填写。
+/// 现行的存法不动。返回这一版在库里是不是旧版的那一种。
+fn in_current_shape(rule: &mut PayRule, rules: &[PayRule], as_of: YearMonth) -> bool {
+    let key = pay_rule::keys::HPF_BOUNDS;
+    match hr_domain::social::parse_social_hpf_bounds(key, rule.value_text.trim()) {
+        Ok(hr_domain::social::HpfBoundsValue::Tiered(_)) => {
+            if let Ok(Some(bounds)) = hr_domain::social::hpf_bounds_in_month(rules, rule, as_of) {
+                rule.value_text = hr_domain::social::format_social_bounds(&bounds);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 // ---------- 用例的主体（在调用方的事务里；演示数据在自己的事务里直接调） ----------
@@ -200,6 +235,10 @@ pub(crate) fn save_pay_rule_in(
             "程序的问题：刚校验过的参数「{key}」在登记清单里找不到了"
         ))
     })?;
+    // 公积金上下限：旧版按三个档位存的那一种读得出来，但不再收新存的（文字也是领域层的）
+    if key == pay_rule::keys::HPF_BOUNDS {
+        hr_domain::social::check_new_hpf_bounds(pay_rule::keys::HPF_BOUNDS, value)?;
+    }
     let value = value.trim();
     let note = note.trim();
 

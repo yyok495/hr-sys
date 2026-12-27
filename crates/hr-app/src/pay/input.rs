@@ -185,6 +185,9 @@ fn current_segment<T>(
 /// 算这个月要用到的参数版本：对登记清单里计算要用到的每个键，按它的归期（工资规则比工资月份、个税参数比税款所属期）
 /// 取"不晚于"的最新一版，取到的才放进输入。发薪日两项和专项附加扣除参考标准不参与计算，不进来。
 /// 缺的键**不在这里报错**，留给整月计算报"还没有设置「××」，请到工资规则里填入并核对"。
+///
+/// 清单之外只多带一样：旧库（v0.1.0）的公积金上下限还是三个档位的那种时，同一个月的 `social.hpf_district`
+/// 那一版（领域层 `social::legacy_district_version`）——它不再登记，不带上的话旧库整月算不出公积金。
 fn calculation_rules(conn: &Connection, period: &PayPeriod) -> Result<Vec<PayRule>, AppError> {
     let all = repo::pay::pay_rules(conn)?;
     let mut rules = Vec::new();
@@ -204,6 +207,9 @@ fn calculation_rules(conn: &Connection, period: &PayPeriod) -> Result<Vec<PayRul
         if let Some(rule) = pay_rule::effective(&all, spec.key, month) {
             rules.push(rule.clone());
         }
+    }
+    if let Some(district) = hr_domain::social::legacy_district_version(&all, period.month.0)? {
+        rules.push(district.clone());
     }
     Ok(rules)
 }

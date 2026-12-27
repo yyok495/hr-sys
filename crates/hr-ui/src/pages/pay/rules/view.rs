@@ -66,7 +66,7 @@ fn group_id(scope: RuleScope) -> &'static str {
     match scope {
         RuleScope::PayMonth => "rule-group-pay",
         RuleScope::TaxPeriod => "rule-group-tax",
-        // 社保的十个键归"缴费参数"页（S8），工资规则页把它们的行滤掉了；这里补全匹配只是为了穷尽
+        // 社保的九个键归"缴费参数"页（S8），工资规则页把它们的行滤掉了；这里补全匹配只是为了穷尽
         RuleScope::Contribution => "rule-group-social",
     }
 }

@@ -3575,6 +3575,7 @@ dependencies = [
  "gpui-kit",
  "hr-app",
  "hr-domain",
+ "hr-storage",
  "image",
 ]
 

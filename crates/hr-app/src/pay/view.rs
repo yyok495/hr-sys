@@ -492,6 +492,10 @@ pub struct PayRuleView {
     pub reference: Option<String>,
     /// 按"今天"所在的月份取的那一版；一版都没有为 `None`。
     pub current: Option<PayRule>,
+    /// 现行的那一版在库里是旧版程序（v0.1.0）按三个档位存的公积金上下限；只有「公积金缴存基数上下限」
+    /// 这一键会是 `true`。这时 `current` 里的值已经是按本月档位定下来的那一个下限（见 `pay::rules::pay_rule_views`），
+    /// 编辑器据此从本月另存一版，不改写旧的那一版（它管着更早的月份）。
+    pub current_is_legacy: bool,
     /// 没作废的版本。
     pub versions: Vec<PayRule>,
     /// 已作废的版本。

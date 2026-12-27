@@ -1,10 +1,14 @@
-//! 缴费参数页（二期第 2 步"社保"组，工作包 S8）：十个社保参数键各一行——现行值、参考值、历史各版本；
+//! 缴费参数页（二期第 2 步"社保"组，工作包 S8）：九个社保参数键各一行——现行值、参考值、历史各版本；
 //! 按"自某月起"保存一版，作废一版；页面最上面是"自动计算"卡片（启用前的二次确认、启用后的状态）。
 //!
-//! 归期是"缴费月份"的十个键（[`pay_rule::keys::SOCIAL_PREFIX`] 前缀，[`RuleScope::Contribution`]）
+//! 归期是"缴费月份"的九个键（[`pay_rule::keys::SOCIAL_PREFIX`] 前缀，[`RuleScope::Contribution`]）
 //! 归这一页管；工资规则页把它们滤掉了（`pay/rules.rs`）。其中八个结构化的键点「修改…」打开
-//! [`SocialEditor`]（`editor.rs`，领域层的 `parse_*` / `format_*` 往返）；大病固定加项是行内的两个金额格、
-//! 公积金档位是行内的一个下拉——后两个是普通表单，能排在一行，不弹对话框。
+//! [`SocialEditor`]（`editor.rs`，领域层的 `parse_*` / `format_*` 往返）；大病固定加项是行内的两个金额格——
+//! 它是普通表单，能排在一行，不弹对话框。
+//!
+//! 旧库（v0.1.0）的公积金上下限按三个档位存、另有一版"本单位用哪一档"：服务层给这一页的已经是按档位定下来的
+//! 那一个下限（`PayRuleView::current_is_legacy`），这里不碰档位；现行的那一版是旧版的时，编辑器从本月另存一版
+//! （见 [`editor`]）。
 //!
 //! 本文件只有状态、取数和调服务层，版面在 [`view`]。界面不校验值的合法性、也不做任何换算：
 //! 输入框里填的就是存库的文字，原样交给服务层；非法值的文字来自领域层（`pay_rule::validate_rule`），
@@ -23,7 +27,6 @@ use std::sync::Arc;
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::{App, AppContext, Context, Entity, WeakEntity, Window, px};
 
@@ -32,17 +35,17 @@ use hr_app::pay::view::{PayRuleView, SocialAutoReport, SocialAutoStatus};
 use hr_domain::dates::YearMonth;
 use hr_domain::money;
 use hr_domain::pay_model::{PayMonth, PayRule, PayRuleId, PeriodStatus, SocialKind};
-use hr_domain::pay_rule::{self, HPF_DISTRICT_CHOICES, RuleKind, RuleScope, RuleSpec};
+use hr_domain::pay_rule::{self, RuleKind, RuleScope, RuleSpec};
 use hr_domain::social::{self, CriticalIllness};
 
-use crate::support::{self, Bridge, Choice, DataHub, MonthFieldState, Navigator};
+use crate::support::{self, Bridge, DataHub, MonthFieldState, Navigator};
 
 use self::editor::{EditorKind, EditorSource, Slot, SocialEditor};
 
 // ---------- 常量 ----------
 
 /// 页头的说明（二期第 2 步开发方案 S8：参考值的来路要说清，没核实的项不说成定论）。
-pub(super) const PAGE_DESCRIPTION: &str = "各险种的费率、基数上下限、大病和公积金档位，都带生效月份。\
+pub(super) const PAGE_DESCRIPTION: &str = "各险种的费率、基数上下限、大病和公积金的上下限，都带生效月份。\
      参考值是昆明的公开数据，其中有些项没有核实过（见各项说明），正式使用前请据实核对。";
 /// 填入参考值之后、还没保存时的提醒（行内表单和编辑器共用这一句）。
 pub(super) const FILLED_HINT: &str = "已按参考值填入，还没有保存；请核对后点「保存」。参考值来自昆明的公开数据，未核实的项见各项说明。";
@@ -50,8 +53,6 @@ pub(super) const FILLED_HINT: &str = "已按参考值填入，还没有保存；
 pub(super) const FROM_HINT: &str = "这一版改了之后，生效月份之后的编辑中的月份都按新值重算（工资表会提示“结果不是最新的”）；已封账的月份不变。";
 /// 作废一版的确认框里最要紧的那句（按警示画）。
 const VOID_WARNING: &str = "作废后取值回到前一版；编辑中的月份按前一版重算，已封账的月份不变。";
-/// 下拉类的参数还没有选时，下拉停在那一项上的文字。
-const NOT_CHOSEN: &str = "请选择";
 /// 年月输入框的占位文字。
 const MONTH_PLACEHOLDER: &str = "YYYY-MM";
 /// 说明输入框的占位文字。
@@ -69,11 +70,11 @@ const AUTO_REPORT_HINT: &str =
     "算不出来的人请到「工资表」页的「算不出来」清单里查看、把参保和基数补齐。";
 /// 结构化的值解码不了时，历史版本表里"值"一列的文字。
 const EDITOR_ONLY: &str = "（在编辑器里看）";
-/// 档位还没有选时下拉里第一项的编码（空串表示还没有选）。
-const UNCHOSEN: &str = "";
+/// 旧库（v0.1.0）按三个档位存的公积金上下限、又定不下本单位用哪一档时，值的摘要写这句话。
+const LEGACY_UNSETTLED: &str = "旧版按三个档位存的，还没定下本单位的下限（点「修改…」重新填写）";
 
 /// 启用自动计算的确认框里逐条列出的事（第一条最要紧，按警示画；三件事照开发方案 1.4.1）。
-/// 还有参数没设置时多一条（`missing` 是 [`SocialParamsPage::missing_text`] 的话）：十个参数都存过版本
+/// 还有参数没设置时多一条（`missing` 是 [`SocialParamsPage::missing_text`] 的话）：九个参数都存过版本
 /// 才有人算得出来，而公积金比例的参考值是空的（各单位比例不同，系统不预设），头一回启用很容易漏。
 fn enable_impact(missing: Option<&str>) -> Vec<String> {
     let mut lines = vec![
@@ -100,7 +101,7 @@ thread_local! {
 /// 和行上的编号不重号——对话框开着的时候页面还在它底下画着。
 ///
 /// `support::month_control`、`support::text_input` 这些现成的控件只收 `'static` 的编号，所以每个编号只造一次、
-/// 留在进程里：一共十个键、每个十来个部件，不随页面实例增加。
+/// 留在进程里：一共九个键、每个十来个部件，不随页面实例增加。
 pub(super) fn element_id(key: &'static str, suffix: &str) -> &'static str {
     let short = key
         .strip_prefix(pay_rule::keys::SOCIAL_PREFIX)
@@ -158,7 +159,8 @@ fn rate_kind_of(key: &str) -> Option<SocialKind> {
 /// 一个值在界面上显示的样子（人看得懂的写法；界面不拆 JSON，走领域层的解析函数）。
 ///
 /// 费率显示成"单位 16% / 个人 8%"（公积金是"缴存比例 5%（单位与个人一致）"，留空的栏写"未设置"）；
-/// 上下限、大病是金额的千分位写法；档位是"名称（编码）"。解析不了的写"（在编辑器里看）"。
+/// 上下限、大病是金额的千分位写法；解码不了的写"（在编辑器里看）"。这一页已经没有选择类的键
+/// （公积金档位那一键 2026-12-27 起不再登记），选择类的分支留着，登记清单里再添这种键时照旧能显示。
 pub(super) fn value_text(spec: &RuleSpec, text: &str) -> String {
     let text = text.trim();
     match spec.kind {
@@ -210,18 +212,17 @@ fn structured_text(key: &'static str, text: &str) -> String {
                 )
             },
         ),
-        pay_rule::keys::HPF_BOUNDS => social::parse_social_hpf_bounds(key, text).map_or_else(
-            |_| EDITOR_ONLY.to_string(),
-            |bounds| {
-                format!(
-                    "上限 {}；下限 一类 {} / 二类 {} / 三类 {}",
-                    money::format_cents(bounds.upper_cents),
-                    money::format_cents(bounds.lower_class1),
-                    money::format_cents(bounds.lower_class2),
-                    money::format_cents(bounds.lower_class3)
-                )
-            },
-        ),
+        pay_rule::keys::HPF_BOUNDS => match social::parse_social_hpf_bounds(key, text) {
+            // 给这一页的值要么是现行的存法，要么是旧版按档位定下来的那一个下限（服务层已经换好写法）
+            Ok(social::HpfBoundsValue::Single(bounds)) => format!(
+                "上限 {}；下限 {}",
+                money::format_cents(bounds.upper_cents),
+                money::format_cents(bounds.lower_cents)
+            ),
+            // 旧版的三档、又定不下用哪一档的：服务层原样带出，这里说清楚怎么办
+            Ok(social::HpfBoundsValue::Tiered(_)) => LEGACY_UNSETTLED.to_string(),
+            Err(_) => EDITOR_ONLY.to_string(),
+        },
         pay_rule::keys::CRITICAL_ILLNESS => social::parse_critical_illness(key, text).map_or_else(
             |_| EDITOR_ONLY.to_string(),
             |illness| {
@@ -236,19 +237,7 @@ fn structured_text(key: &'static str, text: &str) -> String {
     }
 }
 
-/// 档位下拉的选项：第一项是"请选择"（编码是空串，表示还没有选），后面是登记清单里的各项。
-fn district_options() -> Vec<(String, String)> {
-    let mut options = vec![(UNCHOSEN.to_string(), NOT_CHOSEN.to_string())];
-    options.extend(
-        HPF_DISTRICT_CHOICES
-            .iter()
-            .map(|(code, name)| ((*code).to_string(), (*name).to_string())),
-    );
-    options
-}
-
-/// 参数在页面上的一行。结构化的键没有行内控件（值在编辑器里看）；大病是两个金额格，
-/// 档位是一个下拉——这两个是"能排成一行的"普通表单。
+/// 参数在页面上的一行。结构化的键没有行内控件（值在编辑器里看）；大病是两个金额格——它是"能排成一行的"普通表单。
 pub(super) struct ParamRow {
     /// 登记清单里的那一项（键、名称、种类、归期）。
     pub(super) spec: &'static RuleSpec,
@@ -258,8 +247,6 @@ pub(super) struct ParamRow {
     unit: Option<Entity<InputState>>,
     /// 大病的个人部分（元/月）。
     person: Option<Entity<InputState>>,
-    /// 档位的下拉。
-    choice: Option<Choice>,
     /// 自（生效月份）。结构化的键没有这一栏——它们的生效月份在编辑器里填。
     from: Option<Entity<MonthFieldState>>,
     /// 说明（可不填）。结构化的键没有这一栏。
@@ -286,16 +273,6 @@ impl ParamRow {
             None
         };
         let is_illness = spec.key == pay_rule::keys::CRITICAL_ILLNESS;
-        let choice = if spec.key == pay_rule::keys::HPF_DISTRICT {
-            Some(Choice::new(
-                &district_options(),
-                current.map(|rule| rule.value_text.trim()),
-                window,
-                cx,
-            ))
-        } else {
-            None
-        };
         let (unit, person) = if is_illness {
             let unit_text = illness
                 .map(|value| money::format_cents(value.unit_cents))
@@ -318,8 +295,8 @@ impl ParamRow {
         } else {
             (None, None)
         };
-        // 结构化的键在编辑器里改，生效月份也在那里填：这一行没有「自」栏和说明栏
-        let (from, note) = if is_illness || choice.is_some() {
+        // 结构化的键在编辑器里改，生效月份也在那里填：这一行没有「自」栏和说明栏；大病是行内表单，有
+        let (from, note) = if is_illness {
             let from_text = current.map_or_else(String::new, |rule| rule.effective_from.display());
             let from_input = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -343,7 +320,6 @@ impl ParamRow {
             view,
             unit,
             person,
-            choice,
             from,
             note,
             problem: None,
@@ -354,10 +330,10 @@ impl ParamRow {
 
     /// 这一行有没有行内的值控件（结构化的键没有：它们的值在编辑器里看）。
     fn has_value_control(&self) -> bool {
-        self.unit.is_some() || self.person.is_some() || self.choice.is_some()
+        self.unit.is_some() || self.person.is_some()
     }
 
-    /// 是不是行内表单的键（大病、档位）。这两个键的「保存」「填入」都在行上。
+    /// 是不是行内表单的键（大病）。它的「保存」「填入」都在行上。
     fn is_simple(&self) -> bool {
         self.has_value_control()
     }
@@ -384,34 +360,16 @@ impl ParamRow {
         }))
     }
 
-    /// 档位此刻选中的编码；停在"请选择"上是空串。
-    fn typed_district(&self, cx: &App) -> String {
-        self.choice
-            .as_ref()
-            .and_then(|choice| choice.code(cx))
-            .unwrap_or_default()
-    }
-
-    /// 此刻拼成的值文本：大病是两个金额格拼的，档位是选中的编码；结构化的键没有行内值。
+    /// 此刻拼成的值文本：大病是两个金额格拼的；结构化的键没有行内值。
     fn typed_value(&self, cx: &App) -> Result<String, String> {
-        if self.choice.is_some() {
-            let code = self.typed_district(cx);
-            if code.is_empty() {
-                return Err("请选择本单位的公积金下限用哪一档".to_string());
-            }
-            return Ok(code);
-        }
         if self.unit.is_some() || self.person.is_some() {
             return self.typed_critical_illness(cx);
         }
         Err(String::new())
     }
 
-    /// 值是不是还空着：大病两格都没有数、档位停在"请选择"上。
+    /// 值是不是还空着：大病两格都没有数。
     fn value_is_blank(&self, cx: &App) -> bool {
-        if self.choice.is_some() {
-            return self.typed_district(cx).is_empty();
-        }
         let blank = |state: &Option<Entity<InputState>>| {
             state
                 .as_ref()
@@ -504,7 +462,7 @@ pub struct SocialParamsPage {
     hub: Entity<DataHub>,
     /// 跳转出口：页面里要跳去别的页面时经它把请求交给外壳。
     nav: Navigator,
-    /// 各参数的行，按登记清单的顺序（十个键都是按缴费月份取值的）。
+    /// 各参数的行，按登记清单的顺序（九个键都是按缴费月份取值的）。
     rows: Vec<ParamRow>,
     /// "自动计算"卡片。
     auto: AutoSection,
@@ -593,7 +551,7 @@ impl SocialParamsPage {
         let mut previous = std::mem::take(&mut self.rows);
         let mut rows: Vec<ParamRow> = Vec::with_capacity(views.len());
         for view in views {
-            // pay_rules() 按登记清单出全部键；这一页只要归期是缴费月份的那十个
+            // pay_rules() 按登记清单出全部键；这一页只要归期是缴费月份的那九个
             let Some(spec) = pay_rule::spec(&view.key) else {
                 continue;
             };
@@ -676,17 +634,6 @@ impl SocialParamsPage {
             cx.observe_in(from, window, move |this, _, _, cx| this.row_edited(key, cx))
                 .detach();
         }
-        if let Some(choice) = &row.choice {
-            let select: Entity<SelectState<Vec<String>>> = choice.entity().clone();
-            cx.subscribe_in(
-                &select,
-                window,
-                move |this, _, _: &SelectEvent<Vec<String>>, _, cx| {
-                    this.row_edited(key, cx);
-                },
-            )
-            .detach();
-        }
     }
 
     /// 某一行的内容改了：清掉这一行上一次的提示，重画。
@@ -724,13 +671,13 @@ impl SocialParamsPage {
     }
 
     // -----------------------------------------------------------------------
-    // 保存、填入（行内表单的键：大病、档位）
+    // 保存、填入（行内表单的键：大病）
     // -----------------------------------------------------------------------
 
     /// 保存某个参数现在填的内容（点"保存"、界面测试用）：按"自某月起"存一版。
     ///
-    /// 生效月份必填，由界面认年月；值由这一行用领域层的函数拼好（大病）或取选中的编码（档位），
-    /// 合不合法由领域层说。被拒时不保存，文字写在这一行的值控件下面、光标放到出错的格上。
+    /// 生效月份必填，由界面认年月；值由这一行用领域层的函数拼好（大病），合不合法由领域层说。
+    /// 被拒时不保存，文字写在这一行的值控件下面、光标放到出错的格上。
     pub fn save(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.row_of(key) else {
             return;
@@ -844,10 +791,6 @@ impl SocialParamsPage {
                     input.set_value(money::format_cents(illness.person_cents), window, cx)
                 });
             }
-        }
-        // 档位：参考值是编码，直接选中
-        if let Some(choice) = self.rows[ix].choice.as_ref() {
-            choice.select(&reference, window, cx);
         }
         let month_input = self.rows[ix]
             .from
@@ -983,7 +926,7 @@ impl SocialParamsPage {
     // -----------------------------------------------------------------------
 
     /// 还没有设置的缴费参数（一版都没存过的）：有这种参数时给一句提醒，没有是 `None`。
-    /// 没启用时显示在"自动计算"卡片上、带进启用的确认框——十个参数都存过版本，自动计算才有人算得出来
+    /// 没启用时显示在"自动计算"卡片上、带进启用的确认框——九个参数都存过版本，自动计算才有人算得出来
     /// （`hr_domain::social::assemble` 缺一个键就当成没设置齐）。
     pub fn missing_text(&self) -> Option<String> {
         let labels: Vec<&str> = self
@@ -996,7 +939,7 @@ impl SocialParamsPage {
             return None;
         }
         Some(format!(
-            "还有 {} 个缴费参数没有设置：{}。十个参数都设置过，自动计算才有人算得出来；建议先设置齐再启用。",
+            "还有 {} 个缴费参数没有设置：{}。九个参数都设置过，自动计算才有人算得出来；建议先设置齐再启用。",
             labels.len(),
             labels.join("、")
         ))
@@ -1231,12 +1174,6 @@ impl SocialParamsPage {
         Some((text(&row.unit), text(&row.person)))
     }
 
-    /// 档位此刻选中的编码；还没有这一行、或者不是档位时是 `None`，停在"请选择"上是空串。
-    pub fn typed_district(&self, key: &str, cx: &App) -> Option<String> {
-        let row = self.row_of(key).map(|ix| &self.rows[ix])?;
-        row.choice.as_ref().map(|_| row.typed_district(cx))
-    }
-
     /// 此刻填在生效月份里的文字。没有这一行、或者这一行没有「自」栏（结构化的键）时是 `None`。
     pub fn typed_from(&self, key: &str, cx: &App) -> Option<String> {
         let row = self.row_of(key).map(|ix| &self.rows[ix])?;
@@ -1336,23 +1273,6 @@ impl SocialParamsPage {
         }
         if let Some(input) = person_state {
             input.update(cx, |input, cx| input.set_value(person, window, cx));
-        }
-        self.row_edited(key, cx);
-    }
-
-    /// 把档位选成 `code`。不是档位这一行时什么都不做。
-    pub fn type_district(
-        &mut self,
-        key: &str,
-        code: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let choice = self
-            .row_of(key)
-            .and_then(|ix| self.rows[ix].choice.as_ref());
-        if let Some(choice) = choice {
-            choice.select(code, window, cx);
         }
         self.row_edited(key, cx);
     }

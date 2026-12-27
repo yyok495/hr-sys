@@ -1312,15 +1312,27 @@ fn social_rule_keys_go_through_validate_rule() {
     let message = message_of(error);
     assert!(message.contains("上限"), "{message}");
 
-    // 公积金档位认不出：拒
+    // v0.1.0 的"本单位公积金下限用哪一档"不再登记：存它被拒（库里旧的记录不动，见下一条用例）
     let error = f
         .service
-        .save_pay_rule(keys::HPF_DISTRICT, ym("2026-01"), "class9", "")
-        .expect_err("档位认不出要被拒");
+        .save_pay_rule(keys::HPF_DISTRICT, ym("2026-01"), "class1", "")
+        .expect_err("不再登记的键存不进");
     let message = message_of(error);
-    assert!(message.contains("类区"), "{message}");
+    assert!(message.contains(keys::HPF_DISTRICT), "{message}");
+    // 公积金上下限按旧版的三档存：读得出来，但不再收新存的
+    let error = f
+        .service
+        .save_pay_rule(
+            keys::HPF_BOUNDS,
+            ym("2026-01"),
+            r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#,
+            "",
+        )
+        .expect_err("旧版的三档存法不再收");
+    let message = message_of(error);
+    assert!(message.contains("只存上限和本单位的一个下限"), "{message}");
 
-    // 好值存得进：费率、上下限、大病、档位各一版
+    // 好值存得进：费率、上下限、大病、公积金上下限各一版
     f.service
         .save_pay_rule(
             keys::RATE_PENSION,
@@ -1339,17 +1351,22 @@ fn social_rule_keys_go_through_validate_rule() {
         .expect("存上下限");
     f.service
         .save_pay_rule(
+            keys::HPF_BOUNDS,
+            ym("2026-01"),
+            r#"{"upper":"32543.00","lower":"2120.00"}"#,
+            "",
+        )
+        .expect("存公积金上下限（本单位在二类区，只存这一个下限）");
+    f.service
+        .save_pay_rule(
             keys::CRITICAL_ILLNESS,
             ym("2026-01"),
             r#"{"unit":"37.70","person":"1.00"}"#,
             "",
         )
         .expect("存大病固定加项");
-    f.service
-        .save_pay_rule(keys::HPF_DISTRICT, ym("2026-01"), "class1", "")
-        .expect("存档位");
 
-    // 读得回：缴费参数页的清单里，现行版本就是刚存的
+    // 读得回：缴费参数页的清单里，现行版本就是刚存的；清单里没有档位那一键
     let views = f.service.pay_rules().expect("读参数清单");
     let view_of = |key: &str| {
         views
@@ -1372,27 +1389,133 @@ fn social_rule_keys_go_through_validate_rule() {
         Some(r#"{"upper":"22017.00","lower":"4403.00"}"#)
     );
     assert_eq!(
-        view_of(keys::HPF_DISTRICT)
+        view_of(keys::HPF_BOUNDS)
             .current
             .as_ref()
             .map(|rule| rule.value_text.as_str()),
-        Some("class1")
+        Some(r#"{"upper":"32543.00","lower":"2120.00"}"#)
+    );
+    assert!(!view_of(keys::HPF_BOUNDS).current_is_legacy);
+    assert!(
+        !views.iter().any(|view| view.key == keys::HPF_DISTRICT),
+        "「本单位公积金下限用哪一档」不再登记，清单里没有它"
     );
     // 同键同月再存是覆盖那一版，不是另存一版（现成用例的行为，社保键照旧）
     f.service
-        .save_pay_rule(keys::HPF_DISTRICT, ym("2026-01"), "class2", "改档位")
+        .save_pay_rule(
+            keys::CRITICAL_ILLNESS,
+            ym("2026-01"),
+            r#"{"unit":"0","person":"0"}"#,
+            "改成 0",
+        )
         .expect("覆盖那一版");
     // 重新读一遍：刚才那份清单是覆盖之前取的
     let views = f.service.pay_rules().expect("重新读参数清单");
     let view = views
         .iter()
-        .find(|view| view.key == keys::HPF_DISTRICT)
+        .find(|view| view.key == keys::CRITICAL_ILLNESS)
         .expect("清单里应当有这一键");
     assert_eq!(view.versions.len(), 1, "同键同月只有一版");
     assert_eq!(
         view.current.as_ref().map(|rule| rule.value_text.as_str()),
-        Some("class2")
+        Some(r#"{"unit":"0","person":"0"}"#)
     );
+}
+
+/// v0.1.0 留下的库：公积金上下限按三个档位存，另有两版"本单位用哪一档"的记录（1 月起一类区、10 月起二类区）。
+/// 升级之后不改库：参数清单给界面的是按档位定下来的那一个下限——现行的那一版按今天所在的月份定（二类区），
+/// 其余各版按自己生效的那个月定；库里的记录原样不动。再存一版现行存法的只是另存，旧记录还在。
+#[test]
+fn legacy_hpf_tiers_are_shown_as_one_lower_bound_without_touching_the_library() {
+    let f = Fixture::new("legacy_tiers");
+    let legacy = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+    let early = f.rule(keys::HPF_BOUNDS, "2025-01", legacy);
+    f.rule(keys::HPF_BOUNDS, "2026-09", legacy);
+    f.rule(keys::HPF_DISTRICT, "2025-01", "class1");
+    f.rule(keys::HPF_DISTRICT, "2026-10", "class2");
+
+    let view = f
+        .service
+        .pay_rules()
+        .expect("读参数清单")
+        .into_iter()
+        .find(|view| view.key == keys::HPF_BOUNDS)
+        .expect("清单里应当有公积金上下限");
+    // 今天用到的是 2026-09 那一版 + 10 月起的二类区（用例在 2026-10 之后的任何一天跑都成立）
+    let current = view.current.as_ref().expect("有现行的一版");
+    assert_eq!(current.effective_from, ym("2026-09"));
+    assert_eq!(
+        current.value_text, r#"{"upper":"32543.00","lower":"2120.00"}"#,
+        "现行的那一版按今天的月份定：二类区的下限"
+    );
+    assert!(view.current_is_legacy, "库里那一版还是旧版的存法");
+    // 历史里的旧版（2025-01 起）按它生效那个月定：一类区
+    let shown = |from: &str| {
+        view.versions
+            .iter()
+            .find(|rule| rule.effective_from == ym(from))
+            .unwrap_or_else(|| panic!("清单里应当有自 {from} 起的一版"))
+            .value_text
+            .clone()
+    };
+    assert_eq!(
+        shown("2025-01"),
+        r#"{"upper":"32543.00","lower":"2270.00"}"#
+    );
+    assert_eq!(
+        shown("2026-09"),
+        r#"{"upper":"32543.00","lower":"2120.00"}"#
+    );
+    // 档位那一键不在清单里；库里的四条记录（含档位的两条）原样不动
+    let views = f.service.pay_rules().expect("读参数清单");
+    assert!(!views.iter().any(|view| view.key == keys::HPF_DISTRICT));
+    let stored = f.raw(|conn| {
+        repo::pay::pay_rules(conn)
+            .expect("读参数表")
+            .into_iter()
+            .filter(|rule| rule.rule_key == keys::HPF_DISTRICT || rule.id == early)
+            .map(|rule| (rule.rule_key, rule.value_text))
+            .collect::<Vec<(String, String)>>()
+    });
+    assert_eq!(stored.len(), 3, "两条档位记录和最早那一版上下限都还在");
+    assert!(
+        stored
+            .iter()
+            .any(|(key, value)| key == keys::HPF_DISTRICT && value == "class2"),
+        "{stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|(key, value)| key == keys::HPF_BOUNDS && value == legacy),
+        "库里那一版没被改写：{stored:?}"
+    );
+
+    // 像编辑器那样从本月另存一版（上限 + 一个下限）：只是多了一版，旧记录还在
+    f.service
+        .save_pay_rule(
+            keys::HPF_BOUNDS,
+            ym("2026-12"),
+            r#"{"upper":"32543.00","lower":"2120.00"}"#,
+            "按二类区重新保存",
+        )
+        .expect("另存一版");
+    let views = f.service.pay_rules().expect("重新读参数清单");
+    let view = views
+        .iter()
+        .find(|view| view.key == keys::HPF_BOUNDS)
+        .expect("清单里应当有公积金上下限");
+    assert_eq!(view.versions.len(), 3, "另存是加一版，不是改旧的那一版");
+    assert!(!view.current_is_legacy, "现行的是新存的那一版");
+    let still_there = f.raw(|conn| {
+        repo::pay::pay_rules(conn)
+            .expect("读参数表")
+            .into_iter()
+            .filter(|rule| rule.id == early)
+            .map(|rule| rule.value_text)
+            .collect::<Vec<String>>()
+    });
+    assert_eq!(still_there, vec![legacy.to_string()]);
 }
 
 // ---------- 启用自动计算 ----------

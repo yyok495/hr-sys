@@ -569,9 +569,7 @@ fn params() -> SocialParams {
             default(keys::BASE_BOUNDS),
         )
         .expect("参考值合法"),
-        hpf_bounds: social::parse_social_hpf_bounds(keys::HPF_BOUNDS, default(keys::HPF_BOUNDS))
-            .expect("参考值合法"),
-        hpf_district: social::parse_hpf_district(keys::HPF_DISTRICT, default(keys::HPF_DISTRICT))
+        hpf_bounds: social::parse_social_bounds(keys::HPF_BOUNDS, default(keys::HPF_BOUNDS))
             .expect("参考值合法"),
         critical_illness: social::parse_critical_illness(
             keys::CRITICAL_ILLNESS,

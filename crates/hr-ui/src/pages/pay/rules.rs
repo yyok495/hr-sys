@@ -372,7 +372,7 @@ impl PayRulesPage {
             let Some(spec) = pay_rule::spec(&view.key) else {
                 continue;
             };
-            // 社保的十个键按缴费月份取值，归"缴费参数"页管（二期第 2 步开发方案 1.5、S8）；
+            // 社保的九个键按缴费月份取值，归"缴费参数"页管（二期第 2 步开发方案 1.5、S8）；
             // 在它建好之前，工资规则页不显示它们，免得"按缴费月份取值"的一组和这里的三档混在一起
             if spec.scope == RuleScope::Contribution {
                 continue;

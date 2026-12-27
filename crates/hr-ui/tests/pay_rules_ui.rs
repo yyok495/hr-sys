@@ -268,12 +268,12 @@ fn scope_label(scope: RuleScope) -> &'static str {
     match scope {
         RuleScope::PayMonth => "工资月份",
         RuleScope::TaxPeriod => "税款所属期",
-        // 社保的十个键归"缴费参数"页，工资规则页不显示它们（页面把 Contribution 的行滤掉了）
+        // 社保的九个键归"缴费参数"页，工资规则页不显示它们（页面把 Contribution 的行滤掉了）
         RuleScope::Contribution => "缴费月份",
     }
 }
 
-/// 工资规则页显示的键：登记清单里除社保十个键之外的全部（它们按缴费月份取值，归"缴费参数"页管，
+/// 工资规则页显示的键：登记清单里除社保九个键之外的全部（它们按缴费月份取值，归"缴费参数"页管，
 /// 二期第 2 步开发方案 1.5；那一页建好之前页面上没有它们的行）。
 fn page_rules() -> impl Iterator<Item = &'static hr_domain::pay_rule::RuleSpec> {
     pay_rule::RULES

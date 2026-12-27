@@ -28,7 +28,7 @@ use hr_app::HrService;
 use hr_domain::dates::YearMonth;
 use hr_domain::model::AuditEntry;
 use hr_domain::model::codes;
-use hr_domain::pay_model::{PayMonth, TaxPeriod};
+use hr_domain::pay_model::{PayMonth, PayRule, PayRuleId, TaxPeriod};
 use hr_domain::pay_rule::{self, RuleScope, keys};
 use hr_ui::pages::social_params::SocialParamsPage;
 use hr_ui::pages::social_params::editor::Slot;
@@ -86,7 +86,7 @@ fn eid(key: &str, part: &str) -> ElementId {
     ElementId::from(format!("sp-edit-{short}-{part}"))
 }
 
-/// 这一页管的十个键，按登记清单的顺序。
+/// 这一页管的九个键，按登记清单的顺序。
 fn contribution_rules() -> Vec<&'static hr_domain::pay_rule::RuleSpec> {
     pay_rule::RULES
         .iter()
@@ -273,27 +273,31 @@ fn open_page_after(
 }
 
 // ---------------------------------------------------------------------------
-// 版面：十个键各一行，"自动计算"卡片在最上面
+// 版面：九个键各一行，"自动计算"卡片在最上面
 // ---------------------------------------------------------------------------
 
-/// 登记清单里按缴费月份取值的十个键按原顺序各有一行；结构化的键有「修改…」和一句话摘要、没有行内的
-/// 值控件和「保存」；大病是两个金额格、档位是一个下拉，都带「自（缴费月份）」和「保存」；每行都有
-/// 参考值（人话写法）和「历史…」；还没有值的行标着"还没有设置"；没启用时"自动计算"卡片是状态加「启用…」。
+/// 登记清单里按缴费月份取值的九个键按原顺序各有一行（2026-12-27 起公积金下限不分档，没有"用哪一档"那一键）；
+/// 结构化的键有「修改…」和一句话摘要、没有行内的值控件和「保存」；大病是两个金额格，带「自（缴费月份）」和「保存」；
+/// 每行都有参考值（人话写法）和「历史…」；还没有值的行标着"还没有设置"；没启用时"自动计算"卡片是状态加「启用…」。
 #[gpui_kit::test]
-fn ten_contribution_keys_have_their_rows(cx: &mut TestAppContext) {
+fn nine_contribution_keys_have_their_rows(cx: &mut TestAppContext) {
     let (window, _service, _shell, page) = open_page(cx);
 
     let listed: Vec<&'static str> = state(&page, cx, |page, _| page.keys());
     let expected: Vec<&'static str> = contribution_rules().iter().map(|spec| spec.key).collect();
     assert_eq!(listed, expected, "按登记清单的顺序，一个键一行");
-    assert_eq!(listed.len(), 10, "方案 1.3 的十个键");
+    assert_eq!(listed.len(), 9, "九个键");
+    assert!(
+        !listed.contains(&keys::HPF_DISTRICT),
+        "「本单位公积金下限用哪一档」不再登记，页面上没有它这一行"
+    );
 
     let _unused = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("sp-list").visible());
         assert_eq!(
             window.find("sp-card").label(),
-            Some("缴费参数（按缴费月份取值），共 10 项")
+            Some("缴费参数（按缴费月份取值），共 9 项")
         );
         // "自动计算"卡片：没启用时是状态说明加「启用…」，没有"已启用"的标签
         assert!(window.find("sp-auto-card").visible());
@@ -311,7 +315,8 @@ fn ten_contribution_keys_have_their_rows(cx: &mut TestAppContext) {
                 "{what}还没有值，要标着「还没有设置」"
             );
             assert_eq!(window.find(id(key, "-history")).label(), Some("历史…"));
-            let structured = !matches!(key, keys::CRITICAL_ILLNESS | keys::HPF_DISTRICT);
+            // 大病是行内表单（两个金额格）；其余八个结构化的键在编辑器里改
+            let structured = key != keys::CRITICAL_ILLNESS;
             assert_eq!(
                 window.try_find(id(key, "-edit")).is_some(),
                 structured,
@@ -332,6 +337,10 @@ fn ten_contribution_keys_have_their_rows(cx: &mut TestAppContext) {
                 !structured,
                 "{what}的生效月份"
             );
+            assert!(
+                window.try_find(id(key, "-value")).is_none(),
+                "{what}这一页已经没有下拉类的值控件"
+            );
             if key == keys::CRITICAL_ILLNESS {
                 assert!(
                     window.try_find(id(key, "-value-unit")).is_some(),
@@ -346,9 +355,6 @@ fn ten_contribution_keys_have_their_rows(cx: &mut TestAppContext) {
                     Some(true),
                     "没改过是灰的"
                 );
-            }
-            if key == keys::HPF_DISTRICT {
-                assert!(window.try_find(id(key, "-value")).is_some(), "{what}的下拉");
             }
         }
 
@@ -385,17 +391,13 @@ fn ten_contribution_keys_have_their_rows(cx: &mut TestAppContext) {
         );
         assert_eq!(
             window.find(id(keys::HPF_BOUNDS, "-reference")).label(),
-            Some("参考值：上限 32,543.00；下限 一类 2,270.00 / 二类 2,120.00 / 三类 1,970.00")
+            Some("参考值：上限 32,543.00；下限 2,270.00")
         );
         assert_eq!(
             window
                 .find(id(keys::CRITICAL_ILLNESS, "-reference"))
                 .label(),
             Some("参考值：个人 1.00 元 / 单位 37.70 元（每月）")
-        );
-        assert_eq!(
-            window.find(id(keys::HPF_DISTRICT, "-reference")).label(),
-            Some("参考值：一类区（class1）")
         );
     });
 }
@@ -410,15 +412,15 @@ fn the_list_scrolls_to_the_last_row(cx: &mut TestAppContext) {
         }
         let list = window.find("sp-list").bounds();
         assert!(f32::from(list.size.height) > 300., "列表的可视高");
-        // 没滚之前最后一行不该看得见
+        // 没滚之前最后一行（大病）不该看得见
         assert!(
-            !window.find(id(keys::HPF_DISTRICT, "-row")).visible(),
+            !window.find(id(keys::CRITICAL_ILLNESS, "-row")).visible(),
             "没滚之前最后一行不该看得见"
         );
     });
     scroll_list(window, 5000., cx);
     let _unused = cx.update_window(window, |_, window, _cx| {
-        let last = window.find(id(keys::HPF_DISTRICT, "-row"));
+        let last = window.find(id(keys::CRITICAL_ILLNESS, "-row"));
         assert!(last.visible(), "滚到底之后最后一行要看得见：{last:?}");
     });
 }
@@ -786,20 +788,6 @@ fn filling_with_the_reference_does_not_write_until_saved(cx: &mut TestAppContext
         assert!(window.try_find(id(key, "-fill")).is_none());
         assert!(window.try_find(id(key, "-fill-hint")).is_none());
     });
-
-    // 档位：参考值是编码，直接选中；保存才写库
-    let district = keys::HPF_DISTRICT;
-    scroll_into_view(window, id(district, "-fill"), cx);
-    click(window, id(district, "-fill"), cx);
-    settle(window, cx);
-    assert_eq!(
-        state(&page, cx, |page, cx| page.typed_district(district, cx)),
-        Some("class1".to_string())
-    );
-    assert_eq!(stored_value(&service, district), None, "没点保存，不写库");
-    click(window, id(district, "-save"), cx);
-    settle(window, cx);
-    assert_eq!(stored_value(&service, district), Some("class1".to_string()));
 }
 
 /// 编辑器里的「按现行政策填入」：参考值拆进各格、生效月份空着时带当前月、提醒画出来；不点保存不写库。
@@ -998,23 +986,28 @@ fn the_history_lists_versions_and_voiding_the_newest_goes_back(cx: &mut TestAppC
 // 还有参数没设置时的提醒（2026-12-26 主会话合并时补）
 // ---------------------------------------------------------------------------
 
-/// 还有参数没设置时，"自动计算"卡片先点名还缺哪几个——十个参数都存过版本才有人算得出来，
+/// 还有参数没设置时，"自动计算"卡片先点名还缺哪几个——九个参数都存过版本才有人算得出来，
 /// 而公积金比例的参考值是空的（各单位比例不同，系统不预设），头一回启用最容易漏在这里。
 #[gpui_kit::test]
 fn unset_parameters_are_named_before_enabling(cx: &mut TestAppContext) {
-    // 先存两版（档位、公积金比例），其余八个还没有
+    // 先存两版（公积金上下限、公积金比例），其余七个还没有
     let (window, _service, _shell, page) = open_page_after(
         &[
-            (keys::HPF_DISTRICT, month(-1), "class1"),
+            (
+                keys::HPF_BOUNDS,
+                month(-1),
+                r#"{"upper":"32543.00","lower":"2270.00"}"#,
+            ),
             (keys::RATE_HPF, month(-1), r#"{"rate":"0.05"}"#),
         ],
         cx,
     );
     let missing =
         state(&page, cx, |page, _| page.missing_text()).expect("还有参数没设置，要有提醒");
-    assert!(missing.contains("8 个"), "{missing}");
+    assert!(missing.contains("7 个"), "{missing}");
+    assert!(missing.contains("九个参数都设置过"), "{missing}");
     for spec in contribution_rules() {
-        let stored = matches!(spec.key, keys::HPF_DISTRICT | keys::RATE_HPF);
+        let stored = matches!(spec.key, keys::HPF_BOUNDS | keys::RATE_HPF);
         assert_eq!(
             missing.contains(spec.label),
             !stored,
@@ -1036,7 +1029,7 @@ fn unset_parameters_are_named_before_enabling(cx: &mut TestAppContext) {
     });
 }
 
-/// 十个参数都存过版本：不再提醒。
+/// 九个参数都存过版本：不再提醒。
 #[gpui_kit::test]
 fn no_reminder_once_every_parameter_is_set(cx: &mut TestAppContext) {
     let saves: Vec<(&'static str, YearMonth, &'static str)> = contribution_rules()
@@ -1257,7 +1250,9 @@ fn dialogs_stack_on_the_page_with_unique_accessibility_ids(cx: &mut TestAppConte
         assert!(page.read(cx).history().is_none());
     });
 
-    // 启用的确认框开着、取消关掉（这一页没启用，正好走一遍单向切换的确认）
+    // 启用的确认框开着、取消关掉（这一页没启用，正好走一遍单向切换的确认）；
+    // 「启用…」在列表最上面，先滚回顶上再点
+    scroll_list(window, -5000., cx);
     click(window, "sp-auto-enable", cx);
     draw(window, cx);
     click(window, "cancel", cx);
@@ -1280,16 +1275,20 @@ fn dialogs_stack_on_the_page_with_unique_accessibility_ids(cx: &mut TestAppConte
 // 版面：改过值之后的提醒不挤窄名称块
 // ---------------------------------------------------------------------------
 
-/// 改了档位之后"这一版改了之后……"的提醒出现：它独占一行画在整行下面、左缘和名称对齐，年月栏那一栏是定宽的，
-/// 名称那一块没有被挤窄。2026-12-26 使用者在缴费参数页选"二类区"时看到名称那一块被挤成一行一两个字的窄柱——
+/// 改了大病的金额之后"这一版改了之后……"的提醒出现：它独占一行画在整行下面、左缘和名称对齐，年月栏那一栏是定宽的，
+/// 名称那一块没有被挤窄。2026-12-26 使用者在缴费参数页改公积金档位时看到名称那一块被挤成一行一两个字的窄柱——
 /// 提醒原来画在年月栏那一列里，那一栏没有定宽，整句话不折行地把它撑到七百多像素。无头测试里中文字形窄，
 /// 当时挤得没有那么厉害，所以这里主要断言结构（提醒画在哪），宽度只卡一个宽松的下限。
+/// （2026-12-27 公积金下限不再分档，那一行没有了；行内表单只剩大病，提醒的画法是同一段代码，改用它来触发。）
 #[gpui_kit::test]
 fn a_changed_value_puts_the_month_hint_on_its_own_line_without_squeezing_the_name_block(
     cx: &mut TestAppContext,
 ) {
-    let key = keys::HPF_DISTRICT;
-    let (window, service, shell, page) = open_page_after(&[(key, month(-1), "class1")], cx);
+    let key = keys::CRITICAL_ILLNESS;
+    let (window, service, shell, page) = open_page_after(
+        &[(key, month(-1), r#"{"unit":"37.70","person":"1.00"}"#)],
+        cx,
+    );
     // 建一个编辑中的月份（比现行那一版晚），改值之后才会提醒；让登记处通知页面重新取数
     let open_month = month(0);
     let tax_month = month(1);
@@ -1323,9 +1322,11 @@ fn a_changed_value_puts_the_month_hint_on_its_own_line_without_squeezing_the_nam
         );
     });
 
-    // 改了档位：提醒出现，独占一行
+    // 改了大病的单位金额：提醒出现，独占一行
     let _unused = cx.update_window(window, |_, window, cx| {
-        page.update(cx, |page, cx| page.type_district(key, "class2", window, cx));
+        page.update(cx, |page, cx| {
+            page.type_critical_illness(key, "38", "1", window, cx)
+        });
     });
     settle(window, cx);
     assert_eq!(
@@ -1338,7 +1339,7 @@ fn a_changed_value_puts_the_month_hint_on_its_own_line_without_squeezing_the_nam
         let hint = window.find(id(key, "-from-hint")).bounds();
         assert!(hint.size.height > px(0.), "提醒要画出来：{hint:?}");
         let name = window.find(id(key, "-name")).bounds();
-        let value = window.find(id(key, "-value")).bounds();
+        let value = window.find(id(key, "-value-unit")).bounds();
         let from = window.find(id(key, "-from")).bounds();
         let from_label = window.find(id(key, "-from-label")).bounds();
         assert!(
@@ -1358,4 +1359,241 @@ fn a_changed_value_puts_the_month_hint_on_its_own_line_without_squeezing_the_nam
             "年月栏那一栏是定宽的：年月栏 {from:?}，说明 {from_label:?}"
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// 旧库（v0.1.0）：公积金上下限按三个档位存、另有一版"本单位用哪一档"
+// ---------------------------------------------------------------------------
+
+/// v0.1.0 存公积金上下限的写法：三个档位的下限都带着。
+const LEGACY_HPF_BOUNDS: &str =
+    r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+
+/// 另开一个到同一个数据文件的连接，读出 `key` 这一键在库里的各版（生效月份，值文本），旧的在前。
+/// 页面和编辑器给的是服务层换过写法的副本，要核对"库里的记录没被改写"只能直接读库。
+fn stored_versions(service: &HrService, key: &str) -> Vec<(String, String)> {
+    let now = hr_domain::clock::now_text();
+    let (storage, _report) =
+        hr_storage::Storage::open(&hr_storage::OpenOptions::new(service.data_dir(), now))
+            .expect("读库核对");
+    let mut versions: Vec<(hr_domain::dates::YearMonth, String)> =
+        hr_storage::repo::pay::pay_rules(storage.connection())
+            .expect("读参数表")
+            .into_iter()
+            .filter(|rule| rule.rule_key == key && !rule.voided)
+            .map(|rule| (rule.effective_from, rule.value_text))
+            .collect();
+    versions.sort();
+    versions
+        .into_iter()
+        .map(|(from, value)| (from.display(), value))
+        .collect()
+}
+
+/// 先经服务层存好 `saves` 里的几版，再**直接往参数表里**写 `raw` 这几版旧格式的记录
+/// （`social.hpf_district` 不再登记，经服务层存不进去），然后打开外壳切到缴费参数页。
+fn open_legacy_page(
+    saves: &[(&'static str, YearMonth, &'static str)],
+    raw: &[(&'static str, YearMonth, &'static str)],
+    cx: &mut TestAppContext,
+) -> Opened {
+    let service = common::empty_service(PREFIX);
+    for (key, from, value) in saves {
+        save(&service, key, *from, value);
+    }
+    // 关掉服务再另开一个到同一个数据文件的连接写参数表；写完重新打开服务
+    let dir = service.data_dir().to_path_buf();
+    drop(service);
+    let now = hr_domain::clock::now_text();
+    let (storage, _report) =
+        hr_storage::Storage::open(&hr_storage::OpenOptions::new(dir.clone(), now))
+            .expect("打开数据文件写旧版的记录");
+    for (key, from, value) in raw {
+        let mut rule = PayRule {
+            id: PayRuleId(0),
+            rule_key: (*key).to_string(),
+            effective_from: *from,
+            value_text: (*value).to_string(),
+            note: String::new(),
+            voided: false,
+        };
+        hr_storage::repo::pay::insert_pay_rule(
+            storage.connection(),
+            &mut rule,
+            "2026-01-01 09:00:00",
+            "测试用户",
+        )
+        .expect("写旧版的参数记录");
+    }
+    drop(storage);
+    let (service, _report) = HrService::open(dir, "界面测试").expect("重新打开数据文件");
+    cx.update(hr_ui::init);
+    let (window, shell) = open_shell_with(Arc::clone(&service), cx);
+    let page = show_page(window, &shell, cx);
+    (window, service, shell, page)
+}
+
+/// 旧库里公积金上下限是三个档位、档位记录上月起换成了二类区：页面的摘要写的是本月用到的那一个下限（二类区）；
+/// 打开编辑器只有上限、下限两格，生效月份带的是**当前月**，顶部提醒"保存是从本月另存一版"；
+/// 点保存之后库里多了一版现行存法的，旧的那一版原文不动。
+#[gpui_kit::test]
+fn a_legacy_library_shows_one_lower_bound_and_resaves_from_this_month(cx: &mut TestAppContext) {
+    let key = keys::HPF_BOUNDS;
+    let (window, service, _shell, page) = open_legacy_page(
+        &[],
+        &[
+            (key, month(-10), LEGACY_HPF_BOUNDS),
+            (keys::HPF_DISTRICT, month(-10), "class1"),
+            (keys::HPF_DISTRICT, month(-1), "class2"),
+        ],
+        cx,
+    );
+
+    // 行上的摘要：按本月的档位（二类区）定下来的那一个下限；参考值是现行存法的人话
+    scroll_into_view(window, id(key, "-edit"), cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(id(key, "-summary")).label().map(str::to_string),
+            Some(format!(
+                "上限 32,543.00；下限 2,120.00（自 {} 起）",
+                month(-10).display()
+            ))
+        );
+        assert_eq!(
+            window.find(id(key, "-reference")).label(),
+            Some("参考值：上限 32,543.00；下限 2,270.00")
+        );
+    });
+
+    // 打开编辑器：两格是定下来的那一个下限，生效月份是当前月，顶部提醒画出来
+    // 滚进可视区时按钮可能只露出顶上一小截（点在列表的可视范围之外点不中）：再往下滚一点再点
+    scroll_list(window, 150., cx);
+    click(window, id(key, "-edit"), cx);
+    settle(window, cx);
+    let _unused = cx.update_window(window, |_, _window, cx| {
+        let editor = page.read(cx).editor().expect("编辑器开着").clone();
+        let editor = editor.read(cx);
+        assert_eq!(
+            editor.cell_text(Slot::Upper, cx).as_deref(),
+            Some("32,543.00")
+        );
+        assert_eq!(
+            editor.cell_text(Slot::Lower, cx).as_deref(),
+            Some("2,120.00"),
+            "下限格是按本月的档位定下来的那一个"
+        );
+        assert_eq!(editor.from_text(cx), month(0).display(), "从本月起另存一版");
+        assert!(editor.is_legacy());
+        assert!(editor.problem().is_none());
+    });
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.find(eid(key, "legacy")).visible(),
+            "「保存是从本月另存一版」的提醒画出来了"
+        );
+        assert!(
+            window.try_find(eid(key, "lower2")).is_none()
+                && window.try_find(eid(key, "lower3")).is_none(),
+            "只有上限、下限两格，没有二类、三类区的下限格"
+        );
+    });
+
+    // 不改，直接保存：库里多了一版现行存法的（本月起），旧的那一版原文不动
+    click(window, eid(key, "save"), cx);
+    settle(window, cx);
+    let view = rule_view(&service, key);
+    assert_eq!(view.versions.len(), 2, "另存是加一版，旧的那一版还在");
+    assert!(!view.current_is_legacy, "现行的是新存的那一版");
+    assert_eq!(
+        view.current
+            .as_ref()
+            .map(|rule| (rule.effective_from, rule.value_text.as_str())),
+        Some((month(0), r#"{"upper":"32543.00","lower":"2120.00"}"#)),
+        "存的是现行存法：上限加本单位的一个下限"
+    );
+    let stored = stored_versions(&service, key);
+    assert!(
+        stored.contains(&(month(-10).display(), LEGACY_HPF_BOUNDS.to_string())),
+        "库里旧的那一版没被改写：{stored:?}"
+    );
+    // 页面重新取数：摘要换成新存的那一版
+    scroll_into_view(window, id(key, "-edit"), cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(id(key, "-summary")).label().map(str::to_string),
+            Some(format!(
+                "上限 32,543.00；下限 2,120.00（自 {} 起）",
+                month(0).display()
+            ))
+        );
+    });
+}
+
+/// 旧库按三个档位存、库里却没有"用哪一档"的记录（那时本来就算不出来）：摘要说还没定下本单位的下限；
+/// 打开编辑器上限带出来了、下限空着，表单下面说清怎么办，生效月份还是那一版的；填上下限保存就覆盖成现行存法。
+#[gpui_kit::test]
+fn a_legacy_library_with_no_district_record_asks_for_the_lower_bound(cx: &mut TestAppContext) {
+    let key = keys::HPF_BOUNDS;
+    let (window, service, _shell, page) =
+        open_legacy_page(&[], &[(key, month(-10), LEGACY_HPF_BOUNDS)], cx);
+
+    scroll_into_view(window, id(key, "-edit"), cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let summary = window.find(id(key, "-summary"));
+        let summary = summary.label().unwrap_or_default();
+        assert!(
+            summary.starts_with("旧版按三个档位存的，还没定下本单位的下限"),
+            "{summary}"
+        );
+    });
+
+    // 滚进可视区时按钮可能只露出顶上一小截（点在列表的可视范围之外点不中）：再往下滚一点再点
+    scroll_list(window, 150., cx);
+    click(window, id(key, "-edit"), cx);
+    settle(window, cx);
+    let _unused = cx.update_window(window, |_, _window, cx| {
+        let editor = page.read(cx).editor().expect("编辑器开着").clone();
+        let editor = editor.read(cx);
+        assert_eq!(
+            editor.cell_text(Slot::Upper, cx).as_deref(),
+            Some("32,543.00"),
+            "上限照带出来"
+        );
+        assert_eq!(
+            editor.cell_text(Slot::Lower, cx).as_deref(),
+            Some(""),
+            "下限空着"
+        );
+        assert_eq!(
+            editor.from_text(cx),
+            month(-10).display(),
+            "这一版本来就定不下下限，重新填一遍直接覆盖它"
+        );
+        assert!(!editor.is_legacy());
+        let problem = editor.problem().expect("表单下面要说清怎么办");
+        assert!(
+            problem.contains("找不到当时「用哪一档」的记录"),
+            "文字要说清原因：{problem}"
+        );
+    });
+
+    // 填上下限保存：那一版被换成现行存法，不再提醒
+    let _unused = cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| {
+            page.type_editor_cell(Slot::Lower, "2120", window, cx)
+        });
+    });
+    click(window, eid(key, "save"), cx);
+    settle(window, cx);
+    let view = rule_view(&service, key);
+    assert_eq!(view.versions.len(), 1, "覆盖那一版，不是另存");
+    assert!(!view.current_is_legacy);
+    assert_eq!(
+        view.current.as_ref().map(|rule| rule.value_text.as_str()),
+        Some(r#"{"upper":"32543.00","lower":"2120.00"}"#)
+    );
 }

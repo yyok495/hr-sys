@@ -2,8 +2,13 @@
 //! 社保缴费基数上下限、公积金缴存基数上下限的对话框内容。
 //!
 //! 照预扣率表编辑器的做法（`pay/tax_table.rs`）：顶部是说明加「按现行政策填入」，中间逐格编辑，
-//! 最下面填生效月份（缴费月份）和这一版的说明。这一页的结构化键每个都是一行几格（费率是单位、个人两格），
+//! 最下面填生效月份（缴费月份）和这一版的说明。这一页的结构化键每个都是一行几格（费率是单位、个人两格；
+//! 两种上下限都是上限、下限两格——公积金的下限 2026-12-27 起只存本单位的一个数，不再分档），
 //! 没有可增删的行，所以没有「添加」「移除」。
+//!
+//! 旧库（v0.1.0）按三个档位存的公积金上下限：服务层给编辑器的现行一版已经是按档位定下来的那一个下限，
+//! 这里只管显示和另存。那一版在库里还是旧版的时，生效月份带成**当前月**、顶上提醒一句——点保存是从本月起
+//! 另存一版，库里旧的那一版原样留着（它管着更早的月份，改写它会让那些月份的公积金跟着变）。
 //!
 //! 这里只做采集和显示，规矩有三条：
 //!
@@ -35,7 +40,7 @@ use hr_domain::dates::YearMonth;
 use hr_domain::money;
 use hr_domain::pay_model::{PayRule, SocialKind};
 use hr_domain::pay_rule::{self, RuleSpec};
-use hr_domain::social::{self, Bounds, HpfBounds, KindRates};
+use hr_domain::social::{self, Bounds, KindRates};
 
 use crate::metrics::{CONTROL_HEIGHT, standard_button};
 use crate::support::{self, MonthFieldState, month_control};
@@ -58,6 +63,10 @@ const BLANK_AMOUNT: &str = "还没有填：请写成金额，例如 22017.00";
 /// 编辑器里"参考值"那句说明（昆明的数据有没核实的项，使用者要知道）。
 const REFERENCE_NOTE: &str =
     "参考值来自昆明的公开数据，未核实的项见各项说明；正式使用前请据实核对。";
+/// 现行的一版在库里是旧版按三个档位存的：顶部提醒这一句。
+const LEGACY_HINT: &str = "现行的一版是旧版程序按三个档位存的（一类区 / 二类区 / 三类区）。这里显示的是本月用到的那一档的下限；点「保存」会从本月起另存一版只带这一个下限的，原来那一版原样留着。";
+/// 旧版的三档又定不下用哪一档（库里没有档位的记录）：画在整个表单下面的话。
+const LEGACY_UNSETTLED: &str = "现行的一版是旧版程序按三个档位存的，找不到当时「用哪一档」的记录，定不下本单位的下限；请填上上限和本单位的下限后保存。";
 
 /// 比例输入框的宽度。
 const RATE_WIDTH: f32 = 190.;
@@ -99,7 +108,7 @@ pub enum EditorKind {
     Rate(SocialKind),
     /// 社保缴费基数上下限（四个社保险种共用一套）。
     InsuranceBounds,
-    /// 公积金缴存基数上下限（下限按三个档位分）。
+    /// 公积金缴存基数上下限（上限加本单位的一个下限；格子和社保上下限一样）。
     HpfBounds,
 }
 
@@ -124,12 +133,9 @@ impl EditorKind {
         matches!(self, Self::Rate(SocialKind::Hpf))
     }
 
-    /// 对话框的宽度（像素）：格多的公积金上下限宽一些。
+    /// 对话框的宽度（像素）：每一种都是一行两格，同一个宽度。
     fn dialog_width(self) -> f32 {
-        match self {
-            Self::Rate(_) | Self::InsuranceBounds => 720.,
-            Self::HpfBounds => 900.,
-        }
+        720.
     }
 }
 
@@ -142,12 +148,8 @@ pub enum Slot {
     Person,
     /// 上限。
     Upper,
-    /// 下限（社保上下限的下限 / 公积金一类区的下限）。
+    /// 下限。
     Lower,
-    /// 公积金二类区的下限。
-    Lower2,
-    /// 公积金三类区的下限。
-    Lower3,
 }
 
 impl Slot {
@@ -158,8 +160,6 @@ impl Slot {
             Slot::Person => "person",
             Slot::Upper => "upper",
             Slot::Lower => "lower",
-            Slot::Lower2 => "lower2",
-            Slot::Lower3 => "lower3",
         }
     }
 }
@@ -182,15 +182,13 @@ pub(super) struct EditorSource<'a> {
     pub(super) last_open_month: Option<YearMonth>,
 }
 
-/// 各格的输入框。哪种编辑器用哪几格见 [`SocialEditor::load_cells`]。
+/// 各格的输入框。哪种编辑器用哪几格见 [`CellTexts::build`]。
 struct Cells {
     unit: Option<Entity<InputState>>,
     /// 个人比例；公积金编辑器里是"缴存比例"。
     person: Option<Entity<InputState>>,
     upper: Option<Entity<InputState>>,
     lower: Option<Entity<InputState>>,
-    lower2: Option<Entity<InputState>>,
-    lower3: Option<Entity<InputState>>,
 }
 
 impl Cells {
@@ -200,8 +198,6 @@ impl Cells {
             Slot::Person => self.person.as_ref(),
             Slot::Upper => self.upper.as_ref(),
             Slot::Lower => self.lower.as_ref(),
-            Slot::Lower2 => self.lower2.as_ref(),
-            Slot::Lower3 => self.lower3.as_ref(),
         }
     }
 
@@ -212,8 +208,6 @@ impl Cells {
             (Slot::Person, self.person.as_ref()),
             (Slot::Upper, self.upper.as_ref()),
             (Slot::Lower, self.lower.as_ref()),
-            (Slot::Lower2, self.lower2.as_ref()),
-            (Slot::Lower3, self.lower3.as_ref()),
         ]
         .into_iter()
         .find(|(_, cell)| cell.is_some_and(|cell| cell == state))
@@ -226,12 +220,54 @@ impl Cells {
             self.person.as_ref(),
             self.upper.as_ref(),
             self.lower.as_ref(),
-            self.lower2.as_ref(),
-            self.lower3.as_ref(),
         ]
         .into_iter()
         .flatten()
         .collect()
+    }
+}
+
+/// 建格子时各格的初始文字（这一种编辑器没有的格是空串，不会建出来）。
+#[derive(Default)]
+struct CellTexts {
+    unit: String,
+    person: String,
+    upper: String,
+    lower: String,
+}
+
+impl CellTexts {
+    /// 按种类建出各格的输入框并订阅它们。公积金只有"缴存比例"一格（解析时单位、个人两栏装的是同一个值）；
+    /// 两种上下限都是上限、下限两格。
+    fn build(
+        &self,
+        kind: EditorKind,
+        window: &mut Window,
+        cx: &mut Context<SocialEditor>,
+    ) -> Cells {
+        let mut cell = |text: &str, placeholder: &'static str| {
+            SocialEditor::make_cell(text, placeholder, window, cx)
+        };
+        match kind {
+            EditorKind::Rate(SocialKind::Hpf) => Cells {
+                unit: None,
+                person: Some(cell(&self.person, RATE_PLACEHOLDER)),
+                upper: None,
+                lower: None,
+            },
+            EditorKind::Rate(_) => Cells {
+                unit: Some(cell(&self.unit, RATE_PLACEHOLDER)),
+                person: Some(cell(&self.person, RATE_PLACEHOLDER)),
+                upper: None,
+                lower: None,
+            },
+            EditorKind::InsuranceBounds | EditorKind::HpfBounds => Cells {
+                unit: None,
+                person: None,
+                upper: Some(cell(&self.upper, AMOUNT_PLACEHOLDER)),
+                lower: Some(cell(&self.lower, AMOUNT_PLACEHOLDER)),
+            },
+        }
     }
 }
 
@@ -255,6 +291,9 @@ pub struct SocialEditor {
     last_open_month: Option<YearMonth>,
     /// 刚点过「按现行政策填入」、还没有保存：提醒一句。
     filled: bool,
+    /// 现行的一版在库里是旧版按三个档位存的、已经按档位定下来的那一个下限：顶部提醒一句，
+    /// 生效月份带的是当前月（保存时另存一版，不改写旧的那一版）。
+    legacy: bool,
     /// 某一格的问题（"没填"这一种界面自己查的）。
     field_problem: Option<(Slot, String)>,
     /// 不属于某一格的问题：上下限颠倒、服务层拒绝时的话。
@@ -285,15 +324,10 @@ fn headings(kind: EditorKind) -> Vec<(&'static str, f32)> {
             vec![("缴存比例（单位与个人一致）", HPF_RATE_WIDTH)]
         }
         EditorKind::Rate(_) => vec![("单位比例", RATE_WIDTH), ("个人比例", RATE_WIDTH)],
-        EditorKind::InsuranceBounds => {
+        // 两种上下限都是上限、下限两格：公积金的下限是本单位的一个数，不分档
+        EditorKind::InsuranceBounds | EditorKind::HpfBounds => {
             vec![("上限（元）", AMOUNT_WIDTH), ("下限（元）", AMOUNT_WIDTH)]
         }
-        EditorKind::HpfBounds => vec![
-            ("上限（元）", AMOUNT_WIDTH),
-            ("一类区下限（元）", AMOUNT_WIDTH),
-            ("二类区下限（元）", AMOUNT_WIDTH),
-            ("三类区下限（元）", AMOUNT_WIDTH),
-        ],
     }
 }
 
@@ -318,10 +352,22 @@ impl SocialEditor {
         } = source;
         let current = view.current.clone();
         let reference = view.reference.clone();
+        // 现行的一版是旧版按三个档位存的、服务层已经按档位定下来的：生效月份带成当前月，保存时另存一版——
+        // 改写旧的那一版会让它管着的更早月份的公积金跟着变。定不下来的那种（没有档位的记录）照旧带原月份，
+        // 重新填一遍直接覆盖它
+        let legacy = view.current_is_legacy
+            && current.as_ref().is_some_and(|rule| {
+                matches!(
+                    social::parse_social_hpf_bounds(spec.key, rule.value_text.trim()),
+                    Ok(social::HpfBoundsValue::Single(_))
+                )
+            });
+        let today = YearMonth::of(hr_domain::clock::today()).display();
         let from_text = match (&current, prefill) {
+            (Some(_), _) if legacy => today,
             (Some(rule), _) => rule.effective_from.display(),
             // 填入参考值时生效月份带成当前月
-            (None, true) => YearMonth::of(hr_domain::clock::today()).display(),
+            (None, true) => today,
             (None, false) => String::new(),
         };
         let note_text = current
@@ -351,13 +397,12 @@ impl SocialEditor {
                 person: None,
                 upper: None,
                 lower: None,
-                lower2: None,
-                lower3: None,
             },
             from,
             note,
             last_open_month,
             filled: false,
+            legacy,
             field_problem: None,
             form_problem: None,
             from_problem: None,
@@ -379,15 +424,18 @@ impl SocialEditor {
         cx.observe_in(&editor.from, window, |this, _, _, cx| this.month_edited(cx))
             .detach();
         editor.listen_note(window, cx);
-        // 先把格子建出来（还没有任何值的键也能直接填）；有现行值时再用领域层的解码函数拆出各格，
-        // 解码不了时把领域层的话画在表单下面
+        // 先把格子建出来（还没有任何值的键也能直接填；解码不了时格子是空的，能重新填）；
+        // 有现行值时再用领域层的解码函数拆出各格，解码不了时把领域层的话画在表单下面
         if let Err(error) = editor.load_cells(
             (!value_text.is_empty()).then_some(value_text.as_str()),
             window,
             cx,
         ) {
-            editor.form_problem =
-                Some(format!("现行的一版读不出来，下面是空的：{}", error.message));
+            editor.form_problem = Some(if error.message == LEGACY_UNSETTLED {
+                LEGACY_UNSETTLED.to_string()
+            } else {
+                format!("现行的一版读不出来，下面是空的：{}", error.message)
+            });
         }
         if prefill {
             editor.fill(window, cx);
@@ -434,8 +482,12 @@ impl SocialEditor {
         .detach();
     }
 
-    /// 按值文本重建各格（领域层的 `parse_*` 解码；解码不了时原样报错）。`value` 是 `None` 时建出**全空的格子**
-    /// ——还没有任何值的键（第一次录入）打开编辑器也是一格不缺，直接就能填。
+    /// 按值文本重建各格（领域层的 `parse_*` 解码）。`value` 是 `None` 时建出**全空的格子**——还没有任何值的键
+    /// （第一次录入）打开编辑器也是一格不缺，直接就能填。解码不了时格子照样建出来（全空，能重新填），
+    /// 领域层的话作为错误带回去，由调用方画出来。
+    ///
+    /// 公积金上下限遇到旧版按三个档位存、又定不下用哪一档的：上限照带出来，下限空着让人填，错误是
+    /// [`LEGACY_UNSETTLED`] 那一句（正常到不了这里——服务层给编辑器的要么是现行存法，要么已经按档位定过了）。
     fn load_cells(
         &mut self,
         value: Option<&str>,
@@ -445,87 +497,40 @@ impl SocialEditor {
         let key = self.spec.key;
         // 各格的文字：有值文本时经领域层的解析函数拆出来，没有时全是空串。
         // 比例的格子写的就是存库的小数文本（`0.16`），不是百分数：显示上的人话在页面的摘要里
-        let (mut unit, mut person, mut upper, mut lower, mut lower2, mut lower3) = (
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-            String::new(),
-        );
-        if let Some(value) = value {
+        let mut texts = CellTexts::default();
+        let problem = value.and_then(|value| {
             match self.kind {
                 EditorKind::Rate(kind_of) => {
-                    let rates = social::parse_social_rates(key, value, kind_of)?;
-                    unit = display_text(rates.unit);
-                    person = display_text(rates.person);
+                    social::parse_social_rates(key, value, kind_of).map(|rates| {
+                        texts.unit = display_text(rates.unit);
+                        texts.person = display_text(rates.person);
+                    })
                 }
                 EditorKind::InsuranceBounds => {
-                    let bounds = social::parse_social_bounds(key, value)?;
-                    upper = money::format_cents(bounds.upper_cents);
-                    lower = money::format_cents(bounds.lower_cents);
+                    social::parse_social_bounds(key, value).map(|bounds| {
+                        texts.upper = money::format_cents(bounds.upper_cents);
+                        texts.lower = money::format_cents(bounds.lower_cents);
+                    })
                 }
-                EditorKind::HpfBounds => {
-                    let bounds = social::parse_social_hpf_bounds(key, value)?;
-                    upper = money::format_cents(bounds.upper_cents);
-                    lower = money::format_cents(bounds.lower_class1);
-                    lower2 = money::format_cents(bounds.lower_class2);
-                    lower3 = money::format_cents(bounds.lower_class3);
-                }
+                EditorKind::HpfBounds => match social::parse_social_hpf_bounds(key, value) {
+                    Ok(social::HpfBoundsValue::Single(bounds)) => {
+                        texts.upper = money::format_cents(bounds.upper_cents);
+                        texts.lower = money::format_cents(bounds.lower_cents);
+                        Ok(())
+                    }
+                    Ok(social::HpfBoundsValue::Tiered(tiers)) => {
+                        texts.upper = money::format_cents(tiers.upper_cents);
+                        Err(DomainError::new(key, LEGACY_UNSETTLED.to_string()))
+                    }
+                    Err(error) => Err(error),
+                },
             }
-        }
-        self.cells = Self::make_cells(
-            self.kind, &unit, &person, &upper, &lower, &lower2, &lower3, window, cx,
-        );
-        Ok(())
-    }
-
-    /// 按种类建出各格的输入框并订阅它们。公积金只有"缴存比例"一格（解析时单位、个人两栏装的是同一个值）。
-    #[allow(clippy::too_many_arguments)]
-    fn make_cells(
-        kind: EditorKind,
-        unit: &str,
-        person: &str,
-        upper: &str,
-        lower: &str,
-        lower2: &str,
-        lower3: &str,
-        window: &mut Window,
-        cx: &mut Context<SocialEditor>,
-    ) -> Cells {
-        match kind {
-            EditorKind::Rate(SocialKind::Hpf) => Cells {
-                unit: None,
-                person: Some(Self::make_cell(person, RATE_PLACEHOLDER, window, cx)),
-                upper: None,
-                lower: None,
-                lower2: None,
-                lower3: None,
-            },
-            EditorKind::Rate(_) => Cells {
-                unit: Some(Self::make_cell(unit, RATE_PLACEHOLDER, window, cx)),
-                person: Some(Self::make_cell(person, RATE_PLACEHOLDER, window, cx)),
-                upper: None,
-                lower: None,
-                lower2: None,
-                lower3: None,
-            },
-            EditorKind::InsuranceBounds => Cells {
-                unit: None,
-                person: None,
-                upper: Some(Self::make_cell(upper, AMOUNT_PLACEHOLDER, window, cx)),
-                lower: Some(Self::make_cell(lower, AMOUNT_PLACEHOLDER, window, cx)),
-                lower2: None,
-                lower3: None,
-            },
-            EditorKind::HpfBounds => Cells {
-                unit: None,
-                person: None,
-                upper: Some(Self::make_cell(upper, AMOUNT_PLACEHOLDER, window, cx)),
-                lower: Some(Self::make_cell(lower, AMOUNT_PLACEHOLDER, window, cx)),
-                lower2: Some(Self::make_cell(lower2, AMOUNT_PLACEHOLDER, window, cx)),
-                lower3: Some(Self::make_cell(lower3, AMOUNT_PLACEHOLDER, window, cx)),
-            },
+            .err()
+        });
+        self.cells = texts.build(self.kind, window, cx);
+        match problem {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -698,6 +703,12 @@ impl SocialEditor {
         self.filled
     }
 
+    /// 现行的一版在库里是旧版按三个档位存的（已经按档位定下来的那一个下限）：生效月份带的是当前月，
+    /// 保存时另存一版。
+    pub fn is_legacy(&self) -> bool {
+        self.legacy
+    }
+
     /// 不属于某一格的问题（上下限颠倒、服务层拒绝时的话）。
     pub fn problem(&self) -> Option<String> {
         self.form_problem.clone()
@@ -748,21 +759,13 @@ impl SocialEditor {
                 };
                 social::format_social_rates(&KindRates { unit, person }, kind_of)
             }
-            EditorKind::InsuranceBounds => {
+            EditorKind::InsuranceBounds | EditorKind::HpfBounds => {
+                // 两种上下限是同一种存法（上限 + 一个下限），值文本也用同一个函数拼
                 let bounds = Bounds {
                     upper_cents: self.required_cents(cx, Slot::Upper, "上限")?,
                     lower_cents: self.required_cents(cx, Slot::Lower, "下限")?,
                 };
                 social::format_social_bounds(&bounds)
-            }
-            EditorKind::HpfBounds => {
-                let bounds = HpfBounds {
-                    upper_cents: self.required_cents(cx, Slot::Upper, "上限")?,
-                    lower_class1: self.required_cents(cx, Slot::Lower, "一类区下限")?,
-                    lower_class2: self.required_cents(cx, Slot::Lower2, "二类区下限")?,
-                    lower_class3: self.required_cents(cx, Slot::Lower3, "三类区下限")?,
-                };
-                social::format_social_hpf_bounds(&bounds)
             }
         };
         // 各格都认过了；整份值再看一遍——"上限不能低于下限"这类只有整份值才看得出来的，也由领域层说
@@ -911,6 +914,11 @@ impl SocialEditor {
         let hint = self
             .filled
             .then(|| widgets::hint_line(hint_id, FILLED_HINT, cx).into_any_element());
+        // 现行的一版是旧版按三个档位存的：提醒一句"保存是从本月另存一版"
+        let legacy_id = fixed(format!("sp-edit-{}-legacy", short_of(self.spec.key)));
+        let legacy = self
+            .legacy
+            .then(|| widgets::hint_line(legacy_id, LEGACY_HINT, cx).into_any_element());
         div()
             .v_flex()
             .gap_2()
@@ -936,6 +944,7 @@ impl SocialEditor {
                     .children(fill),
             )
             .children(hint)
+            .children(legacy)
             .into_any_element()
     }
 
@@ -1010,15 +1019,9 @@ impl SocialEditor {
         match self.kind {
             EditorKind::Rate(SocialKind::Hpf) => vec![(Slot::Person, HPF_RATE_WIDTH)],
             EditorKind::Rate(_) => vec![(Slot::Unit, RATE_WIDTH), (Slot::Person, RATE_WIDTH)],
-            EditorKind::InsuranceBounds => {
+            EditorKind::InsuranceBounds | EditorKind::HpfBounds => {
                 vec![(Slot::Upper, AMOUNT_WIDTH), (Slot::Lower, AMOUNT_WIDTH)]
             }
-            EditorKind::HpfBounds => vec![
-                (Slot::Upper, AMOUNT_WIDTH),
-                (Slot::Lower, AMOUNT_WIDTH),
-                (Slot::Lower2, AMOUNT_WIDTH),
-                (Slot::Lower3, AMOUNT_WIDTH),
-            ],
         }
     }
 
@@ -1123,11 +1126,15 @@ fn same_value(kind: EditorKind, key: &'static str, left: &str, right: &str) -> b
             (Ok(left), Ok(right)) => left == right,
             _ => left.trim() == right.trim(),
         },
+        // 两边都是现行的存法（上限 + 一个下限）才比值；有一边是旧版的三档（库里原样的那一版）就比文字
         EditorKind::HpfBounds => match (
             social::parse_social_hpf_bounds(key, left),
             social::parse_social_hpf_bounds(key, right),
         ) {
-            (Ok(left), Ok(right)) => left == right,
+            (
+                Ok(social::HpfBoundsValue::Single(left)),
+                Ok(social::HpfBoundsValue::Single(right)),
+            ) => left == right,
             _ => left.trim() == right.trim(),
         },
     }
@@ -1158,6 +1165,30 @@ mod tests {
             r#"{"unit":"0.1600","person":"0.08"}"#,
             r#"{"unit":"0.16","person":"0.08"}"#,
         ));
+        // 公积金上下限：现行的存法（上限 + 一个下限）解出来比；一边是旧版的三档就比文字
+        let key = pay_rule::keys::HPF_BOUNDS;
+        assert!(same_value(
+            EditorKind::HpfBounds,
+            key,
+            r#"{"upper":"32543.0","lower":"2270.00"}"#,
+            r#"{"upper":"32543.00","lower":"2270.00"}"#,
+        ));
+        assert!(!same_value(
+            EditorKind::HpfBounds,
+            key,
+            r#"{"upper":"32543.00","lower":"2270.00"}"#,
+            r#"{"upper":"32543.00","lower":"2120.00"}"#,
+        ));
+        let legacy = r#"{"upper":"32543.00","lower":"2270.00","lower_class2":"2120.00","lower_class3":"1970.00"}"#;
+        assert!(
+            !same_value(
+                EditorKind::HpfBounds,
+                key,
+                legacy,
+                r#"{"upper":"32543.00","lower":"2270.00"}"#,
+            ),
+            "旧版的三档和定下来的那一个下限不算同一个值：重新保存才算"
+        );
     }
 
     /// 费率键全部留空算"没填"；上下限两键必填，不算"没填"。
@@ -1177,7 +1208,7 @@ mod tests {
         ));
     }
 
-    /// 每一个结构化键都对得上种类；大病和档位不在这里（大病是行内表单，档位是下拉）。
+    /// 每一个结构化键都对得上种类；大病不在这里（它是行内表单）。
     #[test]
     fn editor_kind_matches_keys() {
         assert_eq!(
@@ -1193,6 +1224,5 @@ mod tests {
             Some(EditorKind::HpfBounds)
         );
         assert_eq!(EditorKind::of(pay_rule::keys::CRITICAL_ILLNESS), None);
-        assert_eq!(EditorKind::of(pay_rule::keys::HPF_DISTRICT), None);
     }
 }
