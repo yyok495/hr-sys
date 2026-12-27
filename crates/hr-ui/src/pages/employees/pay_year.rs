@@ -15,7 +15,7 @@ use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme, IndexPath, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Div, ElementId, Entity, InteractiveElement, IntoElement,
     ParentElement, Pixels, StatefulInteractiveElement as _, Styled, TestSupportExt, Window, div,
     px,
 };
@@ -653,54 +653,41 @@ impl PayYearPane {
                 )
                 .into_any_element();
         }
-        // 右对齐的表头 / 金额格：定宽、不收缩，金额的个位和小数点上下对齐
-        let right_cell = |width: f32| div().w(px(width)).flex_shrink_0().text_right();
         // 整张表限宽：分栏拖宽后它靠左、不跟着撑满，险种名和数离得近
         let mut table = div().v_flex().max_w(px(SOCIAL_TABLE_MAX_WIDTH));
-        table = table.child(
+        // 表头的数字格带编号：界面测试拿它们当基准，量每一行的数字是不是排在同一列上
+        let head_cell = |id: &'static str, text: &'static str| {
             div()
-                .h_flex()
-                .items_center()
-                .pb_1()
-                .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("险种"),
-                )
-                .child(
-                    right_cell(SOCIAL_BASE_WIDTH)
-                        .text_xs()
-                        .text_color(muted)
-                        .child("缴费基数"),
-                )
-                .child(
-                    right_cell(SOCIAL_SIDE_WIDTH)
-                        .text_xs()
-                        .text_color(muted)
-                        .child("个人"),
-                )
-                .child(
-                    right_cell(SOCIAL_SIDE_WIDTH)
-                        .text_xs()
-                        .text_color(muted)
-                        .child("单位"),
-                ),
+                .id(id)
+                .aria_label(text)
+                .test_support()
+                .text_xs()
+                .text_color(muted)
+                .text_right()
+                .child(text)
+                .into_any_element()
+        };
+        // 表头、每个险种、合计都从 social_row 过：险种名占满剩下的宽度，三处的数字才在同一列上
+        table = table.child(
+            social_row(
+                div().text_xs().text_color(muted).child("险种"),
+                head_cell("employee-pay-social-head-base", "缴费基数"),
+                head_cell("employee-pay-social-head-person", "个人"),
+                head_cell("employee-pay-social-head-unit", "单位"),
+            )
+            .items_center()
+            .pb_1()
+            .border_b_1()
+            .border_color(theme.border),
         );
         for (ix, social) in fact.social.iter().enumerate() {
-            // 金额格：带编号和无障碍名称（文字本身在无头窗口里读不到）
+            // 金额格：带编号和无障碍名称（文字本身在无头窗口里读不到）；宽度由 social_row 定
             let money = |cents: Option<i64>, cell: &str| {
                 let text = cents.map_or_else(|| "—".to_string(), format_cents);
                 div()
                     .id(ElementId::from(format!("employee-pay-social-{ix}-{cell}")))
                     .aria_label(text.clone())
                     .test_support()
-                    .w(px(SOCIAL_SIDE_WIDTH))
-                    .flex_shrink_0()
                     .text_sm()
                     .text_right()
                     .child(text)
@@ -716,8 +703,6 @@ impl PayYearPane {
                 .child(social.kind_name.clone());
             let name = if social.other_unit {
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .v_flex()
                     .gap_1()
                     .child(name)
@@ -730,24 +715,24 @@ impl PayYearPane {
             } else {
                 name.into_any_element()
             };
+            let base_text = social
+                .base_cents
+                .map_or_else(|| "—".to_string(), format_cents);
             let base = div()
-                .w(px(SOCIAL_BASE_WIDTH))
-                .flex_shrink_0()
+                .id(ElementId::from(format!("employee-pay-social-{ix}-base")))
+                .aria_label(base_text.clone())
+                .test_support()
                 .text_sm()
                 .text_right()
-                .child(
-                    social
-                        .base_cents
-                        .map_or_else(|| "—".to_string(), format_cents),
-                );
-            let mut row = div()
-                .h_flex()
-                .items_start()
-                .py_2()
-                .child(name)
-                .child(base)
-                .child(money(social.person_cents, "person"))
-                .child(money(social.unit_cents, "unit"));
+                .child(base_text);
+            let mut row = social_row(
+                name,
+                base,
+                money(social.person_cents, "person"),
+                money(social.unit_cents, "unit"),
+            )
+            .items_start()
+            .py_2();
             let note = social_note(social);
             let line = div().v_flex().border_b_1().border_color(theme.border);
             // 要另加的一句（大病固定加项）独占一行写在这条下面：挤在险种名那一格里会折成两行
@@ -769,23 +754,21 @@ impl PayYearPane {
                 .id(ElementId::from(format!("employee-pay-social-total-{cell}")))
                 .aria_label(text.clone())
                 .test_support()
-                .w(px(SOCIAL_SIDE_WIDTH))
-                .flex_shrink_0()
                 .text_sm()
                 .text_right()
                 .child(text)
                 .into_any_element()
         };
         table = table.child(
-            div()
-                .h_flex()
-                .items_center()
-                .pt_1()
-                .font_semibold()
-                .child(div().flex_1().min_w_0().text_sm().child("合计"))
-                .child(div().w(px(SOCIAL_BASE_WIDTH)).flex_shrink_0())
-                .child(total_cell(person, "person"))
-                .child(total_cell(unit, "unit")),
+            social_row(
+                div().text_sm().child("合计"),
+                div(),
+                total_cell(person, "person"),
+                total_cell(unit, "unit"),
+            )
+            .items_center()
+            .pt_1()
+            .font_semibold(),
         );
         section.child(table).into_any_element()
     }
@@ -886,6 +869,24 @@ fn month_item_rows(fact: &MonthFacts, labels: Option<&Vec<ItemLabel>>) -> Vec<Mo
         }
     }
     rows
+}
+
+/// 社保小表的一行：险种名（占满剩下的宽度）｜ 缴费基数 ｜ 个人 ｜ 单位，后三格定宽、不收缩。
+/// 表头、每个险种、合计都从这里过，三处的数字才排在同一列上——2026-12-27 使用者在拖宽的窗口里
+/// 看到表头和数据错开，就是数据行的险种名没有占满、三个数跟着险种名挤到了左边（分栏越宽错得越多）。
+/// 格子里的对齐和字号由格子自己管；行内对齐、内边距由调用方在返回的行上再加。
+fn social_row(
+    kind: impl IntoElement,
+    base: impl IntoElement,
+    person: impl IntoElement,
+    unit: impl IntoElement,
+) -> Div {
+    div()
+        .h_flex()
+        .child(div().flex_1().min_w_0().child(kind))
+        .child(div().w(px(SOCIAL_BASE_WIDTH)).flex_shrink_0().child(base))
+        .child(div().w(px(SOCIAL_SIDE_WIDTH)).flex_shrink_0().child(person))
+        .child(div().w(px(SOCIAL_SIDE_WIDTH)).flex_shrink_0().child(unit))
 }
 
 /// 当月社保各险种个人、单位的合计：只加算得出来的格（算不出来的本来就没数）；

@@ -73,7 +73,7 @@ ReportTable ─► 界面的表格（hr-ui）/ Excel 导出（HrService::export_
 |---|---|---|---|---|
 | 工资及社保报表 | 「报表」组，“我的视图”之前 | 起始月份、结束月份、统计维度、组织范围（含下级）、显示方式（汇总 / 分月）、指标（分月时） | 筛选区下面是结果行：短标题、“含编辑中的月份”标签、行数、“只看已封账的月份”、“口径说明”（9 条）、“查看这个人的工资社保…”（逐人时选中一行）、“导出 Excel”；表格（合计行加粗、留在最后；点表头右端的排序图标按这一列排）；没有工资表的月份画“—”并在表上方说明 | `pay-report-page`、`pay-report-from` / `-to` / `-dimension` / `-department` / `-mode` / `-measure` / `-closed-only`、`pay-report-summary`、`pay-report-open-months`、`pay-report-row-count`、`pay-report-note`、`pay-report-notes`（对话框 `pay-report-notes-body`）、`pay-report-error`、`pay-report-empty`、`pay-report-export`、`pay-report-open-employee` |
 | 分析图表 | 「报表」组，报表页之后 | 起止月份、组织范围、只看已封账、人员范围（在职 / 全部） | 三个分组十七张图，每张一个卡片，带一句合计说明；没有数据时显示说明、不留空白 | `charts-page`、`charts-from` / `-to` / `-department` / `-closed-only` / `-scope`、`charts-scroll`、`chart-<名>`、`chart-<名>-caption`、`chart-<名>-empty` |
-| 工资社保页签 | 员工档案详情第 3 个页签（基本信息、合同之后） | 年度下拉 | 全年合计；逐月表（月份、状态、应发、实发，可点选），下面一句“编辑中的月份还会变”的提醒（有编辑中的月份才画）；点选月份的全部工资项目、分险种社保 | `employee-tab-pay`、`employee-pay-year`、`employee-pay-total`、`employee-pay-table`、`employee-pay-editing-note`、`employee-pay-month`、`employee-pay-items`、`employee-pay-social`、`employee-pay-empty` |
+| 工资社保页签 | 员工档案详情第 3 个页签（基本信息、合同之后） | 年度下拉 | 全年合计；逐月表（月份、状态、应发、实发，可点选），下面一句“编辑中的月份还会变”的提醒（有编辑中的月份才画）；点选月份的全部工资项目（五个小计行加分隔线）和分险种社保小表（险种、缴费基数、个人、单位，末行合计；表头、各险种、合计从同一个拼行函数过） | `employee-tab-pay`、`employee-pay-year`、`employee-pay-total`、`employee-pay-table`、`employee-pay-editing-note`、`employee-pay-month`、`employee-pay-items`、`employee-pay-social`、`employee-pay-empty` |
 
 图表只用组件库自带的 `BarChart`（竖向柱状图、横向条形图）和 `PieChart`（一张图一条数据系列，没有图例、没有堆叠），不新增依赖。没用面积图：它的纵轴刻度不取整，会画出 497,750 / 331,833 这种数（真实窗口截图）。横向条形图每根条的尾巴上有数值，不再画数值轴。鼠标停在柱子或扇区上有提示框（柱：名称和数值；扇区：名称、数值和占比），2026-12-27 在真实窗口里核对过。
 

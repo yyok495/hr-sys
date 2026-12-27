@@ -10,7 +10,9 @@
 mod common;
 
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
-use gpui_kit::{AnyWindowHandle, App, AppContext, ElementId, Entity, TestAppContext, Window, px};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, ElementId, Entity, TestAppContext, Window, point, px,
+};
 use hr_app::{EmployeeFilter, EmployeeId, HrService};
 use hr_domain::dates::{YearMonth, parse_day};
 use hr_domain::model::codes;
@@ -321,6 +323,101 @@ fn the_social_table_adds_up_to_its_total_row(cx: &mut TestAppContext) {
             format_cents(unit_total),
             "合计行的单位 = 各险种相加"
         );
+    });
+}
+
+/// 社保小表里某一格的右缘（数字右对齐，比右缘就知道在不在同一列上）。
+fn right_edge(window: &mut Window, cell: String) -> f32 {
+    f32::from(
+        window
+            .within("employee-pay-social")
+            .find(cell)
+            .bounds()
+            .right(),
+    )
+}
+
+/// 量一遍小表：表头、每个险种、合计的“个人”“单位”两格右缘相同，“缴费基数”一列表头和各险种相同
+/// （合计行那一格是空的）。
+fn assert_social_columns_line_up(window: &mut Window, kinds: usize, what: &str) {
+    for column in ["base", "person", "unit"] {
+        let expected = right_edge(window, format!("employee-pay-social-head-{column}"));
+        for ix in 0..kinds {
+            let found = right_edge(window, format!("employee-pay-social-{ix}-{column}"));
+            assert!(
+                (found - expected).abs() < 1.,
+                "{what}：第 {ix} 个险种的“{column}”一格右缘在 {found}，表头在 {expected}，不在同一列上"
+            );
+        }
+        if column == "base" {
+            continue;
+        }
+        let found = right_edge(window, format!("employee-pay-social-total-{column}"));
+        assert!(
+            (found - expected).abs() < 1.,
+            "{what}：合计行的“{column}”一格右缘在 {found}，表头在 {expected}，不在同一列上"
+        );
+    }
+}
+
+/// 社保小表的三种行（表头、每个险种、合计）数字排在同一列上，默认宽度和把分栏拖宽之后都是。
+/// 2026-12-27 使用者在拖宽的窗口里看到表头和数据错开：数据行的险种名没有占满剩下的宽度，
+/// 三个数跟着险种名挤到了左边，分栏越宽错得越多（只对合计数的测试发现不了）。
+#[gpui_kit::test]
+fn the_social_table_keeps_its_columns_on_every_row(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(PREFIX, cx);
+    let id = cx.update(|cx| employee_named(&shell, cx, "张三丰"));
+    let page = cx.update(|cx| employees_page(&shell, cx));
+    let _unused = cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        page.update(cx, |page, cx| page.open(id, DetailTab::Pay, cx));
+    });
+    let kinds = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let pane = pay_year_pane(&page, cx);
+            let pane = pane.read(cx);
+            let selected = pane.selected_month().expect("默认选中一个月");
+            pane.facts()
+                .iter()
+                .find(|fact| fact.month == selected)
+                .expect("选中的月份有事实")
+                .social
+                .len()
+        })
+        .unwrap();
+    assert!(kinds >= 2, "张三丰默认选中的月份应有几个险种：{kinds}");
+
+    scroll_body(window, cx);
+    let _unused = cx.update_window(window, |_, window, _| {
+        assert_social_columns_line_up(window, kinds, "默认宽度的分栏");
+    });
+
+    // 把分隔条往左拖 200px（详情变宽，小表到了它最宽的 440px）：分隔条是跨在分界线上的 9px 一条，
+    // 从详情面板左缘往右 2px 处起拖（做法同 tests/employee_split.rs）
+    let _unused = cx.update_window(window, |_, window, cx| {
+        for _ in 0..5 {
+            window.render_frame(cx);
+        }
+        let detail = window.find("employee-detail-pane").bounds();
+        let from = point(detail.left() + px(2.), detail.center().y);
+        let to = point(detail.left() - px(200.), from.y);
+        window.drag(from, to, cx);
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    // 分栏变宽后内容重排：重新滚进来再量
+    scroll_body(window, cx);
+    let _unused = cx.update_window(window, |_, window, cx| {
+        for _ in 0..5 {
+            window.render_frame(cx);
+        }
+        let detail = window.find("employee-detail-pane").bounds();
+        assert!(
+            f32::from(detail.size.width) > 500.,
+            "拖过之后详情分栏应变宽：{detail:?}"
+        );
+        assert_social_columns_line_up(window, kinds, "拖宽之后的分栏");
     });
 }
 
